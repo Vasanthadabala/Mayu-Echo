@@ -213,7 +213,7 @@
 			packageReferences = (
 				6AF100012FAC000100000004 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */,
 				6AF100012FAC000100000005 /* XCRemoteSwiftPackageReference "swift-transformers" */,
-				6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM.swift" */,
+				6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 6A5BBECF2FAB9A7300BF0EFC /* Products */;
@@ -613,7 +613,7 @@
 				minimumVersion = 1.3.2;
 			};
 		};
-		6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM.swift" */ = {
+		6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/eastriverlee/LLM.swift";
 			requirement = {
@@ -641,7 +641,7 @@
 		};
 		6AF100012FAC000200000002 /* LLM */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM.swift" */;
+			package = 6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM" */;
 			productName = LLM;
 		};
 /* End XCSwiftPackageProductDependency section */

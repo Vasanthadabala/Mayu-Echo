@@ -14,6 +14,10 @@ final class ChatMessageRecord {
     var diffOriginalContent: String?
     var diffProposedContent: String?
     var diffPath: String?
+    /// JSON-encoded `[MessageAttachment]`. Stored outside the database file because images
+    /// can be several megabytes.
+    @Attribute(.externalStorage) var attachmentsData: Data?
+    var reasoning: String?
 
     init(
         id: UUID = UUID(),
@@ -26,7 +30,9 @@ final class ChatMessageRecord {
         toolName: String? = nil,
         diffOriginalContent: String? = nil,
         diffProposedContent: String? = nil,
-        diffPath: String? = nil
+        diffPath: String? = nil,
+        attachments: [MessageAttachment]? = nil,
+        reasoning: String? = nil
     ) {
         self.id = id
         self.roleRawValue = role.rawValue
@@ -39,6 +45,16 @@ final class ChatMessageRecord {
         self.diffOriginalContent = diffOriginalContent
         self.diffProposedContent = diffProposedContent
         self.diffPath = diffPath
+        self.attachmentsData = Self.encode(attachments)
+        self.reasoning = reasoning
+    }
+
+    private static func encode(_ attachments: [MessageAttachment]?) -> Data? {
+        guard let attachments, !attachments.isEmpty else {
+            return nil
+        }
+
+        return try? JSONEncoder().encode(attachments)
     }
 
     convenience init(message: LLMMessage, chat: Item?) {
@@ -53,13 +69,19 @@ final class ChatMessageRecord {
             toolName: message.toolName,
             diffOriginalContent: message.diffOriginalContent,
             diffProposedContent: message.diffProposedContent,
-            diffPath: message.diffPath
+            diffPath: message.diffPath,
+            attachments: message.attachments,
+            reasoning: message.reasoning
         )
     }
 
     var message: LLMMessage {
         let toolCalls = toolCallsData.flatMap {
             try? JSONDecoder().decode([ToolCallRequest].self, from: $0)
+        }
+
+        let attachments = attachmentsData.flatMap {
+            try? JSONDecoder().decode([MessageAttachment].self, from: $0)
         }
 
         return LLMMessage(
@@ -72,7 +94,9 @@ final class ChatMessageRecord {
             toolName: toolName,
             diffOriginalContent: diffOriginalContent,
             diffProposedContent: diffProposedContent,
-            diffPath: diffPath
+            diffPath: diffPath,
+            attachments: attachments,
+            reasoning: reasoning
         )
     }
 
@@ -86,5 +110,7 @@ final class ChatMessageRecord {
         diffOriginalContent = message.diffOriginalContent
         diffProposedContent = message.diffProposedContent
         diffPath = message.diffPath
+        attachmentsData = Self.encode(message.attachments)
+        reasoning = message.reasoning
     }
 }

@@ -19,6 +19,15 @@ nonisolated struct LLMMessage: Identifiable, Codable, Hashable, Sendable {
     var diffProposedContent: String?
     /// Set alongside `diffOriginalContent`: the absolute path of the edited file, for display.
     var diffPath: String?
+    /// Images, files, and slash-command instructions sent with a user message.
+    var attachments: [MessageAttachment]?
+    /// The model's thinking, when the provider streams it separately from the answer.
+    /// Display-only, except for servers that need it back (see `RequestAdjustment`).
+    var reasoning: String?
+    /// The reply as the provider sent it. Models that think need it back, unchanged, with
+    /// the results of the tools they called. It's only kept while the agent is working, and
+    /// never saved: it stops being valid once anything before it changes.
+    var providerReply: ProviderReply?
 
     init(
         id: UUID = UUID(),
@@ -30,7 +39,9 @@ nonisolated struct LLMMessage: Identifiable, Codable, Hashable, Sendable {
         toolName: String? = nil,
         diffOriginalContent: String? = nil,
         diffProposedContent: String? = nil,
-        diffPath: String? = nil
+        diffPath: String? = nil,
+        attachments: [MessageAttachment]? = nil,
+        reasoning: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -42,6 +53,14 @@ nonisolated struct LLMMessage: Identifiable, Codable, Hashable, Sendable {
         self.diffOriginalContent = diffOriginalContent
         self.diffProposedContent = diffProposedContent
         self.diffPath = diffPath
+        self.attachments = attachments
+        self.reasoning = reasoning
+    }
+
+    var withoutProviderReply: LLMMessage {
+        var message = self
+        message.providerReply = nil
+        return message
     }
 
     enum Role: String, Codable, Hashable, Sendable {

@@ -1,607 +1,529 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
+/// Adds, downloads, and chooses models.
 struct AIModelsView: View {
-    var backAction: () -> Void = {}
-    @StateObject private var viewModel = AIModelsViewModel()
-    @State private var huggingFaceInput = ""
-    @State private var selectedProviderFilter: AIModelProviderFilter = .all
+    @EnvironmentObject private var appSettings: AppSettings
+    @ObservedObject private var viewModel = AIModelsViewModel.shared
+    @State private var connections = APIProviderCatalog.all()
+    @State private var filter = ModelFilter.all
+    @State private var sheet: SetupStep?
+    @State private var confirmation: Confirmation?
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                header
-                providerFilterBar
-                addModelPanel
+    private enum SetupStep: Identifiable {
+        case huggingFace
+        case localServers
+        case openRouter
+        case connection(APIProviderDraft)
 
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text("Available Models")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.secondary)
-
-                        Spacer()
-
-                        Text("\(filteredModels.count)")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.mayuPanelBackground)
-                            .clipShape(Capsule())
-                    }
-
-                    ForEach(filteredModels) { model in
-                        AIModelCard(
-                            model: model,
-                            state: viewModel.state(for: model),
-                            isRemovable: viewModel.isCustomModel(model),
-                            downloadAction: {
-                                viewModel.download(model)
-                            },
-                            loadAction: {
-                                viewModel.load(model)
-                            },
-                            unloadAction: {
-                                viewModel.unload(model)
-                            },
-                            deleteAction: {
-                                viewModel.deleteDownloadedModel(model)
-                            },
-                            removeAction: {
-                                viewModel.removeCustomModel(model)
-                            }
-                        )
-                    }
-                }
+        var id: String {
+            switch self {
+            case .huggingFace: return "huggingFace"
+            case .localServers: return "localServers"
+            case .openRouter: return "openRouter"
+            case .connection(let draft): return draft.id
             }
-            .padding(.horizontal, 34)
-            .padding(.vertical, 30)
-            .frame(maxWidth: 980, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.mayuChatBackground)
-        .navigationTitle("")
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                backButton
-            }
-        }
-        .onAppear {
-            viewModel.refresh()
         }
     }
 
-    private var backButton: some View {
-        Button(action: backAction) {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.left")
-                    .font(.system(size: 12, weight: .bold))
-                Text("Back")
-                    .font(.system(size: 13, weight: .semibold))
+    private enum Confirmation {
+        case download(LLMModel)
+        case deleteFiles(LLMModel)
+        case removeConnection(APIProviderConfig)
+
+        var title: String {
+            switch self {
+            case .download(let model): return "Download \(model.displayName)?"
+            case .deleteFiles(let model): return "Delete \(model.displayName)?"
+            case .removeConnection(let config): return "Remove \(config.name)?"
             }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background {
-                Capsule()
-                    .fill(Color.mayuElevatedBackground)
-                    .overlay {
-                        Capsule()
-                            .stroke(Color.mayuBorder.opacity(0.6), lineWidth: 1)
+        }
+
+        var message: String {
+            switch self {
+            case .download:
+                return "It may be several gigabytes. It will be downloaded from Hugging Face."
+            case .deleteFiles:
+                return "This deletes its files from your Mac. To use it again, you’ll need to download it again."
+            case .removeConnection:
+                return "This also deletes its API key from your Keychain."
+            }
+        }
+    }
+
+    var body: some View {
+        let models = filteredModels
+        // Sort by what's on disk, so a model doesn't jump sections while it loads or fails to.
+        let ready = models.filter(\.isDownloaded)
+        let available = models.filter { !$0.isDownloaded }
+
+        Form {
+            if connections.isEmpty, !viewModel.models.contains(where: { $0.provider != .api && $0.isDownloaded }) {
+                getStartedSection
+            }
+
+            if filter.includes(.api), !connections.isEmpty {
+                Section("API connections") {
+                    ForEach(connections) { connection in
+                        connectionRow(connection)
                     }
+                }
             }
+
+            if appSettings.preferDownloadedModels {
+                modelSection("On this Mac", ready)
+                modelSection("Available to download", available)
+            } else {
+                modelSection("Models for this Mac", models)
+            }
+
+            if filter == .api, connections.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        "No API connections",
+                        systemImage: "network",
+                        description: Text("Choose Add to connect to a local server or an API.")
+                    )
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .mayuSplitColumn(minWidth: 400)
+        .background(Color.mayuCanvas)
+        .navigationTitle("Models")
+        .navigationSubtitle("")
+        .toolbar { toolbarContent }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: APIProviderCatalog.didChange)) { _ in
+            refresh()
+        }
+        .sheet(item: $sheet, content: sheetContent)
+        .confirmationDialog(
+            confirmation?.title ?? "",
+            isPresented: Binding(
+                get: { confirmation != nil },
+                set: { if !$0 { confirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: confirmation
+        ) { confirmation in
+            confirmButton(for: confirmation)
+            Button("Cancel", role: .cancel) {}
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Picker("Show", selection: $filter) {
+                ForEach(ModelFilter.allCases) { filter in
+                    Text(filter.title).tag(filter)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Menu {
+                Section("On this Mac") {
+                    Button("From Hugging Face…", systemImage: "arrow.down.circle") { sheet = .huggingFace }
+                    Button("GGUF File…", systemImage: "doc", action: importGGUFFile)
+                }
+
+                Section("Connect to") {
+                    Button("Local Server…", systemImage: "desktopcomputer") { sheet = .localServers }
+                    Button("OpenRouter…", systemImage: "globe") { sheet = .openRouter }
+                    Button("Custom API…", systemImage: "network") { sheet = .connection(APIProviderDraft()) }
+                }
+            } label: {
+                Label("Add", systemImage: "plus")
+            }
+            .menuIndicator(.hidden)
+            .help("Add a model or connection")
+        }
+    }
+
+    // MARK: - Sections
+
+    private var getStartedSection: some View {
+        Section("Get started") {
+            startRow(
+                "Use a server that’s already running",
+                detail: "Find Ollama, LM Studio, and others on this Mac. You don’t need an API key.",
+                systemImage: "desktopcomputer"
+            ) {
+                sheet = .localServers
+            }
+            startRow(
+                "Connect to OpenRouter",
+                detail: "Try free hosted models. You’ll need a free API key.",
+                systemImage: "globe"
+            ) {
+                sheet = .openRouter
+            }
+            startRow(
+                "Connect to another API",
+                detail: "Use any service that works like OpenAI’s or Anthropic’s API.",
+                systemImage: "network"
+            ) {
+                sheet = .connection(APIProviderDraft())
+            }
+
+            Label("Or download a model below to run it on this Mac.", systemImage: "arrow.down")
+                .foregroundStyle(Color.mayuSecondary)
+        }
+    }
+
+    private func startRow(
+        _ title: String,
+        detail: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color.mayuSecondary)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    Text(detail)
+                        .font(.callout)
+                        .foregroundStyle(Color.mayuSecondary)
+                }
+
+                Spacer(minLength: 8)
+                DisclosureChevron(isExpanded: false)
+            }
+            .padding(.vertical, 3)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
     }
 
-    private var addModelPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.mayuAccentSoft)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(Color.mayuBorder.opacity(0.5), lineWidth: 1)
-                        }
-
-                    Image(systemName: "link")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.mayuAccent)
-                }
-                .frame(width: 36, height: 36)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Add Hugging Face Model")
-                        .font(.system(size: 15, weight: .semibold))
-
-                    Text("Paste a model URL or repo id to create a downloadable MLX model card.")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
-
-            HStack(spacing: 10) {
-                TextField("https://huggingface.co/mlx-community/...", text: $huggingFaceInput)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13, weight: .regular))
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
-                    .background {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.mayuComposerBackground)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(Color.mayuBorder.opacity(0.6), lineWidth: 1)
-                            }
-                    }
-                    .onSubmit(addCustomModel)
-
-                Button(action: addCustomModel) {
-                    Label("Add", systemImage: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(trimmedHuggingFaceInput.isEmpty ? .secondary : Color.mayuOnAccent)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(addButtonBackground)
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(trimmedHuggingFaceInput.isEmpty)
-                .animation(.easeInOut(duration: 0.15), value: trimmedHuggingFaceInput.isEmpty)
-            }
-
-            if let error = viewModel.addModelError {
-                HStack(spacing: 7) {
-                    Image(systemName: "exclamationmark.circle")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(error)
-                        .font(.system(size: 12, weight: .regular))
-                }
-                .foregroundStyle(.secondary)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.mayuPanelBackground)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.mayuBorder.opacity(0.55), lineWidth: 1)
-                }
-        }
-    }
-
-    private var providerFilterBar: some View {
-        Picker("Engine", selection: $selectedProviderFilter) {
-            ForEach(AIModelProviderFilter.allCases) { filter in
-                Text(filter.title).tag(filter)
-            }
-        }
-        .pickerStyle(.segmented)
-        .frame(maxWidth: 480)
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.mayuAccentSoft)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Color.mayuStrongBorder.opacity(0.5), lineWidth: 1)
-                    }
-
-                Image(systemName: "cpu")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(Color.mayuAccent)
-            }
-            .frame(width: 58, height: 58)
-            .shadow(color: Color.mayuAccent.opacity(0.1), radius: 14)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text("AI Models")
-                    .font(.system(size: 28, weight: .semibold, design: .serif))
-                    .tracking(-0.2)
-
-                Text("Manage local MLX and llama.cpp models for coding assistance.")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-        }
-        .padding(.bottom, 6)
-    }
-
-    private var trimmedHuggingFaceInput: String {
-        huggingFaceInput.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var addButtonBackground: Color {
-        trimmedHuggingFaceInput.isEmpty ? Color.secondary.opacity(0.12) : Color.mayuAccentSolid
-    }
-
-    private var filteredModels: [LLMModel] {
-        let downloadableModels = viewModel.models.filter { $0.provider != .api }
-
-        switch selectedProviderFilter {
-        case .all:
-            return downloadableModels
-        case .provider(let provider):
-            return downloadableModels.filter { $0.provider == provider }
-        }
-    }
-
-    private func addCustomModel() {
-        guard !trimmedHuggingFaceInput.isEmpty else {
-            return
-        }
-
-        if viewModel.addModel(fromHuggingFaceInput: huggingFaceInput) {
-            huggingFaceInput = ""
-        }
-    }
-}
-
-private enum AIModelProviderFilter: Hashable, Identifiable, CaseIterable {
-    case all
-    case provider(LLMModel.Provider)
-
-    var id: String {
-        title
-    }
-
-    var title: String {
-        switch self {
-        case .all:
-            return "All"
-        case .provider(let provider):
-            return provider.rawValue
-        }
-    }
-
-    static let allCases: [AIModelProviderFilter] = [
-        .all,
-        .provider(.mlx),
-        .provider(.llamaCpp)
-    ]
-}
-
-private struct AIModelCard: View {
-    let model: LLMModel
-    let state: ModelDownloadState
-    let isRemovable: Bool
-    let downloadAction: () -> Void
-    let loadAction: () -> Void
-    let unloadAction: () -> Void
-    let deleteAction: () -> Void
-    let removeAction: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 14) {
-                ProviderIconBadge(provider: model.provider)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text(model.displayName)
-                            .font(.system(size: 17, weight: .semibold))
-                            .tracking(-0.2)
-
-                        if model.isRecommendedForCoding {
-                            Text("Coding")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.mayuAccent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.mayuAccentSoft)
-                                .clipShape(Capsule())
-                        }
-                    }
-
-                    Text(model.repository)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Spacer(minLength: 16)
-
-                HStack(spacing: 8) {
-                    Button(action: primaryModelAction) {
-                        HStack(spacing: 7) {
-                            if isBusy {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .scaleEffect(0.8)
-                            } else {
-                                Image(systemName: buttonIcon)
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-
-                            Text(primaryButtonTitle)
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(primaryButtonForeground)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8)
-                        .background(buttonBackground)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isPrimaryActionDisabled)
-
-                    if state == .downloaded && model.supportsExplicitUnload && model.isLoaded {
-                        Button(action: unloadAction) {
-                            Image(systemName: "eject")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, height: 32)
-                                .background(Color.secondary.opacity(0.10))
-                                .clipShape(Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy)
-                        .help("Unload model")
-                    }
-
-                    if state == .downloaded && model.supportsDelete {
-                        Button(role: .destructive, action: deleteAction) {
-                            Image(systemName: "trash")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Color.mayuWarning)
-                                .frame(width: 32, height: 32)
-                                .background(Color.mayuWarning.opacity(0.10))
-                                .clipShape(Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy)
-                        .help("Delete downloaded files")
-                    }
-
-                    if isRemovable && state != .downloaded {
-                        Button(role: .destructive, action: removeAction) {
-                            Label("Remove", systemImage: "trash")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Color.mayuWarning)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 7)
-                                .background(Color.mayuWarning.opacity(0.10))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy)
-                    }
-                }
-            }
-            .padding(18)
-
-            // Info pills row
-            HStack(spacing: 8) {
-                ModelInfoPill(title: model.provider.rawValue, systemImage: "memorychip")
-                ModelInfoPill(title: contextLengthTitle, systemImage: "text.alignleft")
-                ModelInfoPill(title: localStatusTitle, systemImage: localStatusIcon)
-                if model.supportsExplicitUnload {
-                    ModelInfoPill(
-                        title: model.isLoaded ? "Loaded" : "Unloaded",
-                        systemImage: model.isLoaded ? "bolt.fill" : "bolt.slash"
+    @ViewBuilder
+    private func modelSection(_ title: String, _ models: [LLMModel]) -> some View {
+        if !models.isEmpty {
+            Section(title) {
+                ForEach(models) { model in
+                    LocalModelRow(
+                        model: model,
+                        state: viewModel.state(for: model),
+                        isInUse: appSettings.selectedModelID == model.id,
+                        isRemovable: viewModel.isCustomModel(model),
+                        use: { appSettings.selectModel(model) },
+                        download: { download(model) },
+                        load: { viewModel.load(model) },
+                        unload: { viewModel.unload(model) },
+                        deleteFiles: { confirm(.deleteFiles(model)) },
+                        remove: { viewModel.removeCustomModel(model) }
                     )
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 16)
-
-            if case .failed(let message) = state {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(message)
-                        .font(.system(size: 12, weight: .regular))
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 14)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isHovered ? Color.mayuElevatedBackground : Color.mayuPanelBackground)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(
-                            isHovered ? Color.mayuStrongBorder.opacity(0.7) : Color.mayuBorder.opacity(0.55),
-                            lineWidth: 1
-                        )
-                }
-        }
-        .shadow(color: .black.opacity(isHovered ? 0.09 : 0.03), radius: isHovered ? 14 : 4, y: isHovered ? 6 : 2)
-        .scaleEffect(isHovered ? 1.002 : 1)
-        .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHovered)
-        .onHover { isHovered = $0 }
-    }
-
-    private var buttonIcon: String {
-        switch state {
-        case .notDownloaded:
-            return "arrow.down.circle"
-        case .downloading:
-            return "arrow.down.circle"
-        case .loading:
-            return "bolt"
-        case .unloading:
-            return "eject"
-        case .downloaded:
-            return model.supportsExplicitUnload && !model.isLoaded ? "bolt" : "checkmark.circle"
-        case .failed:
-            return "arrow.clockwise"
         }
     }
 
-    private var contextLengthTitle: String {
-        guard model.contextLength > 0 else {
-            return "Config context"
-        }
+    private func connectionRow(_ connection: APIProviderConfig) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(connection.name)
+                        .lineLimit(1)
 
-        return "\(model.contextLength / 1_000)K context"
-    }
-
-    private var buttonBackground: Color {
-        switch state {
-        case .downloaded where model.supportsExplicitUnload && !model.isLoaded:
-            return Color.mayuAccentSolid
-        case .downloaded:
-            return Color.secondary.opacity(0.12)
-        case .failed:
-            return Color.mayuWarning.opacity(0.14)
-        default:
-            return Color.mayuAccentSoft
-        }
-    }
-
-    private var primaryButtonForeground: Color {
-        if state == .downloaded && model.supportsExplicitUnload && !model.isLoaded {
-            return Color.mayuOnAccent
-        }
-
-        return .primary
-    }
-
-    private var localStatusTitle: String {
-        switch state {
-        case .downloaded:
-            return model.isDownloaded ? "On device" : "Available"
-        case .downloading:
-            return "Downloading"
-        case .loading:
-            return "Loading"
-        case .unloading:
-            return "Unloading"
-        case .failed:
-            return "Download failed"
-        case .notDownloaded:
-            return "Not downloaded"
-        }
-    }
-
-    private var localStatusIcon: String {
-        switch state {
-        case .downloaded:
-            return "checkmark.circle"
-        case .downloading:
-            return "arrow.down.circle"
-        case .loading:
-            return "bolt"
-        case .unloading:
-            return "eject"
-        case .failed:
-            return "exclamationmark.triangle"
-        case .notDownloaded:
-            return "icloud.and.arrow.down"
-        }
-    }
-
-    private var isDownloading: Bool {
-        if case .downloading = state {
-            return true
-        }
-
-        return false
-    }
-
-    private var isBusy: Bool {
-        switch state {
-        case .downloading, .loading, .unloading:
-            return true
-        case .notDownloaded, .downloaded, .failed:
-            return false
-        }
-    }
-
-    private var isPrimaryActionDisabled: Bool {
-        isBusy || (state == .downloaded && (!model.supportsExplicitUnload || model.isLoaded))
-    }
-
-    private var primaryButtonTitle: String {
-        if state == .downloaded && model.supportsExplicitUnload && !model.isLoaded {
-            return "Load"
-        }
-
-        return state.buttonTitle
-    }
-
-    private func primaryModelAction() {
-        if state == .downloaded && model.supportsExplicitUnload && !model.isLoaded {
-            loadAction()
-        } else {
-            downloadAction()
-        }
-    }
-}
-
-private extension LLMModel {
-    var supportsExplicitUnload: Bool {
-        provider == .llamaCpp
-    }
-
-    var supportsDelete: Bool {
-        provider == .mlx || provider == .llamaCpp
-    }
-}
-
-private struct ModelInfoPill: View {
-    let title: String
-    let systemImage: String
-
-    var body: some View {
-        Label(title, systemImage: systemImage)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background {
-                Capsule()
-                    .fill(Color.mayuElevatedBackground)
-                    .overlay {
-                        Capsule()
-                            .stroke(Color.mayuBorder.opacity(0.55), lineWidth: 1)
+                    if connection.isLocalServer {
+                        Tag(text: "On this Mac")
+                    } else if connection.isOpenRouter {
+                        Tag(text: "OpenRouter")
                     }
+                }
+
+                Text("\(connection.modelID) · \(URL(string: connection.normalizedBaseURL)?.host ?? connection.normalizedBaseURL)")
+                    .font(.callout)
+                    .foregroundStyle(Color.mayuSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
+
+            Spacer(minLength: 8)
+
+            UseModelButton(isInUse: appSettings.selectedModelID == connection.llmModelID) {
+                appSettings.selectModel(connection.asLLMModel)
+            }
+
+            RowMenu(title: connection.name) {
+                Button("Edit…") { sheet = .connection(APIProviderDraft(editing: connection)) }
+                Button("Remove…", role: .destructive) { confirm(.removeConnection(connection)) }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Sheets and confirmations
+
+    @ViewBuilder
+    private func sheetContent(_ step: SetupStep) -> some View {
+        switch step {
+        case .huggingFace:
+            HuggingFaceModelSheet(viewModel: viewModel)
+        case .localServers:
+            LocalServersSheet(existingConnections: connections, onAdd: save)
+        case .openRouter:
+            OpenRouterSetupSheet(onSave: save)
+        case .connection(let draft):
+            APIProviderEditorSheet(draft: draft, onSave: save)
+        }
+    }
+
+    /// Asks before doing something. Ignored while already asking, so the question and its
+    /// button are always about the same thing.
+    private func confirm(_ request: Confirmation) {
+        if confirmation == nil {
+            confirmation = request
+        }
+    }
+
+    @ViewBuilder
+    private func confirmButton(for confirmation: Confirmation) -> some View {
+        switch confirmation {
+        case .download(let model):
+            Button("Download") { viewModel.download(model) }
+        case .deleteFiles(let model):
+            Button("Delete", role: .destructive) { viewModel.deleteDownloadedModel(model) }
+        case .removeConnection(let connection):
+            Button("Remove", role: .destructive) { APIProviderCatalog.remove(connection) }
+        }
+    }
+
+    // MARK: - Actions
+
+    private var filteredModels: [LLMModel] {
+        viewModel.models.filter { $0.provider != .api && filter.includes($0.provider) }
+    }
+
+    private func refresh() {
+        connections = APIProviderCatalog.all()
+        viewModel.refresh()
+    }
+
+    private func save(_ draft: APIProviderDraft) {
+        let config = APIProviderCatalog.upsert(draft.config, apiKey: draft.apiKey)
+        connections = APIProviderCatalog.all()
+
+        // Start using the first connection right away if nothing else is ready.
+        if draft.isNew, connections.count == 1, !viewModel.models.contains(where: { $0.provider != .api && $0.isDownloaded }) {
+            appSettings.selectModel(config.asLLMModel)
+        }
+    }
+
+    private func download(_ model: LLMModel) {
+        if appSettings.confirmBeforeDownloads {
+            confirm(.download(model))
+        } else {
+            viewModel.download(model)
+        }
+    }
+
+    private func importGGUFFile() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+        panel.prompt = "Add"
+        panel.message = "Choose a GGUF model file to run with llama.cpp."
+
+        if panel.runModal() == .OK, let url = panel.url {
+            viewModel.addLocalGGUFModel(from: url)
+        }
     }
 }
 
-private struct ProviderIconBadge: View {
-    let provider: LLMModel.Provider
+private enum ModelFilter: Hashable, Identifiable, CaseIterable {
+    case all
+    case mlx
+    case llamaCpp
+    case api
 
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Color.mayuAccentSoft)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .stroke(Color.mayuStrongBorder.opacity(0.5), lineWidth: 1)
-                }
+    var id: Self { self }
 
-            Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(Color.mayuAccent)
+    private var provider: LLMModel.Provider? {
+        switch self {
+        case .all: return nil
+        case .mlx: return .mlx
+        case .llamaCpp: return .llamaCpp
+        case .api: return .api
         }
-        .frame(width: 46, height: 46)
     }
 
-    private var systemImage: String {
-        switch provider {
-        case .mlx: return "apple.logo"
-        case .llamaCpp: return "memorychip"
-        case .api: return "network"
+    var title: String {
+        provider?.rawValue ?? "All"
+    }
+
+    func includes(_ provider: LLMModel.Provider) -> Bool {
+        self.provider == nil || self.provider == provider
+    }
+}
+
+private struct UseModelButton: View {
+    let isInUse: Bool
+    let use: () -> Void
+
+    var body: some View {
+        if isInUse {
+            Label("In use", systemImage: "checkmark")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.mayuSecondary)
+                .fixedSize()
+        } else {
+            Button("Use", action: use)
+                .buttonStyle(.mayuSecondary)
+        }
+    }
+}
+
+private struct RowMenu<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Label("More for \(title)", systemImage: "ellipsis")
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(IconButtonStyle())
+        .fixedSize()
+        .help("More")
+    }
+}
+
+private struct LocalModelRow: View {
+    let model: LLMModel
+    let state: ModelDownloadState
+    let isInUse: Bool
+    let isRemovable: Bool
+    let use: () -> Void
+    let download: () -> Void
+    let load: () -> Void
+    let unload: () -> Void
+    let deleteFiles: () -> Void
+    let remove: () -> Void
+
+    /// Only the llama.cpp engine can be loaded and unloaded by hand.
+    private var canLoad: Bool {
+        model.provider == .llamaCpp
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(model.displayName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if model.isRecommendedForCoding {
+                        Tag(text: "Coding")
+                    }
+
+                    if canLoad, model.isLoaded {
+                        Tag(text: "Loaded", color: .mayuAdded)
+                    }
+                }
+
+                Text(details)
+                    .font(.callout)
+                    .foregroundStyle(Color.mayuSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.repository)
+
+                if case .failed(let message) = state {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(Color.mayuRemoved)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 8)
+            controls
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var details: String {
+        let context: String? = model.contextLength > 0 ? "\(model.contextLength / 1_000)K context" : nil
+
+        return [model.provider.rawValue, context, model.repository]
+            .compactMap(\.self)
+            .joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        switch state {
+        case .notDownloaded:
+            Button("Download", action: download)
+                .buttonStyle(.mayuSecondary)
+            removeMenu
+
+        case .failed:
+            // A model that's on disk failed to load, so try loading it, not downloading it.
+            Button("Try Again", action: model.isDownloaded ? load : download)
+                .buttonStyle(.mayuSecondary)
+            removeMenu
+
+        case .downloading(let progress):
+            HStack(spacing: 8) {
+                ProgressView(value: min(max(progress, 0), 1))
+                    .frame(width: 90)
+                Text(progress.formatted(.percent.precision(.fractionLength(0))))
+                    .font(.mayuCaption)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.mayuSecondary)
+                    .frame(width: 36, alignment: .trailing)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Downloading")
+
+        case .loading, .unloading:
+            HStack(spacing: 8) {
+                InlineSpinner()
+                Text(state == .loading ? "Loading" : "Unloading")
+                    .foregroundStyle(Color.mayuSecondary)
+            }
+
+        case .downloaded:
+            UseModelButton(isInUse: isInUse, use: use)
+
+            RowMenu(title: model.displayName) {
+                if canLoad {
+                    if model.isLoaded {
+                        Button("Unload from Memory", action: unload)
+                    } else {
+                        Button("Load into Memory", action: load)
+                    }
+
+                    Divider()
+                }
+
+                Button("Delete…", role: .destructive, action: deleteFiles)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var removeMenu: some View {
+        if isRemovable {
+            RowMenu(title: model.displayName) {
+                Button("Remove from List", role: .destructive, action: remove)
+            }
         }
     }
 }

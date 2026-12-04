@@ -11,6 +11,44 @@ nonisolated final class HuggingFaceModelDownloader {
         self.revision = revision
     }
 
+    static var mlxModelsDirectoryURL: URL {
+        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return applicationSupport
+            .appendingPathComponent("Mayu Echo", isDirectory: true)
+            .appendingPathComponent("AI Models", isDirectory: true)
+    }
+
+    static var ggufModelsDirectoryURL: URL {
+        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return applicationSupport
+            .appendingPathComponent("Mayu Echo", isDirectory: true)
+            .appendingPathComponent("GGUF Models", isDirectory: true)
+    }
+
+    static func totalDownloadedModelsSize() -> String {
+        let fileManager = FileManager.default
+        var totalBytes: Int64 = 0
+
+        for dir in [mlxModelsDirectoryURL, ggufModelsDirectoryURL] {
+            if let enumerator = fileManager.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) {
+                for case let fileURL as URL in enumerator {
+                    if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                        totalBytes += Int64(size)
+                    }
+                }
+            }
+        }
+
+        guard totalBytes > 0 else {
+            return "0 MB"
+        }
+
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useMB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: totalBytes)
+    }
+
     func modelWithLocalStatus(_ model: LLMModel) -> LLMModel {
         var resolvedModel = model
         let directory = localDirectory(for: model)
@@ -18,8 +56,30 @@ nonisolated final class HuggingFaceModelDownloader {
 
         resolvedModel.localPath = isDownloaded ? directory.path : nil
         resolvedModel.isDownloaded = isDownloaded
-        resolvedModel.contextLength = contextLength(in: directory) ?? model.contextLength
+
+        if let config = config(in: directory) {
+            resolvedModel.contextLength = config.contextLength ?? model.contextLength
+            resolvedModel.memory = isDownloaded
+                ? ModelMemory(modelBytes: weightsSize(in: directory), bytesPerToken: config.bytesPerToken)
+                : nil
+        }
+
         return resolvedModel
+    }
+
+    private func weightsSize(in directory: URL) -> Int {
+        let files = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey]
+        )
+
+        return (files ?? [])
+            .filter { $0.pathExtension == "safetensors" }
+            .reduce(0) { $0 + fileSize(of: $1) }
+    }
+
+    private func fileSize(of url: URL) -> Int {
+        (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
     }
 
     func download(
@@ -34,6 +94,9 @@ nonisolated final class HuggingFaceModelDownloader {
         }
 
         let info = try await fetchModelInfo(repository: model.repository)
+        guard info.hasSafetensors else {
+            throw HuggingFaceDownloadError.notMLXModel(model.repository)
+        }
         let files = info.downloadableFiles
 
         guard !files.isEmpty else {
@@ -115,12 +178,34 @@ nonisolated final class HuggingFaceModelDownloader {
     // MARK: - GGUF (llama.cpp) single-file models
 
     func ggufModelWithLocalStatus(_ model: LLMModel) -> LLMModel {
+        // An imported file can only be checked and read with the access its bookmark gives.
+        model.withLocalFileAccess { resolvedGGUFModel(model) }
+    }
+
+    private func resolvedGGUFModel(_ model: LLMModel) -> LLMModel {
         var resolved = model
         let isComplete = fileManager.fileExists(atPath: ggufCompletionMarkerURL(for: model).path)
-        let fileURL = isComplete ? ggufFileURL(for: model) : nil
+        var fileURL = isComplete ? ggufFileURL(for: model) : nil
+
+        // A .gguf file the user added from elsewhere on disk has no marker here; keep its path.
+        if fileURL == nil,
+           let importedPath = model.localPath,
+           importedPath.lowercased().hasSuffix(".gguf"),
+           fileManager.fileExists(atPath: importedPath) {
+            fileURL = URL(fileURLWithPath: importedPath)
+        }
 
         resolved.localPath = fileURL?.path
         resolved.isDownloaded = fileURL != nil
+
+        if let fileURL, let header = GGUFHeader(fileAt: fileURL) {
+            resolved.contextLength = header.contextLength ?? model.contextLength
+            resolved.memory = ModelMemory(
+                modelBytes: fileSize(of: fileURL),
+                bytesPerToken: header.bytesPerToken
+            )
+        }
+
         return resolved
     }
 
@@ -175,9 +260,16 @@ nonisolated final class HuggingFaceModelDownloader {
         let destinationURL = directory.appendingPathComponent(chosen.rfilename)
         let expectedSize = chosen.downloadSize
 
-        if !fileManager.fileExists(atPath: destinationURL.path) {
+        let partialURL = partialFileURL(for: destinationURL)
+        // A partial file that already has every byte (the app quit before moving it) only needs
+        // moving into place. Resuming it would ask for an empty range, which the server rejects.
+        if !fileManager.fileExists(atPath: destinationURL.path),
+           try !finalizeCompletedPartialFile(
+               destinationURL: destinationURL,
+               partialURL: partialURL,
+               expectedSize: expectedSize
+           ) {
             let sourceURL = resolveURL(repository: model.repository, filename: chosen.rfilename)
-            let partialURL = partialFileURL(for: destinationURL)
 
             let response = try await downloadFile(
                 from: sourceURL,
@@ -276,6 +368,11 @@ nonisolated final class HuggingFaceModelDownloader {
         expectedSize: Int64?,
         progress: @escaping @Sendable (Int64) -> Void
     ) async throws -> URLResponse {
+        guard ActiveDownloads.shared.begin(partialURL.path) else {
+            throw HuggingFaceDownloadError.alreadyDownloading(destinationURL.lastPathComponent)
+        }
+        defer { ActiveDownloads.shared.end(partialURL.path) }
+
         let resumeOffset = try resumablePartialSize(at: partialURL, expectedSize: expectedSize)
         var request = URLRequest(url: sourceURL)
 
@@ -417,16 +514,15 @@ nonisolated final class HuggingFaceModelDownloader {
         }
     }
 
-    private func contextLength(in directory: URL) -> Int? {
+    private func config(in directory: URL) -> HuggingFaceModelConfig? {
         let configURL = directory.appendingPathComponent("config.json")
 
         guard fileManager.fileExists(atPath: configURL.path),
-              let data = try? Data(contentsOf: configURL),
-              let config = try? JSONDecoder().decode(HuggingFaceModelConfig.self, from: data) else {
+              let data = try? Data(contentsOf: configURL) else {
             return nil
         }
 
-        return config.contextLength
+        return try? JSONDecoder().decode(HuggingFaceModelConfig.self, from: data)
     }
 
     private func repositoryPathComponents(_ repository: String) -> [String] {
@@ -444,13 +540,30 @@ nonisolated final class HuggingFaceModelDownloader {
 }
 
 private nonisolated struct HuggingFaceModelInfo: Decodable {
-    let id: String
     let sha: String?
     let siblings: [Sibling]
 
+    /// Whether the repository has weights MLX can load.
+    var hasSafetensors: Bool {
+        siblings.contains { $0.rfilename.lowercased().hasSuffix(".safetensors") }
+    }
+
+    /// The files an MLX model needs. Repositories often also carry the same weights in other
+    /// formats (GGUF, PyTorch, ONNX), which MLX can't use and can add tens of gigabytes.
     var downloadableFiles: [DownloadFile] {
-        siblings
+        let unusedExtensions: Set<String> = [
+            "gguf", "bin", "pt", "pth", "ckpt", "onnx", "onnx_data", "h5", "msgpack", "ot", "tflite", "mlmodel",
+        ]
+        let unusedFolders = ["original/", "onnx/", "coreml/", "openvino/"]
+
+        return siblings
             .filter { !$0.rfilename.hasSuffix("/") }
+            .filter { sibling in
+                let name = sibling.rfilename.lowercased()
+                let fileExtension = (name as NSString).pathExtension
+                return !unusedExtensions.contains(fileExtension)
+                    && !unusedFolders.contains { name.hasPrefix($0) }
+            }
             .map { sibling in
                 DownloadFile(
                     filename: sibling.rfilename,
@@ -474,6 +587,23 @@ private nonisolated struct HuggingFaceModelInfo: Decodable {
     }
 }
 
+/// Partial files being written right now, across every downloader, so two downloads of the
+/// same model never write into the same file at once.
+private nonisolated final class ActiveDownloads: @unchecked Sendable {
+    static let shared = ActiveDownloads()
+
+    private let lock = NSLock()
+    private var paths = Set<String>()
+
+    func begin(_ path: String) -> Bool {
+        lock.withLock { paths.insert(path).inserted }
+    }
+
+    func end(_ path: String) {
+        lock.withLock { _ = paths.remove(path) }
+    }
+}
+
 private nonisolated struct DownloadFile {
     let filename: String
     let size: Int64?
@@ -491,12 +621,28 @@ private nonisolated struct HuggingFaceModelManifest: Encodable {
     let files: [String]
 }
 
-private nonisolated struct HuggingFaceModelConfig: Decodable {
+nonisolated struct HuggingFaceModelConfig: Decodable {
     let maxPositionEmbeddings: Int?
     let modelMaxLength: Int?
     let maxSequenceLength: Int?
     let slidingWindow: Int?
     let useSlidingWindow: Bool?
+    let layers: Int?
+    let heads: Int?
+    let keyValueHeads: Int?
+    let headSize: Int?
+    let hiddenSize: Int?
+
+    /// How much memory each token of context needs.
+    var bytesPerToken: Int? {
+        ModelMemory.bytesPerToken(
+            layers: layers,
+            keyValueHeads: keyValueHeads ?? heads,
+            headSize: headSize ?? hiddenSize.flatMap { size in
+                heads.flatMap { $0 > 0 ? size / $0 : nil }
+            }
+        )
+    }
 
     var contextLength: Int? {
         if let modelMaxLength, modelMaxLength > 0 {
@@ -520,6 +666,11 @@ private nonisolated struct HuggingFaceModelConfig: Decodable {
         case maxSequenceLength = "max_sequence_length"
         case slidingWindow = "sliding_window"
         case useSlidingWindow = "use_sliding_window"
+        case layers = "num_hidden_layers"
+        case heads = "num_attention_heads"
+        case keyValueHeads = "num_key_value_heads"
+        case headSize = "head_dim"
+        case hiddenSize = "hidden_size"
     }
 }
 
@@ -529,9 +680,15 @@ private nonisolated enum HuggingFaceDownloadError: LocalizedError {
     case invalidModelInfo(String)
     case incompleteFile(String)
     case missingDownloadedFile
+    case alreadyDownloading(String)
+    case notMLXModel(String)
 
     var errorDescription: String? {
         switch self {
+        case .alreadyDownloading(let filename):
+            return "\(filename) is already downloading."
+        case .notMLXModel(let repository):
+            return "\(repository) has no MLX weights (.safetensors files), so it can't run with MLX."
         case .badResponse(let filename, let statusCode):
             return "Hugging Face returned \(statusCode) for \(filename)."
         case .emptyRepository(let repository):
@@ -560,7 +717,14 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
     private var fileHandle: FileHandle?
     private var baseBytesWritten: Int64 = 0
     private var bytesWrittenInRequest: Int64 = 0
+    private var lastReportedBytes: Int64 = 0
     private var deferredError: Error?
+
+    /// Data arrives in small chunks, tens of thousands per model. Reporting each one would flood
+    /// the main thread, so report about every 0.25% of the file (at least 4 MB).
+    private var progressStep: Int64 {
+        max((expectedSize ?? 0) / 400, 4 * 1_024 * 1_024)
+    }
 
     init(
         partialURL: URL,
@@ -633,6 +797,7 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
                 self.fileHandle = handle
                 self.baseBytesWritten = baseBytes
                 self.bytesWrittenInRequest = 0
+                self.lastReportedBytes = baseBytes
             }
 
             progress(baseBytes)
@@ -651,23 +816,31 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
         didReceive data: Data
     ) {
         var shouldCancel = false
+        var shouldReport = false
         let update = lock.withLock {
             do {
                 try fileHandle?.write(contentsOf: data)
                 bytesWrittenInRequest += Int64(data.count)
-                return baseBytesWritten + bytesWrittenInRequest
             } catch {
                 deferredError = error
                 shouldCancel = true
-                return baseBytesWritten + bytesWrittenInRequest
             }
+
+            let written = baseBytesWritten + bytesWrittenInRequest
+            if written - lastReportedBytes >= progressStep {
+                lastReportedBytes = written
+                shouldReport = true
+            }
+            return written
         }
 
         if shouldCancel {
             dataTask.cancel()
         }
 
-        progress(update)
+        if shouldReport {
+            progress(update)
+        }
     }
 
     func urlSession(
@@ -705,7 +878,8 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
             let attributes = try fileManager.attributesOfItem(atPath: partialURL.path)
             let partialSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
 
-            guard partialSize >= expectedSize else {
+            // A bigger file is as wrong as a smaller one: it means bytes were written twice.
+            guard partialSize == expectedSize else {
                 throw HuggingFaceDownloadError.incompleteFile(partialURL.lastPathComponent)
             }
         }

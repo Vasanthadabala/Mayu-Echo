@@ -1,10 +1,16 @@
 import Foundation
 
 actor RemoteAPIEngine: LLMEngine {
-    nonisolated let name = "API"
-
     private var generationTask: Task<Void, Never>?
     private var generationID: UUID?
+    /// Each chat has its own engine, so what's learned about servers is kept in one place for
+    /// all of them. Otherwise every new chat would have to learn it again.
+    private static let knowledge = RemoteServerKnowledge()
+
+    private static let maximumRetries = 2
+    /// How long to go without a model's details after asking for them failed. Without this,
+    /// they'd be asked for again before every step of an agent's turn.
+    private static let failedInfoLifetime: TimeInterval = 60
 
     func availableModels() async throws -> [LLMModel] {
         APIProviderCatalog.allModels
@@ -17,15 +23,11 @@ actor RemoteAPIEngine: LLMEngine {
         // Remote connections don't require an explicit load step.
     }
 
-    func unload(model: LLMModel) async throws {
-        // No persistent local state to release.
-    }
-
     func streamChat(
         messages: [LLMMessage],
         model: LLMModel,
         options: LLMGenerationOptions,
-        toolsEnabled: Bool
+        toolAccess: AgentToolAccess
     ) async -> AsyncThrowingStream<LLMStreamEvent, Error> {
         generationTask?.cancel()
 
@@ -36,7 +38,7 @@ actor RemoteAPIEngine: LLMEngine {
                 messages: messages,
                 model: model,
                 options: options,
-                toolsEnabled: toolsEnabled,
+                toolAccess: toolAccess,
                 continuation: stream.continuation
             )
             clearGenerationTask(id: generationID)
@@ -70,7 +72,7 @@ actor RemoteAPIEngine: LLMEngine {
         messages: [LLMMessage],
         model: LLMModel,
         options: LLMGenerationOptions,
-        toolsEnabled: Bool,
+        toolAccess: AgentToolAccess,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async {
         do {
@@ -79,30 +81,39 @@ actor RemoteAPIEngine: LLMEngine {
                 throw LLMEngineError.providerUnavailable(model.displayName)
             }
 
-            guard let apiKey = APIProviderCatalog.apiKey(for: config),
-                  !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let apiKey = APIProviderCatalog.apiKey(for: config)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            // Ollama, LM Studio, and similar servers on this Mac don't use keys.
+            guard !apiKey.isEmpty || config.isLocalServer else {
                 throw LLMEngineError.dependencyMissing("API key for \(config.name)")
             }
 
-            switch config.format {
+            let request = RemoteChatRequest(
+                config: config,
+                apiKey: apiKey,
+                messages: messages,
+                options: options,
+                toolAccess: toolAccess
+            )
+            let (bytes, format, adjustments) = try await send(request)
+            let usesPromptedTools = toolAccess.allowsTools && adjustments.contains(.promptedTools)
+
+            switch format {
             case .openAICompatible:
-                try await streamOpenAICompatible(
-                    config: config,
-                    apiKey: apiKey,
-                    messages: messages,
-                    options: options,
-                    toolsEnabled: toolsEnabled,
+                try await readOpenAIStream(
+                    bytes,
+                    usesPromptedTools: usesPromptedTools,
+                    continuation: continuation
+                )
+            case .openAIResponses:
+                try await readResponsesStream(
+                    bytes,
+                    usesPromptedTools: usesPromptedTools,
                     continuation: continuation
                 )
             case .anthropicCompatible:
-                try await streamAnthropicCompatible(
-                    config: config,
-                    apiKey: apiKey,
-                    messages: messages,
-                    options: options,
-                    toolsEnabled: toolsEnabled,
-                    continuation: continuation
-                )
+                try await readAnthropicStream(bytes, continuation: continuation)
             }
 
             continuation.yield(.completed)
@@ -112,216 +123,397 @@ actor RemoteAPIEngine: LLMEngine {
         }
     }
 
-    // MARK: - OpenAI-compatible
+    // MARK: - Sending
 
-    private func streamOpenAICompatible(
-        config: APIProviderConfig,
-        apiKey: String,
-        messages: [LLMMessage],
-        options: LLMGenerationOptions,
-        toolsEnabled: Bool,
-        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
-    ) async throws {
-        guard let url = URL(string: "\(config.normalizedBaseURL)/chat/completions") else {
-            throw LLMEngineError.invalidEndpoint(config.baseURL)
+    /// Sends the request. If the server rejects part of it, changes the request and tries
+    /// again. If the server is busy, waits briefly and tries again.
+    ///
+    /// - Returns: The reply, along with the format and adjustments that worked.
+    private func send(_ request: RemoteChatRequest) async throws -> (
+        bytes: URLSession.AsyncBytes,
+        format: APIProviderFormat,
+        adjustments: Set<RequestAdjustment>
+    ) {
+        // Includes the format, because the same server can accept different things in each.
+        let key = [request.config.format.rawValue, request.config.normalizedBaseURL, request.config.modelID]
+            .joined(separator: "|")
+        var recovery = RequestRecovery(
+            request,
+            info: await info(for: request, key: key),
+            limits: await Self.knowledge.limits(for: key) ?? ServerLimits()
+        )
+        var retries = 0
+
+        while true {
+            try Task.checkCancellation()
+
+            let (bytes, response) = try await URLSession.shared.bytes(
+                for: recovery.request.urlRequest(adjustments: recovery.limits.adjustments)
+            )
+
+            guard let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else {
+                await Self.knowledge.setLimits(recovery.limits, for: key)
+                return (bytes, recovery.request.format, recovery.limits.adjustments)
+            }
+
+            let body = try await Self.errorBody(from: bytes)
+            let message = Self.friendlyErrorMessage(from: body, statusCode: http.statusCode)
+
+            if recovery.recover(
+                from: Self.explanation(in: body),
+                parameter: Self.blamedParameter(in: body),
+                statusCode: http.statusCode
+            ) {
+                continue
+            }
+
+            if retries < Self.maximumRetries,
+               let delay = Self.retryDelay(for: http, attempt: retries) {
+                retries += 1
+                try await Task.sleep(for: .seconds(delay))
+                continue
+            }
+
+            throw LLMEngineError.apiError(message)
+        }
+    }
+
+    private func info(for request: RemoteChatRequest, key: String) async -> APIModelInfo? {
+        if let known = await Self.knowledge.info(for: key) {
+            return known
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-
-        // Optional OpenRouter-specific headers (appear on leaderboards)
-        if config.isOpenRouter {
-            request.setValue("https://mayu.app", forHTTPHeaderField: "HTTP-Referer")
-            request.setValue("Mayu Echo", forHTTPHeaderField: "X-Title")
+        guard let infoRequest = APIModelInfo.request(for: request.config, apiKey: request.apiKey) else {
+            return nil
         }
 
-        var payload: [String: Any] = [
-            "model": config.modelID,
-            "stream": true,
-            "temperature": options.temperature,
-            "top_p": options.topP,
-            "max_tokens": options.maxTokens,
-            "messages": messages.map(openAIMessageJSON)
-        ]
-
-        if toolsEnabled {
-            payload["tools"] = ProjectAgentTools.toolSchemas
+        guard let (data, response) = try? await URLSession.shared.data(for: infoRequest),
+              let statusCode = (response as? HTTPURLResponse)?.statusCode else {
+            // Offline or timed out. A cancelled request says nothing about the server.
+            if !Task.isCancelled {
+                await Self.knowledge.setInfo(nil, for: key, lasting: Self.failedInfoLifetime)
+            }
+            return nil
         }
 
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        switch statusCode {
+        case 200:
+            let info = APIModelInfo.parse(data, for: request.config)
+            await Self.knowledge.setInfo(info, for: key)
+            return info
+        case 404, 405:
+            // It isn't offered here, so don't ask again.
+            await Self.knowledge.setInfo(nil, for: key)
+            return nil
+        default:
+            // Something that might change, like an invalid key or a busy server.
+            await Self.knowledge.setInfo(nil, for: key, lasting: Self.failedInfoLifetime)
+            return nil
+        }
+    }
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        try await validate(response: response, bytes: bytes)
+    /// How long to wait before trying again, or nil if waiting won't help.
+    static func retryDelay(for response: HTTPURLResponse, attempt: Int) -> TimeInterval? {
+        guard [429, 502, 503, 504, 529].contains(response.statusCode) else {
+            return nil
+        }
 
-        var pendingToolCalls: [Int: PendingToolCall] = [:]
+        if let header = response.value(forHTTPHeaderField: "Retry-After"),
+           let seconds = TimeInterval(header) {
+            // A long wait usually means a daily limit. Better to show that than to hang.
+            return seconds <= 15 ? max(seconds, 0.5) : nil
+        }
+
+        return 1.5 * pow(2, Double(attempt))
+    }
+
+    private static func errorBody(from bytes: URLSession.AsyncBytes) async throws -> String {
+        var body = ""
 
         for try await line in bytes.lines {
-            guard !Task.isCancelled else {
-                return
-            }
+            body += line
 
-            guard line.hasPrefix("data:") else {
-                continue
-            }
-
-            let payloadText = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-
-            guard payloadText != "[DONE]" else {
+            if body.count > 4_000 {
                 break
             }
+        }
 
-            guard let data = payloadText.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let first = choices.first,
-                  let delta = first["delta"] as? [String: Any] else {
+        return body
+    }
+
+    /// Providers (OpenAI/OpenRouter-compatible) return errors as JSON, most commonly
+    /// `{"error": {"message": "...", ...}}`. Surface just that message instead of the raw
+    /// body — dumping the full JSON (codes, user IDs, etc.) as the assistant's reply reads
+    /// like the app is broken rather than like a clear error.
+    static func friendlyErrorMessage(from bodyText: String, statusCode: Int) -> String {
+        explanation(in: bodyText) ?? "The request failed (HTTP \(statusCode))."
+    }
+
+    /// What the server says went wrong. Nil if it doesn't say.
+    private static func explanation(in bodyText: String) -> String? {
+        errorJSON(in: bodyText).flatMap(errorMessage)
+    }
+
+    /// The setting the server says is wrong. Nil if it doesn't say.
+    private static func blamedParameter(in bodyText: String) -> String? {
+        (errorJSON(in: bodyText)?["error"] as? [String: Any])?["param"] as? String
+    }
+
+    private static func errorJSON(in bodyText: String) -> [String: Any]? {
+        let object = try? JSONSerialization.jsonObject(with: Data(bodyText.utf8))
+
+        // Gemini puts its errors in a list.
+        return object as? [String: Any] ?? (object as? [[String: Any]])?.first
+    }
+
+    static func errorMessage(in json: [String: Any]) -> String? {
+        if let error = json["error"] as? [String: Any] {
+            // OpenRouter puts the upstream provider's actual reason in the metadata.
+            if let metadata = error["metadata"] as? [String: Any],
+               let raw = metadata["raw"] as? String, !raw.isEmpty {
+                let detail = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                return detail.flatMap { errorMessage(in: $0) } ?? raw
+            }
+
+            return error["message"] as? String
+        }
+
+        // Servers built with FastAPI list each field that has a problem. Only the name and
+        // the explanation are used, because the rest can repeat what was sent.
+        if let problems = json["detail"] as? [[String: Any]] {
+            let messages = problems.compactMap { problem -> String? in
+                guard let message = problem["msg"] as? String else {
+                    return nil
+                }
+                let field = (problem["loc"] as? [Any])?.last.map { "\($0): " } ?? ""
+                return field + message
+            }
+
+            return messages.isEmpty ? nil : messages.joined(separator: "\n")
+        }
+
+        return ["error", "message", "detail"].lazy.compactMap { json[$0] as? String }.first
+    }
+
+    /// Reads the JSON from one line of a server-sent event stream.
+    private static func eventJSON(from line: String) -> [String: Any]? {
+        guard line.hasPrefix("data:") else {
+            return nil
+        }
+
+        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        return (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any]
+    }
+
+    // MARK: - OpenAI-compatible responses
+
+    private func readOpenAIStream(
+        _ bytes: URLSession.AsyncBytes,
+        usesPromptedTools: Bool,
+        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
+    ) async throws {
+        var pendingToolCalls: [Int: PendingToolCall] = [:]
+        var progress = ToolCallProgressThrottle()
+        var replyFields = OpenAIReplyFields()
+        var filter = ToolAwareStreamFilter()
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+
+            guard let json = Self.eventJSON(from: line) else {
+                if line.hasPrefix("data:"), line.hasSuffix("[DONE]") {
+                    break
+                }
                 continue
+            }
+
+            // Servers can fail partway through, after the response already started as a 200.
+            if json["error"] != nil, let message = Self.errorMessage(in: json) {
+                throw LLMEngineError.apiError(message)
+            }
+
+            // Usage usually comes in its own event with no choices.
+            if let usage = json["usage"] as? [String: Any] {
+                continuation.yield(.usage(TokenUsage(
+                    inputTokens: usage["prompt_tokens"] as? Int,
+                    outputTokens: usage["completion_tokens"] as? Int
+                )))
+            }
+
+            guard let choice = (json["choices"] as? [[String: Any]])?.first else {
+                continue
+            }
+
+            if choice["finish_reason"] as? String == "length" {
+                continuation.yield(.reachedTokenLimit)
+            }
+
+            guard let delta = choice["delta"] as? [String: Any] else {
+                continue
+            }
+
+            replyFields.add(delta)
+
+            // DeepSeek, vLLM, and LM Studio use the first name; OpenRouter and Ollama the second.
+            if let reasoning = (delta["reasoning_content"] ?? delta["reasoning"]) as? String,
+               !reasoning.isEmpty {
+                continuation.yield(.reasoning(reasoning))
             }
 
             if let content = delta["content"] as? String, !content.isEmpty {
-                continuation.yield(.token(content))
+                let visible = usesPromptedTools ? filter.consume(content) : content
+
+                if !visible.isEmpty {
+                    continuation.yield(.token(visible))
+                }
             }
 
-            if let toolCallDeltas = delta["tool_calls"] as? [[String: Any]] {
-                for toolCallDelta in toolCallDeltas {
-                    guard let index = toolCallDelta["index"] as? Int else {
-                        continue
-                    }
+            for (position, toolCallDelta) in ((delta["tool_calls"] as? [[String: Any]]) ?? []).enumerated() {
+                // Some servers leave out the index when they send each call whole.
+                let index = toolCallDelta["index"] as? Int ?? (pendingToolCalls.count + position)
+                replyFields.add(extraContent: toolCallDelta["extra_content"], toCallAt: index)
 
-                    var pending = pendingToolCalls[index] ?? PendingToolCall()
+                // Changed in place. Copying the call out and back in copied all of its arguments
+                // so far for every fragment.
+                pendingToolCalls[index, default: PendingToolCall()].add(toolCallDelta)
 
-                    if let id = toolCallDelta["id"] as? String {
-                        pending.id = id
-                    }
-
-                    if let function = toolCallDelta["function"] as? [String: Any] {
-                        if let name = function["name"] as? String {
-                            pending.name = (pending.name ?? "") + name
-                        }
-
-                        if let argumentsFragment = function["arguments"] as? String {
-                            pending.arguments += argumentsFragment
-                        }
-                    }
-
-                    pendingToolCalls[index] = pending
-
-                    if let name = pending.name {
-                        continuation.yield(.toolCallProgress(index: index, name: name, argumentsJSON: pending.arguments))
-                    }
+                if let pending = pendingToolCalls[index], let name = pending.name,
+                   progress.isDue(index, length: pending.arguments.utf8.count) {
+                    continuation.yield(.toolCallProgress(index: index, name: name, argumentsJSON: pending.arguments))
                 }
             }
         }
 
-        finalizeOpenAIToolCalls(pendingToolCalls, continuation: continuation)
-    }
-
-    private func finalizeOpenAIToolCalls(
-        _ pendingToolCalls: [Int: PendingToolCall],
-        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
-    ) {
-        guard !pendingToolCalls.isEmpty else {
-            return
+        if usesPromptedTools {
+            continuation.finishToolAwareStream(&filter)
         }
 
-        let toolCalls = pendingToolCalls
-            .sorted { $0.key < $1.key }
-            .compactMap { _, pending -> ToolCallRequest? in
-                guard let id = pending.id, let name = pending.name else {
-                    return nil
-                }
+        var toolCalls: [ToolCallRequest] = []
+        var callIDs: [Int: String] = [:]
 
-                return ToolCallRequest(id: id, name: name, argumentsJSON: pending.arguments)
+        for (index, pending) in pendingToolCalls.sorted(by: { $0.key < $1.key }) {
+            guard let name = pending.name else {
+                continue
             }
+
+            // The last fragments may have been held back.
+            if progress.isUnreported(index, length: pending.arguments.utf8.count) {
+                continuation.yield(.toolCallProgress(index: index, name: name, argumentsJSON: pending.arguments))
+            }
+
+            let id = pending.id ?? UUID().uuidString
+            callIDs[index] = id
+            toolCalls.append(ToolCallRequest(id: id, name: name, argumentsJSON: pending.arguments))
+        }
 
         if !toolCalls.isEmpty {
+            if let reply = replyFields.reply(callIDs: callIDs) {
+                continuation.yield(.providerReply(reply))
+            }
+
             continuation.yield(.toolCalls(toolCalls))
         }
     }
 
-    // MARK: - Anthropic-compatible
+    // MARK: - Responses API replies
 
-    private func streamAnthropicCompatible(
-        config: APIProviderConfig,
-        apiKey: String,
-        messages: [LLMMessage],
-        options: LLMGenerationOptions,
-        toolsEnabled: Bool,
+    private func readResponsesStream(
+        _ bytes: URLSession.AsyncBytes,
+        usesPromptedTools: Bool,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
-        guard let url = URL(string: "\(config.normalizedBaseURL)/messages") else {
-            throw LLMEngineError.invalidEndpoint(config.baseURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-
-        let systemText = messages.first { $0.role == .system }?.content
-        let conversationMessages = anthropicMessageBlocks(from: messages.filter { $0.role != .system })
-
-        var payload: [String: Any] = [
-            "model": config.modelID,
-            "stream": true,
-            "max_tokens": options.maxTokens,
-            "temperature": options.temperature,
-            "top_p": options.topP,
-            "messages": conversationMessages
-        ]
-
-        if let systemText, !systemText.isEmpty {
-            payload["system"] = systemText
-        }
-
-        if toolsEnabled {
-            payload["tools"] = ProjectAgentTools.anthropicToolSchemas
-        }
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        try await validate(response: response, bytes: bytes)
-
-        var blocks: [Int: AnthropicBlock] = [:]
-
-        func finalizeToolCalls() {
-            let toolCalls = blocks
-                .sorted { $0.key < $1.key }
-                .compactMap { _, block -> ToolCallRequest? in
-                    guard block.type == "tool_use", let id = block.id, let name = block.name else {
-                        return nil
-                    }
-
-                    return ToolCallRequest(id: id, name: name, argumentsJSON: block.accumulated)
-                }
-
-            if !toolCalls.isEmpty {
-                continuation.yield(.toolCalls(toolCalls))
-            }
-        }
+        var stream = ResponsesStream()
+        var filter = ToolAwareStreamFilter()
 
         for try await line in bytes.lines {
-            guard !Task.isCancelled else {
-                return
-            }
+            try Task.checkCancellation()
 
-            guard line.hasPrefix("data:") else {
+            guard let json = Self.eventJSON(from: line) else {
                 continue
             }
 
-            let payloadText = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            for event in try stream.read(json) {
+                guard usesPromptedTools, case .token(let text) = event else {
+                    continuation.yield(event)
+                    continue
+                }
 
-            guard let data = payloadText.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let visible = filter.consume(text)
+
+                if !visible.isEmpty {
+                    continuation.yield(.token(visible))
+                }
+            }
+
+            if stream.isFinished {
+                break
+            }
+        }
+
+        let calls = try stream.finish()
+
+        if usesPromptedTools {
+            continuation.finishToolAwareStream(&filter)
+        }
+
+        for event in calls {
+            continuation.yield(event)
+        }
+    }
+
+    // MARK: - Anthropic-compatible responses
+
+    private func readAnthropicStream(
+        _ bytes: URLSession.AsyncBytes,
+        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
+    ) async throws {
+        var blocks: [Int: AnthropicBlock] = [:]
+        var progress = ToolCallProgressThrottle()
+
+        func reportProgress(ofBlockAt index: Int, isFinal: Bool) {
+            guard let block = blocks[index], let name = block.name else {
+                return
+            }
+
+            let length = block.accumulated.utf8.count
+
+            guard isFinal ? progress.isUnreported(index, length: length) : progress.isDue(index, length: length) else {
+                return
+            }
+
+            continuation.yield(.toolCallProgress(index: index, name: name, argumentsJSON: block.accumulated))
+        }
+
+        func reportUsage(_ usage: Any?) {
+            guard let usage = usage as? [String: Any] else {
+                return
+            }
+
+            // Cached input is counted separately, but it's still part of the prompt.
+            let input = (usage["input_tokens"] as? Int).map { tokens in
+                tokens
+                    + (usage["cache_read_input_tokens"] as? Int ?? 0)
+                    + (usage["cache_creation_input_tokens"] as? Int ?? 0)
+            }
+
+            continuation.yield(.usage(TokenUsage(
+                inputTokens: input,
+                outputTokens: usage["output_tokens"] as? Int
+            )))
+        }
+
+        stream: for try await line in bytes.lines {
+            try Task.checkCancellation()
+
+            guard let json = Self.eventJSON(from: line),
                   let type = json["type"] as? String else {
                 continue
             }
 
             switch type {
+            case "message_start":
+                reportUsage((json["message"] as? [String: Any])?["usage"])
+
             case "content_block_start":
                 guard let index = json["index"] as? Int,
                       let contentBlock = json["content_block"] as? [String: Any],
@@ -331,9 +523,19 @@ actor RemoteAPIEngine: LLMEngine {
 
                 var block = AnthropicBlock(type: blockType)
 
-                if blockType == "tool_use" {
-                    block.id = contentBlock["id"] as? String
+                switch blockType {
+                case "tool_use":
+                    block.id = contentBlock["id"] as? String ?? UUID().uuidString
                     block.name = contentBlock["name"] as? String
+                case "text":
+                    block.accumulated = contentBlock["text"] as? String ?? ""
+                case "thinking":
+                    block.accumulated = contentBlock["thinking"] as? String ?? ""
+                    block.signature = contentBlock["signature"] as? String ?? ""
+                case "redacted_thinking":
+                    block.accumulated = contentBlock["data"] as? String ?? ""
+                default:
+                    break
                 }
 
                 blocks[index] = block
@@ -346,56 +548,379 @@ actor RemoteAPIEngine: LLMEngine {
                 if let text = delta["text"] as? String {
                     blocks[index]?.accumulated += text
                     continuation.yield(.token(text))
+                } else if let thinking = delta["thinking"] as? String {
+                    blocks[index]?.accumulated += thinking
+                    // Claude sends empty thinking when it's hidden.
+                    if !thinking.isEmpty {
+                        continuation.yield(.reasoning(thinking))
+                    }
+                } else if let signature = delta["signature"] as? String {
+                    blocks[index]?.signature += signature
                 } else if let partialJSON = delta["partial_json"] as? String {
                     blocks[index]?.accumulated += partialJSON
-
-                    if let name = blocks[index]?.name {
-                        continuation.yield(.toolCallProgress(index: index, name: name, argumentsJSON: blocks[index]?.accumulated ?? ""))
-                    }
+                    reportProgress(ofBlockAt: index, isFinal: false)
                 }
 
+            case "content_block_stop":
+                // The last fragments may have been held back.
+                if let index = json["index"] as? Int {
+                    reportProgress(ofBlockAt: index, isFinal: true)
+                }
+
+            case "message_delta":
+                reportUsage(json["usage"])
+
+                if (json["delta"] as? [String: Any])?["stop_reason"] as? String == "max_tokens" {
+                    continuation.yield(.reachedTokenLimit)
+                }
+
+            case "error":
+                throw LLMEngineError.apiError(
+                    Self.errorMessage(in: json) ?? "The provider stopped responding partway through."
+                )
+
             case "message_stop":
-                finalizeToolCalls()
-                return
+                break stream
 
             default:
                 continue
             }
         }
 
-        finalizeToolCalls()
+        let orderedBlocks = blocks.sorted { $0.key < $1.key }.map(\.value)
+        let toolCalls = orderedBlocks
+            .compactMap { block -> ToolCallRequest? in
+                guard block.type == "tool_use", let name = block.name else {
+                    return nil
+                }
+
+                return ToolCallRequest(
+                    id: block.id ?? UUID().uuidString,
+                    name: name,
+                    argumentsJSON: block.accumulated
+                )
+            }
+
+        if !toolCalls.isEmpty {
+            if let reply = AnthropicBlock.reply(from: orderedBlocks) {
+                continuation.yield(.providerReply(reply))
+            }
+
+            continuation.yield(.toolCalls(toolCalls))
+        }
+    }
+}
+
+// MARK: - Building requests
+
+/// Everything needed to build the HTTP request, so it can be rebuilt with different
+/// adjustments when a server rejects the first try.
+nonisolated struct RemoteChatRequest: Sendable {
+    let config: APIProviderConfig
+    let apiKey: String
+    let messages: [LLMMessage]
+    let options: LLMGenerationOptions
+    let toolAccess: AgentToolAccess
+    /// The connection's format, unless the model needs the Responses API.
+    var format: APIProviderFormat
+    /// The longest reply to allow, including any thinking.
+    var replyTokens: Int
+    /// Nil leaves it up to the model.
+    var effort: ReasoningEffort?
+    /// Lets Claude decide how much to think. Some models only think if this is on.
+    var usesAdaptiveThinking = false
+    /// Whether to send back the model's thinking from this turn.
+    var returnsThinking = true
+
+    init(
+        config: APIProviderConfig,
+        apiKey: String,
+        messages: [LLMMessage],
+        options: LLMGenerationOptions,
+        toolAccess: AgentToolAccess
+    ) {
+        self.config = config
+        self.apiKey = apiKey
+        self.messages = messages
+        self.options = options
+        self.toolAccess = toolAccess
+        self.format = config.format
+        self.replyTokens = options.maxTokens
+    }
+
+    var hasThinkingToReturn: Bool {
+        returnsThinking && messages.contains { $0.providerReply != nil }
+    }
+
+    var hasImages: Bool {
+        messages.contains { message in
+            message.attachments?.contains { $0.kind == .image } ?? false
+        }
+    }
+
+    func urlRequest(adjustments: Set<RequestAdjustment>) throws -> URLRequest {
+        guard let url = URL(string: "\(config.normalizedBaseURL)/\(format.endpoint)") else {
+            throw LLMEngineError.invalidEndpoint(config.baseURL)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        // Local servers can take minutes to load a model and read a long prompt before they
+        // send anything. The default limit of 60 seconds would cut them off.
+        request.timeoutInterval = 600
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        switch format {
+        case .openAICompatible, .openAIResponses:
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+
+            // Optional OpenRouter-specific headers (appear on leaderboards)
+            if config.isOpenRouter {
+                request.setValue("https://mayu.app", forHTTPHeaderField: "HTTP-Referer")
+                request.setValue("Mayu Echo", forHTTPHeaderField: "X-Title")
+            }
+
+        case .anthropicCompatible:
+            if !apiKey.isEmpty {
+                request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            }
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        }
+
+        // Always in the same order, so requests that start the same can use the provider's
+        // cache, and don't look as if the history changed.
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: payload(adjustments: adjustments),
+            options: .sortedKeys
+        )
+        return request
+    }
+
+    func payload(adjustments: Set<RequestAdjustment>) -> [String: Any] {
+        let usesPromptedTools = toolAccess.allowsTools && adjustments.contains(.promptedTools)
+        var prepared = adjustments.contains(.omitImages)
+            ? ConversationHistory.replacingImages(in: messages)
+            : messages
+
+        if usesPromptedTools {
+            prepared = LocalToolProtocol.prepare(prepared, access: toolAccess)
+        }
+
+        let offersTools = toolAccess.allowsTools && !usesPromptedTools
+
+        switch format {
+        case .openAICompatible:
+            return openAIPayload(prepared, offersTools: offersTools, adjustments: adjustments)
+        case .openAIResponses:
+            return responsesPayload(prepared, offersTools: offersTools, adjustments: adjustments)
+        case .anthropicCompatible:
+            return anthropicPayload(prepared, offersTools: offersTools, adjustments: adjustments)
+        }
+    }
+
+    // MARK: OpenAI format
+
+    private func openAIPayload(
+        _ messages: [LLMMessage],
+        offersTools: Bool,
+        adjustments: Set<RequestAdjustment>
+    ) -> [String: Any] {
+        var payload: [String: Any] = [
+            "model": config.modelID,
+            "stream": true,
+            "messages": messages.map {
+                openAIMessage($0, includesReasoning: adjustments.contains(.includeReasoning))
+            }
+        ]
+
+        payload[adjustments.contains(.useMaxCompletionTokens) ? "max_completion_tokens" : "max_tokens"] = replyTokens
+
+        if let effort {
+            if config.isOpenRouter {
+                payload["reasoning"] = ["effort": effort.rawValue]
+            } else {
+                payload["reasoning_effort"] = effort.rawValue
+            }
+        }
+
+        if !adjustments.contains(.dropTemperature) {
+            payload["temperature"] = options.temperature
+        }
+
+        if !adjustments.contains(.dropTopP) {
+            payload["top_p"] = options.topP
+        }
+
+        // Asks for token counts at the end of the stream.
+        if !adjustments.contains(.dropStreamOptions) {
+            payload["stream_options"] = ["include_usage": true]
+        }
+
+        if offersTools {
+            payload["tools"] = ProjectAgentTools.toolSchemas(for: toolAccess)
+        }
+
+        return payload
+    }
+
+    /// Maps a message to OpenAI's chat-completions JSON shape, including the
+    /// `tool_calls` array on assistant messages and `tool_call_id` on tool results —
+    /// both required for the model to correctly follow a multi-turn tool-use exchange.
+    private func openAIMessage(_ message: LLMMessage, includesReasoning: Bool) -> [String: Any] {
+        switch message.role {
+        case .system:
+            return ["role": "system", "content": message.content]
+
+        case .tool:
+            return [
+                "role": "tool",
+                "content": message.content,
+                "tool_call_id": message.toolCallID ?? ""
+            ]
+
+        case .assistant:
+            let providerReply = returnsThinking ? message.providerReply : nil
+            var json: [String: Any] = ["role": "assistant", "content": message.content]
+
+            if includesReasoning {
+                json["reasoning_content"] = message.reasoning ?? ""
+            }
+
+            json.merge(providerReply?.openAIMessageFields ?? [:]) { _, original in original }
+
+            if let toolCalls = message.toolCalls, !toolCalls.isEmpty {
+                json["tool_calls"] = toolCalls.map { call -> [String: Any] in
+                    var callJSON: [String: Any] = [
+                        "id": call.id,
+                        "type": "function",
+                        "function": ["name": call.name, "arguments": call.argumentsJSON]
+                    ]
+                    callJSON["extra_content"] = providerReply?.extraContent(forToolCall: call.id)
+                    return callJSON
+                }
+            }
+
+            return json
+
+        case .user:
+            let images = message.attachments?.filter { $0.kind == .image } ?? []
+
+            // Plain text stays a plain string, because some servers only accept that.
+            guard !images.isEmpty else {
+                return ["role": "user", "content": message.content]
+            }
+
+            var parts: [[String: Any]] = images.map { image in
+                [
+                    "type": "image_url",
+                    "image_url": ["url": "data:\(image.mimeType);base64,\(image.base64)"]
+                ]
+            }
+
+            if !message.content.isEmpty {
+                parts.append(["type": "text", "text": message.content])
+            }
+
+            return ["role": "user", "content": parts]
+        }
+    }
+
+    // MARK: Anthropic format
+
+    private func anthropicPayload(
+        _ messages: [LLMMessage],
+        offersTools: Bool,
+        adjustments: Set<RequestAdjustment>
+    ) -> [String: Any] {
+        var payload: [String: Any] = [
+            "model": config.modelID,
+            "stream": true,
+            "max_tokens": replyTokens,
+            "messages": anthropicMessages(from: messages.filter { $0.role != .system })
+        ]
+
+        if let effort {
+            payload["output_config"] = ["effort": effort.rawValue]
+        }
+
+        if usesAdaptiveThinking {
+            // Without a summary, there'd be a long wait with nothing to see. It costs nothing.
+            payload["thinking"] = ["type": "adaptive", "display": "summarized"]
+        }
+
+        // Only temperature: newer Claude models reject requests that also set top_p. It can't
+        // be changed while Claude is thinking.
+        if !adjustments.contains(.dropTemperature), !usesAdaptiveThinking {
+            payload["temperature"] = options.temperature
+        }
+
+        // Anthropic takes one system prompt, so combine them instead of dropping the rest.
+        let systemText = messages
+            .filter { $0.role == .system }
+            .map(\.content)
+            .joined(separator: "\n\n")
+
+        if !systemText.isEmpty {
+            payload["system"] = systemText
+        }
+
+        if offersTools {
+            payload["tools"] = ProjectAgentTools.anthropicToolSchemas(for: toolAccess)
+        }
+
+        return payload
     }
 
     /// Anthropic's Messages API requires strict user/assistant alternation starting with
     /// "user", and structured content blocks (not plain strings) once tool use is involved.
-    private func anthropicMessageBlocks(from messages: [LLMMessage]) -> [[String: Any]] {
-        var result: [[String: Any]] = []
+    private func anthropicMessages(from messages: [LLMMessage]) -> [[String: Any]] {
+        var result: [(role: String, content: [[String: Any]])] = []
 
         func append(role: String, block: [String: Any]) {
-            if let lastIndex = result.indices.last, result[lastIndex]["role"] as? String == role {
-                var content = result[lastIndex]["content"] as? [[String: Any]] ?? []
-                content.append(block)
-                result[lastIndex]["content"] = content
+            if let last = result.last, last.role == role {
+                result[result.count - 1].content.append(block)
             } else {
-                result.append(["role": role, "content": [block]])
+                result.append((role, [block]))
             }
         }
 
+        // The API rejects empty text blocks.
+        func appendText(_ text: String, role: String) {
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                append(role: role, block: ["type": "text", "text": text])
+            }
+        }
+
+        let returnedBlocks = repliesToReturn(in: messages, parts: \.anthropicBlocks)
+
         for message in messages {
+            if let blocks = returnedBlocks[message.id] {
+                blocks.forEach { append(role: "assistant", block: $0) }
+                continue
+            }
+
             switch message.role {
             case .system:
                 continue
 
             case .user:
-                append(role: "user", block: ["type": "text", "text": message.content])
+                for image in message.attachments ?? [] where image.kind == .image {
+                    append(role: "user", block: [
+                        "type": "image",
+                        "source": [
+                            "type": "base64",
+                            "media_type": image.mimeType,
+                            "data": image.base64
+                        ]
+                    ])
+                }
+
+                appendText(message.content, role: "user")
 
             case .assistant:
-                var addedAny = false
-
-                if !message.content.isEmpty {
-                    append(role: "assistant", block: ["type": "text", "text": message.content])
-                    addedAny = true
-                }
+                appendText(message.content, role: "assistant")
 
                 for call in message.toolCalls ?? [] {
                     let input = (try? JSONSerialization.jsonObject(
@@ -408,11 +933,6 @@ actor RemoteAPIEngine: LLMEngine {
                         "name": call.name,
                         "input": input
                     ])
-                    addedAny = true
-                }
-
-                if !addedAny {
-                    append(role: "assistant", block: ["type": "text", "text": " "])
                 }
 
             case .tool:
@@ -424,93 +944,183 @@ actor RemoteAPIEngine: LLMEngine {
             }
         }
 
-        if let first = result.first, first["role"] as? String != "user" {
-            result.insert(["role": "user", "content": [["type": "text", "text": "(continued)"]]], at: 0)
+        if let first = result.first, first.role != "user" {
+            result.insert(("user", [["type": "text", "text": "(continued)"]]), at: 0)
         }
 
-        return result
+        return result.map { ["role": $0.role, "content": $0.content] }
     }
 
-    // MARK: - Shared
-
-    private func validate(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
-        guard let httpResponse = response as? HTTPURLResponse else {
-            return
+    /// The model's replies from this turn, to send back exactly as they arrived.
+    ///
+    /// Models need their thinking back with the results of the tools they called. It can be
+    /// left out of earlier turns. Claude doesn't allow it to be left out from between two
+    /// replies that include theirs, and OpenAI may ignore what comes after the gap. So it's
+    /// either every reply in this turn or none.
+    ///
+    /// - Parameter parts: Gets the parts of a reply, or nil if it's in another format.
+    func repliesToReturn(
+        in messages: [LLMMessage],
+        parts: (ProviderReply) -> [[String: Any]]?
+    ) -> [LLMMessage.ID: [[String: Any]]] {
+        let turnStart = messages.lastIndex { $0.role == .user }.map { $0 + 1 } ?? messages.startIndex
+        let replies = messages[turnStart...].filter { $0.role == .assistant }
+        let returned = replies.compactMap { reply in
+            reply.providerReply.flatMap(parts).map { (reply.id, $0) }
         }
 
-        guard !(200..<300).contains(httpResponse.statusCode) else {
-            return
+        guard returnsThinking, returned.count == replies.count else {
+            return [:]
         }
 
-        var bodyText = ""
-
-        for try await line in bytes.lines {
-            bodyText += line
-            if bodyText.count > 2_000 {
-                break
-            }
-        }
-
-        let detail = bodyText.isEmpty ? "HTTP \(httpResponse.statusCode)" : bodyText.prefix(500)
-        throw LLMEngineError.providerUnavailable(String(detail))
-    }
-
-    private func openAIRole(for role: LLMMessage.Role) -> String {
-        switch role {
-        case .system: return "system"
-        case .user: return "user"
-        case .assistant: return "assistant"
-        case .tool: return "user"
-        }
-    }
-
-    /// Maps a message to OpenAI's chat-completions JSON shape, including the
-    /// `tool_calls` array on assistant messages and `tool_call_id` on tool results —
-    /// both required for the model to correctly follow a multi-turn tool-use exchange.
-    private func openAIMessageJSON(_ message: LLMMessage) -> [String: Any] {
-        if message.role == .tool {
-            var json: [String: Any] = [
-                "role": "tool",
-                "content": message.content
-            ]
-
-            if let toolCallID = message.toolCallID {
-                json["tool_call_id"] = toolCallID
-            }
-
-            return json
-        }
-
-        if message.role == .assistant, let toolCalls = message.toolCalls, !toolCalls.isEmpty {
-            return [
-                "role": "assistant",
-                "content": message.content,
-                "tool_calls": toolCalls.map { call in
-                    [
-                        "id": call.id,
-                        "type": "function",
-                        "function": [
-                            "name": call.name,
-                            "arguments": call.argumentsJSON
-                        ]
-                    ]
-                }
-            ]
-        }
-
-        return ["role": openAIRole(for: message.role), "content": message.content]
+        return Dictionary(returned) { first, _ in first }
     }
 }
 
-private struct PendingToolCall {
+nonisolated struct PendingToolCall: Sendable {
     var id: String?
     var name: String?
-    var arguments: String = ""
+    var arguments = ""
+
+    /// Adds one streamed fragment of an OpenAI-style tool call.
+    mutating func add(_ delta: [String: Any]) {
+        // An empty ID can't link a call to its result, so treat it as missing.
+        if let id = delta["id"] as? String, !id.isEmpty {
+            self.id = id
+        }
+
+        if let function = delta["function"] as? [String: Any] {
+            if let name = function["name"] as? String {
+                self.name = (self.name ?? "") + name
+            }
+
+            if let argumentsFragment = function["arguments"] as? String {
+                arguments += argumentsFragment
+            }
+        }
+    }
 }
 
-private struct AnthropicBlock {
+/// Limits how often a tool call's growing arguments are reported. Each report carries all of
+/// them so far, which the chat parses again for its preview, and while a report holds on to
+/// the string, the next fragment has to copy it. Reporting every fragment was quadratic.
+nonisolated struct ToolCallProgressThrottle {
+    private static let interval: Duration = .milliseconds(100)
+    private static let byteStep = 4_096
+
+    private var reported: [Int: (time: ContinuousClock.Instant, length: Int)] = [:]
+
+    /// Whether the call at `index` is due a report, now that its arguments are this long. Its
+    /// first report is never held back, so the chat can show which tool is starting.
+    mutating func isDue(_ index: Int, length: Int) -> Bool {
+        let now = ContinuousClock.now
+
+        if let last = reported[index],
+           last.time.duration(to: now) < Self.interval,
+           length - last.length < Self.byteStep {
+            return false
+        }
+
+        reported[index] = (now, length)
+        return true
+    }
+
+    /// Whether the call's arguments have grown since its last report. For the final report.
+    mutating func isUnreported(_ index: Int, length: Int) -> Bool {
+        guard reported[index]?.length != length else {
+            return false
+        }
+
+        reported[index] = (ContinuousClock.now, length)
+        return true
+    }
+}
+
+/// What servers have turned out to accept, and what providers say about their models.
+private actor RemoteServerKnowledge {
+    /// Keyed by format, server, and model.
+    private var limits: [String: ServerLimits] = [:]
+    /// Nil info if the provider doesn't say. Nil expiry if it won't change.
+    private var info: [String: (info: APIModelInfo?, expiry: Date?)] = [:]
+
+    func limits(for key: String) -> ServerLimits? {
+        limits[key]
+    }
+
+    func setLimits(_ newLimits: ServerLimits, for key: String) {
+        limits[key] = newLimits
+    }
+
+    /// Nil if it's not known (or no longer), so it should be asked for.
+    func info(for key: String) -> APIModelInfo?? {
+        guard let entry = info[key], entry.expiry.map({ $0 > Date() }) ?? true else {
+            return nil
+        }
+
+        return .some(entry.info)
+    }
+
+    func setInfo(_ newInfo: APIModelInfo?, for key: String, lasting lifetime: TimeInterval? = nil) {
+        info[key] = (newInfo, lifetime.map { Date().addingTimeInterval($0) })
+    }
+}
+
+private nonisolated struct AnthropicBlock: Sendable {
     var type: String
     var id: String?
     var name: String?
-    var accumulated: String = ""
+    var signature = ""
+    /// The text, thinking, or tool arguments.
+    var accumulated = ""
+
+    /// Nil if the reply can't be sent back as it was. For example, if it was cut off partway
+    /// through a tool call.
+    static func reply(from blocks: [AnthropicBlock]) -> ProviderReply? {
+        var content: [[String: Any]] = []
+
+        for block in blocks {
+            // Claude can send empty text, but doesn't accept it back.
+            if block.type == "text", block.accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
+            }
+
+            guard let json = block.json else {
+                return nil
+            }
+
+            content.append(json)
+        }
+
+        return ProviderReply.encode(content).map(ProviderReply.anthropicBlocks)
+    }
+
+    private var json: [String: Any]? {
+        switch type {
+        case "text":
+            return ["type": type, "text": accumulated]
+
+        case "thinking":
+            var json = ["type": type, "thinking": accumulated]
+            // Other companies' servers may not use signatures.
+            json["signature"] = signature.isEmpty ? nil : signature
+            return json
+
+        case "redacted_thinking":
+            return ["type": type, "data": accumulated]
+
+        case "tool_use":
+            // With no arguments, nothing is sent.
+            let arguments = accumulated.isEmpty ? "{}" : accumulated
+
+            guard let id, let name,
+                  let input = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else {
+                return nil
+            }
+
+            return ["type": type, "id": id, "name": name, "input": input]
+
+        default:
+            return nil
+        }
+    }
 }

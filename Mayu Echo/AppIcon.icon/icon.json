@@ -1,0 +1,41 @@
+{
+  "fill" : {
+    "linear-gradient" : [
+      "extended-gray:0.23000,1.00000",
+      "extended-gray:0.07000,1.00000"
+    ]
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "hidden" : false,
+          "image-name" : "first-arch.svg",
+          "name" : "First arch",
+          "opacity" : 1
+        },
+        {
+          "glass" : false,
+          "hidden" : false,
+          "image-name" : "echo.svg",
+          "name" : "Echo",
+          "opacity" : 0.38
+        }
+      ],
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0.5
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "macOS"
+    ]
+  }
+}

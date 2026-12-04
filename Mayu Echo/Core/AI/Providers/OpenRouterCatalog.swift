@@ -7,12 +7,6 @@ nonisolated struct OpenRouterFreeModel: Identifiable, Sendable {
     let displayName: String  // Human-readable label shown in the picker
     let contextLength: Int   // Token context window
     let description: String  // Short one-liner for the picker subtitle
-
-    /// Converts this descriptor into the `APIProviderConfig` format used by
-    /// the existing persistence and networking layers.
-    func asProviderConfig(name: String? = nil) -> APIProviderConfig {
-        APIProviderConfig.openRouter(modelID: id, name: name ?? displayName)
-    }
 }
 
 // MARK: - Catalog
@@ -96,7 +90,11 @@ nonisolated enum OpenRouterCatalog {
         }
 
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            // The sheet waits on this, and the curated list is a fine fallback, so don't wait
+            // the default minute for a slow network.
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            let (data, _) = try await URLSession.shared.data(for: request)
             let decoded = try JSONDecoder().decode(OpenRouterModelsResponse.self, from: data)
 
             let free = decoded.data.compactMap { raw -> OpenRouterFreeModel? in
@@ -139,5 +137,4 @@ private struct OpenRouterRawModel: Decodable {
 
 private struct OpenRouterPricing: Decodable {
     let prompt: String?
-    let completion: String?
 }

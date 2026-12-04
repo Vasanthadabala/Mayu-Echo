@@ -15,9 +15,10 @@ struct Mayu_EchoApp: App {
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
             Item.self,
+            ChatFolder.self,
             ChatMessageRecord.self,
         ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: AppEnvironment.isRunningTests)
 
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
@@ -27,15 +28,25 @@ struct Mayu_EchoApp: App {
     }()
 
     var body: some Scene {
-        WindowGroup {
-            ChatView()
+        WindowGroup(id: MayuCommands.mainWindowID) {
+            if AppEnvironment.isRunningTests {
+                Color.clear
+            } else {
+                ChatView()
+                    .environmentObject(appSettings)
+                    .preferredColorScheme(appSettings.colorScheme.swiftUIColorScheme)
+            }
+        }
+        .commands { MayuCommands() }
+        .modelContainer(sharedModelContainer)
+        .defaultSize(width: 1_240, height: 820)
+        .windowToolbarStyle(.unified)
+
+        // A standard Settings window, so macOS provides the menu item and ⌘, for it.
+        Settings {
+            AppSettingsView()
                 .environmentObject(appSettings)
                 .preferredColorScheme(appSettings.colorScheme.swiftUIColorScheme)
         }
-        .modelContainer(sharedModelContainer)
-        // Without a trailing toolbar item, macOS's unified toolbar can expand into its
-        // "large title" layout and reserve extra height even with an empty title — pin
-        // to the compact style so the toolbar stays a single slim row.
-        .windowToolbarStyle(.unifiedCompact)
     }
 }

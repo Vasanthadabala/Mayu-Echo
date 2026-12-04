@@ -3,6 +3,10 @@ import Combine
 
 @MainActor
 final class AIModelsViewModel: ObservableObject {
+    /// One model library for the whole app. The Models screen is rebuilt each time it's shown,
+    /// so downloads in progress must outlive it, or a second download could start for the same files.
+    static let shared = AIModelsViewModel()
+
     @Published private(set) var models: [LLMModel]
     @Published private(set) var downloadStates: [LLMModel.ID: ModelDownloadState] = [:]
     @Published private(set) var addModelError: String?
@@ -17,7 +21,7 @@ final class AIModelsViewModel: ObservableObject {
     ) {
         let resolvedDownloader = downloader ?? HuggingFaceModelDownloader()
         self.downloader = resolvedDownloader
-        self.engine = engine ?? LocalAIEngineRouter()
+        self.engine = engine ?? LocalAIEngineRouter.shared
         self.models = (models ?? LLMModelCatalog.allModels).map {
             Self.resolvedModel($0, downloader: resolvedDownloader)
         }
@@ -33,16 +37,21 @@ final class AIModelsViewModel: ObservableObject {
                 return
             }
 
-            let localModels = LLMModelCatalog.allModels.map {
-                Self.resolvedModel($0, downloader: self.downloader)
-            }
-
             guard let providerModels = try? await engine.availableModels() else {
-                models = localModels
+                models = LLMModelCatalog.allModels.map {
+                    Self.resolvedModel($0, downloader: self.downloader)
+                }
                 return
             }
 
-            models = LLMModelCatalog.mergedModels(defaults: providerModels, custom: localModels)
+            // The engines already resolved every local model, so the catalog only fills in
+            // anything they left out (API models need no resolving). The engines' catalogs never
+            // mark models as loaded, so ask which ones are in memory.
+            var merged = LLMModelCatalog.mergedModels(defaults: providerModels, custom: LLMModelCatalog.allModels)
+            for index in merged.indices where merged[index].provider != .api {
+                merged[index].isLoaded = await engine.isLoaded(merged[index])
+            }
+            models = merged
         }
     }
 
@@ -62,6 +71,10 @@ final class AIModelsViewModel: ObservableObject {
             guard let self else {
                 return
             }
+
+            // Unload first, so its memory is freed. llama.cpp maps the file, so its disk space
+            // isn't freed until it's unloaded either.
+            try? await engine.unload(model: model)
 
             do {
                 switch model.provider {
@@ -123,8 +136,18 @@ final class AIModelsViewModel: ObservableObject {
             return
         }
 
+        let engine = engine
+        Task { try? await engine.unload(model: model) }
+
         do {
-            try downloader.deleteDownloadedModel(model)
+            switch model.provider {
+            case .mlx:
+                try downloader.deleteDownloadedModel(model)
+            case .llamaCpp:
+                try downloader.deleteGGUFModel(model)
+            case .api:
+                break
+            }
             models.removeAll { $0.id == model.id }
             downloadStates[model.id] = nil
             persistCustomModels()
@@ -159,6 +182,33 @@ final class AIModelsViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
+    func addLocalGGUFModel(from url: URL) -> Bool {
+        let fileName = url.lastPathComponent
+        guard fileName.lowercased().hasSuffix(".gguf") else {
+            addModelError = "The selected file is not a .gguf model."
+            return false
+        }
+
+        var model = LLMModel.customLlamaCppModel(name: fileName, localPath: url.path)
+        // Without this, the file can't be opened after the app is relaunched.
+        model.bookmarkData = try? url.bookmarkData(
+            options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        guard !models.contains(where: { $0.id == model.id }) else {
+            addModelError = "This model is already in your library."
+            return false
+        }
+
+        models.append(model)
+        downloadStates[model.id] = .downloaded
+        persistCustomModels()
+        addModelError = nil
+        return true
+    }
+
     private func startDownload(_ model: LLMModel) {
         downloadStates[model.id] = .downloading(progress: 0)
 
@@ -171,7 +221,7 @@ final class AIModelsViewModel: ObservableObject {
                 switch model.provider {
                 case .mlx:
                     let localURL = try await downloader.download(model: model) { progress in
-                        self.downloadStates[model.id] = .downloading(progress: progress)
+                        self.updateDownloadProgress(progress, for: model.id)
                     }
                     markDownloaded(
                         modelID: model.id,
@@ -180,7 +230,7 @@ final class AIModelsViewModel: ObservableObject {
                     )
                 case .llamaCpp:
                     let localURL = try await downloader.downloadGGUF(model: model) { progress in
-                        self.downloadStates[model.id] = .downloading(progress: progress)
+                        self.updateDownloadProgress(progress, for: model.id)
                     }
                     markDownloaded(
                         modelID: model.id,
@@ -198,6 +248,20 @@ final class AIModelsViewModel: ObservableObject {
                 downloadStates[model.id] = .failed(error.localizedDescription)
             }
         }
+    }
+
+    /// The screen shows whole percents, so only publish when that changes. Ignores updates
+    /// that arrive after the download has finished.
+    private func updateDownloadProgress(_ progress: Double, for modelID: LLMModel.ID) {
+        guard case .downloading(let current) = downloadStates[modelID] else {
+            return
+        }
+
+        guard Int(current * 100) != Int(progress * 100) else {
+            return
+        }
+
+        downloadStates[modelID] = .downloading(progress: progress)
     }
 
     private func markDownloaded(
@@ -231,6 +295,7 @@ final class AIModelsViewModel: ObservableObject {
 
         models[index].localPath = nil
         models[index].isDownloaded = false
+        models[index].isLoaded = false
         downloadStates[modelID] = .notDownloaded
         persistCustomModels()
     }
@@ -238,12 +303,13 @@ final class AIModelsViewModel: ObservableObject {
     private func persistCustomModels() {
         let defaultIDs = Set(LLMModel.defaultManagedModels.map(\.id))
         let customModels = models
-            .filter { !defaultIDs.contains($0.id) }
-            .filter { $0.provider == .mlx }
+            .filter { !defaultIDs.contains($0.id) && $0.provider != .api }
             .map { model in
                 var storedModel = model
-                storedModel.localPath = nil
-                storedModel.isDownloaded = false
+                if model.provider == .mlx {
+                    storedModel.localPath = nil
+                    storedModel.isDownloaded = false
+                }
                 storedModel.isLoaded = false
                 return storedModel
             }
@@ -278,21 +344,4 @@ enum ModelDownloadState: Equatable {
     case unloading
     case downloaded
     case failed(String)
-
-    var buttonTitle: String {
-        switch self {
-        case .notDownloaded:
-            return "Download"
-        case .downloading(let progress):
-            return "\(Int(progress * 100))%"
-        case .loading:
-            return "Loading"
-        case .unloading:
-            return "Unloading"
-        case .downloaded:
-            return "Downloaded"
-        case .failed:
-            return "Retry"
-        }
-    }
 }

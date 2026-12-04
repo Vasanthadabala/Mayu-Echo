@@ -10,7 +10,7 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
     init(
         temperature: Double = 0.2,
         topP: Double = 0.9,
-        maxTokens: Int = 4_096,
+        maxTokens: Int = 32_768,
         repetitionPenalty: Double = 1.05,
         intelligence: Intelligence = .medium
     ) {
@@ -25,36 +25,50 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
         case low = "Low"
         case medium = "Medium"
         case high = "High"
-        case extraHigh = "Extra High"
+        case extraHigh = "Max"
 
+        /// How hard to think, for models that let you choose.
+        var effort: ReasoningEffort {
+            switch self {
+            case .low: return .low
+            case .medium: return .medium
+            case .high: return .high
+            case .extraHigh: return .max
+            }
+        }
+
+        /// Reply limits include the model's thinking, which can be much longer than its
+        /// answer. OpenAI suggests at least 25,000 tokens to start with, and Anthropic 64,000
+        /// for its highest levels. They're upper limits: each model and context window can
+        /// allow less (see `TokenBudget` and `APIModelInfo`).
         var generationPreset: GenerationPreset {
             switch self {
             case .low:
                 return GenerationPreset(
                     temperature: 0.15,
                     topP: 0.85,
-                    maxTokens: 1_024,
+                    maxTokens: 8_192,
                     repetitionPenalty: 1.08
                 )
             case .medium:
                 return GenerationPreset(
                     temperature: 0.2,
                     topP: 0.9,
-                    maxTokens: 4_096,
+                    maxTokens: 32_768,
                     repetitionPenalty: 1.05
                 )
             case .high:
                 return GenerationPreset(
                     temperature: 0.18,
                     topP: 0.9,
-                    maxTokens: 8_192,
+                    maxTokens: 65_536,
                     repetitionPenalty: 1.05
                 )
             case .extraHigh:
                 return GenerationPreset(
                     temperature: 0.15,
                     topP: 0.92,
-                    maxTokens: 12_288,
+                    maxTokens: 128_000,
                     repetitionPenalty: 1.04
                 )
             }
@@ -69,12 +83,6 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
         topP = preset.topP
         maxTokens = preset.maxTokens
         repetitionPenalty = preset.repetitionPenalty
-    }
-
-    var resolvedForGeneration: LLMGenerationOptions {
-        var options = self
-        options.applyIntelligencePreset(intelligence)
-        return options
     }
 }
 

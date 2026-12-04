@@ -1,0 +1,285 @@
+import SwiftData
+import SwiftUI
+
+/// Finds chats, messages, and projects. Opens with ⌘K.
+struct SearchPaletteOverlay: View {
+    let items: [Item]
+    @Binding var isPresented: Bool
+    let selectItem: (Item) -> Void
+
+    @Environment(\.modelContext) private var modelContext
+    @State private var query = ""
+    @State private var results: [SearchResult] = []
+    @State private var highlightedIndex = 0
+    @FocusState private var isFieldFocused: Bool
+
+    private static let maximumResults = 50
+
+    struct SearchResult: Identifiable {
+        let item: Item
+        /// The part of a message that matched, if the title didn't.
+        let snippet: String?
+
+        var id: PersistentIdentifier { item.persistentModelID }
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.18)
+                .ignoresSafeArea()
+                .contentShape(.rect)
+                .onTapGesture(perform: dismiss)
+                .accessibilityHidden(true)
+
+            panel
+                .padding(.top, 72)
+                .padding(.horizontal, 24)
+        }
+        .onAppear { isFieldFocused = true }
+        .task(id: query) { await search() }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            moveHighlight(by: 1)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveHighlight(by: -1)
+            return .handled
+        }
+    }
+
+    private var panel: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Color.mayuSecondary)
+
+                TextField("Search chats, messages, and projects", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16))
+                    .focused($isFieldFocused)
+                    .onSubmit(openHighlighted)
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 52)
+
+            Hairline()
+
+            if results.isEmpty {
+                Text(query.isEmpty ? "Your chats will appear here" : "No results for “\(query)”")
+                    .font(.mayuLabel)
+                    .foregroundStyle(Color.mayuSecondary)
+                    .frame(maxWidth: .infinity, minHeight: 88)
+            } else {
+                resultList
+            }
+
+            Hairline()
+
+            HStack(spacing: 14) {
+                hint("↑↓", "Move")
+                hint("↩", "Open")
+                hint("esc", "Close")
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 36)
+        }
+        .frame(maxWidth: 600)
+        .mayuFloatingPanel(radius: MayuMetrics.panelRadius)
+        .shadow(color: .black.opacity(0.22), radius: 32, y: 16)
+    }
+
+    private var resultList: some View {
+        ScrollViewReader { proxy in
+            FittingScrollView(maxHeight: 380) {
+                VStack(spacing: 1) {
+                    ForEach(Array(results.enumerated()), id: \.element.id) { index, result in
+                        SearchResultRow(
+                            result: result,
+                            placeName: placeName(for: result.item),
+                            isHighlighted: index == highlightedIndex,
+                            open: { open(result.item) },
+                            highlight: { highlightedIndex = index }
+                        )
+                        .id(result.id)
+                    }
+                }
+                .padding(8)
+            }
+            .onChange(of: highlightedIndex) {
+                if results.indices.contains(highlightedIndex) {
+                    proxy.scrollTo(results[highlightedIndex].id)
+                }
+            }
+        }
+    }
+
+    private func hint(_ keys: String, _ label: String) -> some View {
+        HStack(spacing: 5) {
+            KeyHint(keys)
+            Text(label)
+                .font(.mayuCaption)
+                .foregroundStyle(Color.mayuSecondary)
+        }
+    }
+
+    /// The folder or project a chat is in.
+    private func placeName(for item: Item) -> String? {
+        item.folder?.name ?? item.parentProjectPath.map { ($0 as NSString).lastPathComponent }
+    }
+
+    private func search() async {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !text.isEmpty {
+            // Searching every message takes a moment, so wait for a pause in typing.
+            try? await Task.sleep(for: .milliseconds(200))
+
+            if Task.isCancelled {
+                return
+            }
+        }
+
+        guard !text.isEmpty else {
+            results = items.prefix(Self.maximumResults).map { SearchResult(item: $0, snippet: nil) }
+            highlightedIndex = 0
+            return
+        }
+
+        let snippets = messageSnippets(matching: text)
+        var found: [SearchResult] = []
+
+        for item in items where found.count < Self.maximumResults {
+            if item.title.localizedCaseInsensitiveContains(text) {
+                found.append(SearchResult(item: item, snippet: nil))
+            } else if let snippet = snippets[item.persistentModelID] {
+                found.append(SearchResult(item: item, snippet: snippet))
+            }
+        }
+
+        results = found
+        highlightedIndex = 0
+    }
+
+    /// The first matching message in each chat. The store does the matching, rather than every
+    /// chat's messages being loaded and kept in memory, and the search's own context lets go of
+    /// the messages it read when it's done.
+    private func messageSnippets(matching text: String) -> [PersistentIdentifier: String] {
+        let context = ModelContext(modelContext.container)
+        // Tool results are full of file contents, which would hide what people said.
+        let toolRole = LLMMessage.Role.tool.rawValue
+        var descriptor = FetchDescriptor<ChatMessageRecord>(
+            predicate: #Predicate { record in
+                record.roleRawValue != toolRole && record.content.localizedStandardContains(text)
+            },
+            sortBy: [SortDescriptor(\.createdAt)]
+        )
+        descriptor.propertiesToFetch = [\.content, \.roleRawValue, \.createdAt]
+
+        guard let records = try? context.fetch(descriptor) else {
+            return [:]
+        }
+
+        var snippets: [PersistentIdentifier: String] = [:]
+        for record in records {
+            guard let chatID = record.chat?.persistentModelID, snippets[chatID] == nil else {
+                continue
+            }
+            snippets[chatID] = Self.snippet(of: record.content, around: text)
+        }
+        return snippets
+    }
+
+    private static func snippet(of content: String, around query: String) -> String {
+        guard let range = content.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return String(content.prefix(90))
+        }
+
+        let start = content.index(range.lowerBound, offsetBy: -30, limitedBy: content.startIndex) ?? content.startIndex
+        let end = content.index(range.upperBound, offsetBy: 60, limitedBy: content.endIndex) ?? content.endIndex
+        let text = content[start..<end].split(whereSeparator: \.isNewline).joined(separator: " ")
+
+        return (start > content.startIndex ? "…" : "") + text + (end < content.endIndex ? "…" : "")
+    }
+
+    private func moveHighlight(by offset: Int) {
+        guard !results.isEmpty else {
+            return
+        }
+
+        highlightedIndex = min(max(highlightedIndex + offset, 0), results.count - 1)
+    }
+
+    private func openHighlighted() {
+        if results.indices.contains(highlightedIndex) {
+            open(results[highlightedIndex].item)
+        }
+    }
+
+    private func open(_ item: Item) {
+        selectItem(item)
+        dismiss()
+    }
+
+    private func dismiss() {
+        isPresented = false
+    }
+}
+
+private struct SearchResultRow: View {
+    let result: SearchPaletteOverlay.SearchResult
+    let placeName: String?
+    let isHighlighted: Bool
+    let open: () -> Void
+    let highlight: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 11) {
+                Image(systemName: result.item.isProject ? "folder" : "bubble.left")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.mayuSecondary)
+                    .frame(width: 18)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(result.item.title)
+                        .font(.mayuLabel)
+                        .lineLimit(1)
+
+                    if let detail = result.snippet ?? placeName {
+                        Text(detail)
+                            .font(.mayuCaption)
+                            .foregroundStyle(Color.mayuSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Text(RelativeTime.short(result.item.timestamp))
+                    .font(.mayuCaption)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.mayuSecondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isHighlighted ? Color.mayuFillStrong : .clear, in: .rect(cornerRadius: 9))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        // Only when the pointer moves. Otherwise a still pointer would take over as the list
+        // scrolls under it while using the arrow keys.
+        .onContinuousHover { phase in
+            if case .active = phase, !isHighlighted, NSApp.currentEvent?.type == .mouseMoved {
+                highlight()
+            }
+        }
+        .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+    }
+}

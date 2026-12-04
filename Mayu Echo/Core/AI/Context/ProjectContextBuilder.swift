@@ -1,8 +1,59 @@
 import Foundation
 
+/// Settings that shape the system prompt, besides the project itself.
+nonisolated struct PromptInstructions: Sendable {
+    /// The model that's replying. See `name(of:)`.
+    var modelName = ""
+    var mode: AgentMode = .manual
+    var toolAccess: AgentToolAccess = .none
+    var verifyEdits = true
+    /// The user's own rules from Settings. They apply to every chat, with or without a project.
+    var userRules = ""
+    /// Branch, changed files, and recent commits, if the user wants them included.
+    var gitSummary: String?
+
+    /// What to call a model when telling it who it is.
+    ///
+    /// For API models this is the ID, which every request includes anyway. Their display name
+    /// is the connection's name. The user may have chosen it, so it might not name the model,
+    /// and it could be private.
+    static func name(of model: LLMModel) -> String {
+        model.provider == .api ? model.repository : model.displayName
+    }
+
+    /// Tells the model which one it is. Models often don't know, or give another model's name.
+    var modelSection: String {
+        guard !modelName.isEmpty else {
+            return ""
+        }
+
+        return """
+
+
+        # Your model
+        You are the model `\(modelName)`, running in an app called Mayu Echo. Mayu Echo is the app's name, not yours.
+        If the user asks who you are, what your name is, or which model you are, answer with that model name exactly as written. Do this even if you know yourself by another name, or earlier replies in this chat gave a different one, because the user can switch models at any time. Otherwise, don't mention it.
+        """
+    }
+
+    var promptSection: String {
+        var section = modelSection
+        let rules = userRules.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !rules.isEmpty {
+            section += "\n\n# User rules\nThe user wants these followed in every chat:\n\(rules)"
+        }
+
+        if let gitSummary {
+            section += "\n\n# Git status (when this request started)\n\(gitSummary)"
+        }
+
+        return section
+    }
+}
+
 nonisolated struct ProjectContextBuilder {
     private static let estimatedCharactersPerToken = 4
-    private static let defaultPreferredContextTokens = LLMModel.defaultWorkingContextLength
     private static let modelContextSafetyReserveTokens = 768
     private static let minimumSystemMessageCharacters = 1_200
 
@@ -21,10 +72,10 @@ nonisolated struct ProjectContextBuilder {
         projectPath: String?,
         bookmarkData: Data? = nil,
         intelligence: LLMGenerationOptions.Intelligence = .medium,
-        modelContextLength: Int = 0,
-        reservedResponseTokens: Int? = nil,
+        projectTokenLimit: Int,
+        inputTokenBudget: Int,
         chatMessages: [LLMMessage] = [],
-        toolsEnabled: Bool = false
+        instructions: PromptInstructions = PromptInstructions()
     ) -> LLMMessage? {
         guard let projectPath else {
             return nil
@@ -32,9 +83,8 @@ nonisolated struct ProjectContextBuilder {
 
         let contextProfile = projectContextProfile(for: intelligence)
         let maximumSystemMessageCharacters = systemMessageCharacterBudget(
-            profile: contextProfile,
-            modelContextLength: modelContextLength,
-            reservedResponseTokens: reservedResponseTokens ?? intelligence.generationPreset.maxTokens,
+            projectTokenLimit: projectTokenLimit,
+            inputTokenBudget: inputTokenBudget,
             chatMessages: chatMessages
         )
         let rootURL = resolvedProjectURL(projectPath: projectPath, bookmarkData: bookmarkData)
@@ -56,55 +106,95 @@ nonisolated struct ProjectContextBuilder {
             return LLMMessage(
                 role: .system,
                 content: """
-                You are Mayu Echo, a local coding assistant.
+                You are a coding assistant in the Mayu Echo app.
                 The user is currently chatting inside the selected project folder:
                 \(projectPath)
 
                 Treat phrases like "this project", "this folder", "here", and "current directory" as referring to that folder.
                 Mayu Echo could not read the folder contents for this request, likely because macOS security-scoped access is missing or stale.
-                Do not say the folder is empty. Tell the user to remove and add the project folder again so the app can refresh folder access.
+                Do not say the folder is empty. Tell the user to remove and add the project folder again so the app can refresh folder access.\(instructions.modelSection)
                 """
             )
         }
 
         let header: String
+        let mode = instructions.mode
+        // Rules limited to certain files apply when the user mentions a matching file.
+        let rules = ProjectRulesLoader.promptSection(
+            at: rootURL,
+            activePaths: chatMessages
+                .filter { $0.role == .user }
+                .flatMap { FileMentionParser.mentionedPaths(in: $0.content) }
+        )
 
-        if toolsEnabled {
+        if instructions.toolAccess == .readOnly {
             header = """
-            You are Mayu Echo, an agentic coding assistant with direct, tool-based access to the user's project files:
+            You are a coding assistant in the Mayu Echo app, with read-only, tool-based access to the user's project files:
+            \(projectPath)
+
+            Treat phrases like "this project", "this folder", "here", and "current directory" as referring to that folder.
+
+            \(mode.promptInstruction ?? "")
+
+            Use your tools instead of guessing:
+            - search_files searches the text of every file at once. It's the fastest way to find something.
+            - find_files lists file paths, list_directory lists one folder, and read_file reads a file. The line numbers it shows aren't part of the file.
+            - update_todos keeps a task list the user can see. Use it when the research has three or more steps.
+
+            Investigate before you answer instead of asking the user to narrow things down. Cite exact `path:line` references. Use the project file tree below to orient yourself.
+            \(languageInstruction)
+            Response mode: \(intelligence.rawValue).
+            \(responseModeInstruction(for: intelligence))
+            \(rules)\(instructions.promptSection)
+            """
+        } else if instructions.toolAccess == .full {
+            header = """
+            You are an agentic coding assistant in the Mayu Echo app, with direct, tool-based access to the user's project files:
             \(projectPath)
 
             Treat phrases like "this project", "this folder", "here", and "current directory" as referring to that folder.
 
             You have these tools and you are expected to USE them, not just talk about them:
-            - read_file(path): read the full contents of a file. Call this before editing so you edit the real, current content.
-            - list_directory(path): list a folder's contents (empty string = project root).
+            - find_files(name_contains?, path?): list project file paths recursively. Use it to get the lay of the land or find all files of a kind.
+            - search_files(query, is_regex?, path?, file_extension?): grep the text of every file at once. This is the FASTEST way to scan the whole project — use it to locate symbols, strings, patterns, TODOs, or suspicious code.
+            - read_file(path, offset?, limit?): read a file's lines, each prefixed with its line number and a tab. Those numbers are display only — never copy them into str_replace. Big files are paged: use offset/limit to read the rest. Read before editing so you edit the real, current content.
+            - list_directory(path): list one folder's contents (empty string = project root).
             - str_replace(path, old_str, new_str): make a targeted edit by replacing one exact, unique snippet. This is your PRIMARY editing tool — use it for almost every change.
             - edit_file(path, content): replace a file's ENTIRE contents. Use only to create a new file or when rewriting most of a file.
-            - run_terminal_command(command): run a shell command in the project root.
+            - run_terminal_command(command, timeout_seconds?): run a shell command in the project root. It can't answer prompts, and it's stopped when the time limit is reached. Don't start servers or watchers that never exit.
+            - update_todos(todos): keep a task list the user can see. Use it for work with three or more steps. Send the full list each time, keep one item in_progress, and mark items completed as you finish them.
 
-            When the user asks you to change, add, fix, rename, refactor, or implement something in this project, DO IT:
-            1. Use list_directory / read_file to find and read the relevant file(s).
+            You are an autonomous agent. When the user asks you to scan/review/audit the project, find bugs, or locate/understand something, DO THE INVESTIGATION YOURSELF — do NOT ask them to narrow the scope or pick a focus first. Use find_files and search_files to sweep the codebase, read_file the relevant files, and then report concrete findings with exact `path:line` references. Only ask a clarifying question if the request is genuinely ambiguous after you have already looked.
+
+            When the user asks you to change, add, fix, rename, refactor, or implement something, DO IT:
+            1. Use search_files / find_files / read_file to find and read the relevant file(s).
             2. Prefer str_replace to change only the lines that need changing — do NOT rewrite the whole file for a small edit. 'old_str' must match the file exactly (whitespace included) and be unique; add a little surrounding context if needed. Only use edit_file for brand-new files or near-total rewrites.
             Do NOT respond with generic guidance, hypothetical snippets, or "find something like ... and change it to ..." — that is a failure. The user cannot apply changes by hand; you must perform the edit. Never guess file contents — read the file first.
 
-            Only answer in prose (without tools) when the user is asking a general question that is not a change to this project. Use the project file tree below to locate files.
+            If a tool reports that the user rejected a change or command, don't try it again. Ask what they'd like instead.
+
+            \(verifyInstruction(enabled: instructions.verifyEdits))
+
+            Only answer in prose (without tools) when the user is asking a general question that is not about this project's code. Use the project file tree below to orient yourself.
             \(languageInstruction)
             Response mode: \(intelligence.rawValue).
             \(responseModeInstruction(for: intelligence))
+            \(rules)\(instructions.promptSection)
             """
         } else {
             header = """
-            You are Mayu Echo, a local coding assistant.
+            You are a coding assistant in the Mayu Echo app.
             The user is currently chatting inside the selected project folder:
             \(projectPath)
 
             Treat phrases like "this project", "this folder", "here", and "current directory" as referring to that selected folder.
             When the user asks what files are present, answer from the project file tree below instead of asking which directory they mean.
             If the question requires file contents that are not included here, say which file you need to inspect.
+            \(mode.promptInstruction ?? "")
             \(languageInstruction)
             Response mode: \(intelligence.rawValue).
             \(responseModeInstruction(for: intelligence))
+            \(rules)\(instructions.promptSection)
             """
         }
 
@@ -127,38 +217,67 @@ nonisolated struct ProjectContextBuilder {
         return LLMMessage(role: .system, content: content)
     }
 
+    /// Builds the messages for a request: the system prompt, then the conversation.
+    ///
+    /// - Parameter attachedContext: Content from the latest message's @ mentions. It goes in
+    ///   that user message rather than its own system message, because some engines only
+    ///   read the first system message and would silently drop it.
     static func requestMessages(
         chatMessages: [LLMMessage],
         projectPath: String?,
         bookmarkData: Data?,
         intelligence: LLMGenerationOptions.Intelligence = .medium,
-        modelContextLength: Int = 0,
-        reservedResponseTokens: Int? = nil,
-        toolsEnabled: Bool = false
+        projectTokenLimit: Int,
+        inputTokenBudget: Int,
+        instructions: PromptInstructions = PromptInstructions(),
+        attachedContext: String? = nil
     ) -> [LLMMessage] {
-        guard let projectContextMessage = makeSystemMessage(
+        var conversation = chatMessages
+
+        if let attachedContext, let index = conversation.lastIndex(where: { $0.role == .user }) {
+            conversation[index].content = attachedContext + "\n\n" + conversation[index].content
+        }
+
+        let systemMessage = makeSystemMessage(
             projectPath: projectPath,
             bookmarkData: bookmarkData,
             intelligence: intelligence,
-            modelContextLength: modelContextLength,
-            reservedResponseTokens: reservedResponseTokens,
-            chatMessages: chatMessages,
-            toolsEnabled: toolsEnabled
-        ) else {
-            // Plain (non-project) chat: still send a minimal base system prompt so the
-            // model has a stable identity and, importantly, replies in the user's language.
-            // Without it, some models (e.g. Chinese-first models like Hunyuan) default to
-            // their own language for self-referential questions.
-            return [LLMMessage(role: .system, content: baseSystemInstruction)] + chatMessages
-        }
+            projectTokenLimit: projectTokenLimit,
+            inputTokenBudget: inputTokenBudget,
+            chatMessages: conversation,
+            instructions: instructions
+        )
 
-        return [projectContextMessage] + chatMessages
+        // Plain (non-project) chat: still send a minimal base system prompt so the model has
+        // a stable identity and, importantly, replies in the user's language. Without it,
+        // some models (e.g. Chinese-first models like Hunyuan) default to their own language
+        // for self-referential questions.
+        // If the user turned off project context, the agent still has its tools, so it still
+        // needs to know about Ask and Plan mode.
+        let modeInstruction = instructions.toolAccess.allowsTools
+            ? instructions.mode.promptInstruction.map { "\n\n\($0)" } ?? ""
+            : ""
+
+        return [systemMessage ?? LLMMessage(
+            role: .system,
+            content: baseSystemInstruction + modeInstruction + instructions.promptSection
+        )] + conversation
     }
 
-    /// Identity + language directive sent when there is no project context. Kept short so
-    /// it barely costs tokens.
+    private static func verifyInstruction(enabled: Bool) -> String {
+        guard enabled else {
+            return ""
+        }
+
+        return """
+        After you finish editing, VERIFY your work before telling the user you are done: run the project's build or test command with run_terminal_command (for example `xcodebuild -scheme <scheme> build 2>&1 | tail -40`, `swift build`, `npm test`), read the output, and fix any errors you introduced. Repeat until it builds cleanly. If you cannot determine the build command, say so instead of claiming the change is verified.
+        """
+    }
+
+    /// Role + language directive sent when there is no project context. Kept short so it
+    /// barely costs tokens. `PromptInstructions.modelSection` tells the model its name.
     static let baseSystemInstruction = """
-    You are Mayu Echo, a helpful AI assistant.
+    You are a helpful AI assistant in the Mayu Echo app.
     Always reply in the same language the user writes in — if the user writes in English, respond in English. Only switch languages if the user does.
     """
 
@@ -192,15 +311,19 @@ nonisolated struct ProjectContextBuilder {
                 return
             }
 
-            let children: [URL]
+            let children: [(url: URL, isDirectory: Bool)]
             do {
-                children = try directoryChildren(for: directoryURL)
+                // One more than can be shown, so the loop below still knows to add "...".
+                children = try directoryChildren(
+                    for: directoryURL,
+                    limit: profile.maximumItems - itemCount + 1
+                )
             } catch {
                 failedToRead = true
                 return
             }
 
-            for (index, child) in children.enumerated() {
+            for (index, (child, isDirectory)) in children.enumerated() {
                 guard itemCount < profile.maximumItems else {
                     lines.append("\(prefix)...")
                     return
@@ -209,7 +332,6 @@ nonisolated struct ProjectContextBuilder {
                 let isLast = index == children.count - 1
                 let connector = isLast ? "`-- " : "|-- "
                 let childPrefix = prefix + (isLast ? "    " : "|   ")
-                let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
 
                 itemCount += 1
                 lines.append("\(prefix)\(connector)\(child.lastPathComponent)\(isDirectory ? "/" : "")")
@@ -226,7 +348,12 @@ nonisolated struct ProjectContextBuilder {
         return ProjectFileTree(lines: lines, failedToRead: failedToRead)
     }
 
-    private static func directoryChildren(for directoryURL: URL) throws -> [URL] {
+    /// The first `limit` visible children, folders first. Each one's resource values are read
+    /// once up front, rather than twice per comparison while sorting.
+    private static func directoryChildren(
+        for directoryURL: URL,
+        limit: Int
+    ) throws -> [(url: URL, isDirectory: Bool)] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isHiddenKey]
         let children = try FileManager.default.contentsOfDirectory(
             at: directoryURL,
@@ -234,25 +361,29 @@ nonisolated struct ProjectContextBuilder {
             options: [.skipsPackageDescendants]
         )
 
-        return children
-            .filter { url in
-                guard !ignoredNames.contains(url.lastPathComponent) else {
-                    return false
-                }
-
-                let values = try? url.resourceValues(forKeys: keys)
-                return values?.isHidden != true
+        let visible: [(url: URL, isDirectory: Bool)] = children.compactMap { url in
+            guard !ignoredNames.contains(url.lastPathComponent) else {
+                return nil
             }
-            .sorted { lhs, rhs in
-                let lhsIsDirectory = (try? lhs.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                let rhsIsDirectory = (try? rhs.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
 
-                if lhsIsDirectory != rhsIsDirectory {
-                    return lhsIsDirectory && !rhsIsDirectory
-                }
+            let values = try? url.resourceValues(forKeys: keys)
 
-                return lhs.lastPathComponent.localizedCaseInsensitiveCompare(rhs.lastPathComponent) == .orderedAscending
+            guard values?.isHidden != true else {
+                return nil
             }
+
+            return (url, values?.isDirectory ?? false)
+        }
+
+        let sorted = visible.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory && !rhs.isDirectory
+            }
+
+            return lhs.url.lastPathComponent.localizedCaseInsensitiveCompare(rhs.url.lastPathComponent) == .orderedAscending
+        }
+
+        return Array(sorted.prefix(max(0, limit)))
     }
 
     private static func projectContextProfile(
@@ -262,61 +393,44 @@ nonisolated struct ProjectContextBuilder {
         case .low:
             return ProjectContextProfile(
                 maximumDepth: 3,
-                maximumItems: 80,
-                preferredContextTokens: defaultPreferredContextTokens
+                maximumItems: 80
             )
         case .medium:
             return ProjectContextProfile(
                 maximumDepth: 5,
-                maximumItems: 220,
-                preferredContextTokens: defaultPreferredContextTokens
+                maximumItems: 220
             )
         case .high:
             return ProjectContextProfile(
                 maximumDepth: 7,
-                maximumItems: 520,
-                preferredContextTokens: defaultPreferredContextTokens
+                maximumItems: 520
             )
         case .extraHigh:
             return ProjectContextProfile(
                 maximumDepth: 9,
-                maximumItems: 1_000,
-                preferredContextTokens: defaultPreferredContextTokens
+                maximumItems: 1_000
             )
         }
     }
 
-    private static func systemMessageCharacterBudget(
-        profile: ProjectContextProfile,
-        modelContextLength: Int,
-        reservedResponseTokens: Int,
+    /// How many characters the system message can use. The project gets its full limit
+    /// unless the model is really running out of room. The limit is only for the project: the
+    /// chat and the reply don't come out of it.
+    ///
+    /// - Parameter inputTokenBudget: The most all the messages can use together.
+    static func systemMessageCharacterBudget(
+        projectTokenLimit: Int,
+        inputTokenBudget: Int,
         chatMessages: [LLMMessage]
     ) -> Int {
-        let chatTokens = chatMessages.reduce(0) { partialResult, message in
-            partialResult + estimatedTokenCount(in: message.content)
-        }
-        let availableInputTokens = modelContextLength
-            - reservedResponseTokens
-            - chatTokens
-            - modelContextSafetyReserveTokens
-        let contextTokens = min(
-            profile.preferredContextTokens,
-            max(0, availableInputTokens)
-        )
+        let chatTokens = ConversationHistory.estimatedTokens(in: chatMessages)
+        let available = inputTokenBudget - chatTokens - modelContextSafetyReserveTokens
+        let contextTokens = min(projectTokenLimit, max(0, available))
 
         return max(
             minimumSystemMessageCharacters,
             contextTokens * estimatedCharactersPerToken
         )
-    }
-
-    private static func estimatedTokenCount(in text: String) -> Int {
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty else {
-            return 0
-        }
-
-        return max(1, Int(ceil(Double(trimmedText.count) / Double(estimatedCharactersPerToken))))
     }
 
     private static func trimmedTreeContent(_ content: String, maximumCharacters: Int) -> String {
@@ -354,6 +468,5 @@ nonisolated struct ProjectContextBuilder {
     private struct ProjectContextProfile {
         let maximumDepth: Int
         let maximumItems: Int
-        let preferredContextTokens: Int
     }
 }
