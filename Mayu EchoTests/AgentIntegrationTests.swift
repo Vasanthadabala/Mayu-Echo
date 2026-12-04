@@ -1,0 +1,1174 @@
+import Foundation
+import SwiftData
+import Testing
+@testable import Mayu_Echo
+
+// MARK: - Terminal and git
+
+/// These run real processes inside the app's sandbox, which is where they used to fail.
+@Suite(.serialized)
+struct SandboxedProcessTests {
+    private let runner = TerminalCommandRunner()
+
+    private func run(_ command: String, in project: TemporaryProject, timeout: TimeInterval = 20) async -> TerminalCommandResult {
+        await runner.run(
+            command: command, workingDirectoryPath: project.context.rootPath, bookmarkData: nil, timeout: timeout
+        )
+    }
+
+    @Test func runsCommandsAndReportsHowTheyEnded() async throws {
+        let project = try TemporaryProject(["a.txt": "hello"])
+        let success = await run("cat a.txt; echo problem >&2", in: project)
+        #expect(success.exitCode == 0 && success.ending == .exited)
+        #expect(success.standardOutput == "hello")
+        #expect(success.standardError.contains("problem"))
+        #expect(await run("exit 3", in: project).exitCode == 3)
+    }
+
+    @Test func slowCommandsAreStopped() async throws {
+        let result = await run("echo started; sleep 30", in: try TemporaryProject([:]), timeout: 1)
+        #expect(result.ending == .timedOut)
+        #expect(result.standardOutput.contains("started"))
+        #expect(result.duration < 8)
+    }
+
+    @Test func stoppingACommandEndsEverythingItStarted() async throws {
+        let project = try TemporaryProject([:])
+        let task = Task { await run("(sleep 2; touch survived) & sleep 30", in: project) }
+        try await Task.sleep(for: .milliseconds(700))
+        task.cancel()
+
+        let result = await task.value
+        #expect(result.ending == .cancelled)
+        #expect(result.duration < 6)
+
+        // If the background job were still running, it would create this file.
+        try await Task.sleep(for: .seconds(3))
+        #expect(!project.exists("survived"))
+    }
+
+    @Test func processesThatIgnoreTerminationAreKilled() async throws {
+        let result = await run("trap '' TERM; while true; do sleep 1; done", in: try TemporaryProject([:]), timeout: 1)
+        #expect(result.ending == .timedOut)
+        #expect(result.duration < 8)
+    }
+
+    @Test func neverHangsOnInputOrBackgroundJobs() async throws {
+        let project = try TemporaryProject([:])
+        #expect(await run("read answer; echo done", in: project).duration < 5)
+
+        // This keeps the output pipe open long after the shell exits.
+        let background = await run("sleep 15 & echo ready", in: project)
+        #expect(background.standardOutput.contains("ready"))
+        #expect(background.duration < 6)
+    }
+
+    @Test func hugeOutputIsLimited() async throws {
+        let result = await run("yes 0123456789 | head -c 5000000; echo LAST", in: try TemporaryProject([:]))
+        #expect(result.standardOutput.hasSuffix("LAST\n"))
+        #expect(result.standardOutput.utf8.count < 600_000)
+    }
+
+    @Test func gitWorksInsideTheSandbox() async throws {
+        try #require(DeveloperToolPaths.gitExecutable != nil, "Git isn't installed on this Mac")
+
+        let project = try TemporaryProject(["sub/My File.txt": "one\n", "outside.txt": "x\n"])
+        let root = project.context.rootPath
+
+        func git(_ arguments: String..., at path: String? = nil) -> GitResult {
+            GitClient.run(
+                ["-c", "user.name=Test", "-c", "user.email=test@example.com"] + arguments,
+                in: path ?? root,
+                bookmarkData: nil
+            )
+        }
+
+        #expect(!GitClient.isRepository(root, bookmarkData: nil))
+        let initResult = git("init", "--quiet", "--initial-branch=main")
+        try #require(initResult.succeeded, "\(initResult.failureMessage)")
+        #expect(!GitClient.hasCommits(root, bookmarkData: nil))
+
+        // Before the first commit, there's no HEAD to compare with.
+        #expect(git("add", "-A").succeeded)
+        #expect(GitClient.workingTreeDiff(root, bookmarkData: nil)?.contains("+one") == true)
+        #expect(git("commit", "--quiet", "-m", "First").succeeded)
+        #expect(GitClient.hasCommits(root, bookmarkData: nil))
+
+        project.write("sub/My File.txt", "ONE\n")
+        project.write("sub/ünew.txt", "a\nb\n")
+        project.write("outside.txt", "changed\n")
+
+        // A project that's a folder inside the repository only sees its own files.
+        let snapshot = ProjectGitChangeLoader.loadSnapshot(projectPath: project.path("sub"), bookmarkData: nil)
+        #expect(snapshot.errorMessage == nil)
+        #expect(snapshot.branch == "main")
+        #expect(Set(snapshot.files.map(\.path)) == ["My File.txt", "ünew.txt"])
+
+        let edited = try #require(snapshot.files.first { $0.path == "My File.txt" })
+        #expect(edited.additions == 1 && edited.deletions == 1)
+        #expect(!edited.isStaged)
+        #expect(snapshot.files.first { $0.path == "ünew.txt" }?.additions == 2)
+        #expect(snapshot == ProjectGitChangeLoader.loadSnapshot(projectPath: project.path("sub"), bookmarkData: nil))
+
+        #expect(git("add", "--", "My File.txt", at: project.path("sub")).succeeded)
+        let staged = ProjectGitChangeLoader.loadSnapshot(projectPath: root, bookmarkData: nil)
+        #expect(staged.stagedCount == 1)
+        #expect(staged.files.count == 3)
+
+        let summary = try #require(GitClient.promptSummary(root, bookmarkData: nil))
+        #expect(summary.contains("Branch: main") && summary.contains("First"))
+
+        // The agent's own git commands must work too, not just the review panel's.
+        let terminal = await run("git status --short", in: project)
+        #expect(terminal.exitCode == 0, "\(terminal.combinedOutput)")
+        #expect(terminal.standardOutput.contains("outside.txt"))
+    }
+}
+
+// MARK: - Scripted model
+
+/// Stands in for a model provider, so the real engine and agent loop can be tested without a
+/// network. Replies are played back in order.
+final class ScriptedProvider: URLProtocol, @unchecked Sendable {
+    enum Reply {
+        case text(String)
+        case tools([(name: String, arguments: [String: Any])])
+        case error(Int, String, parameter: String? = nil)
+        case events([String])
+        /// Never finishes, like a model that's still thinking.
+        case hang
+    }
+
+    static let host = "scripted.localhost"
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var replies: [Reply] = []
+    nonisolated(unsafe) private static var recorded: [[String: Any]] = []
+    nonisolated(unsafe) private static var recordedEndpoints: [String] = []
+    /// What to say when asked about the model. Nil means this isn't offered.
+    nonisolated(unsafe) private static var modelInfo: String?
+
+    static func start(_ script: [Reply], modelInfo info: String? = nil) {
+        URLProtocol.registerClass(ScriptedProvider.self)
+        lock.withLock {
+            replies = script
+            recorded = []
+            recordedEndpoints = []
+            modelInfo = info
+        }
+    }
+
+    static var requests: [[String: Any]] {
+        lock.withLock { recorded }
+    }
+
+    /// The last part of the address each request was sent to.
+    static var endpoints: [String] {
+        lock.withLock { recordedEndpoints }
+    }
+
+    /// The messages sent in one request.
+    static func messages(inRequest index: Int) -> [[String: Any]] {
+        let requests = requests
+        return requests.indices.contains(index) ? requests[index]["messages"] as? [[String: Any]] ?? [] : []
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == host
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        // Asking about the model isn't part of the conversation.
+        if request.httpMethod == "GET" {
+            let info = Self.lock.withLock { Self.modelInfo }
+            respond(info == nil ? 404 : 200, [], body: info ?? "{}")
+            return
+        }
+
+        let body = Self.body(of: request)
+        let endpoint = request.url?.lastPathComponent ?? ""
+        let reply: Reply = Self.lock.withLock {
+            Self.recordedEndpoints.append(endpoint)
+            Self.recorded.append((try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:])
+            return Self.replies.isEmpty ? .error(418, "The script has no more replies") : Self.replies.removeFirst()
+        }
+
+        switch reply {
+        case .text(let text):
+            respond(200, [Self.delta(["content": text])])
+        case .events(let events):
+            respond(200, events)
+        case .error(let status, let message, let parameter):
+            var error = ["message": message]
+            error["param"] = parameter
+            respond(status, [], body: Self.json(["error": error]))
+        case .tools(let tools):
+            respond(200, [Self.delta(["tool_calls": tools.enumerated().map { index, tool in
+                [
+                    "index": index,
+                    "id": "call-\(UUID().uuidString)",
+                    "function": ["name": tool.name, "arguments": Self.json(tool.arguments)]
+                ] as [String: Any]
+            }])])
+        case .hang:
+            sendHeaders(200)
+        }
+    }
+
+    override func stopLoading() {}
+
+    static func delta(_ delta: [String: Any]) -> String {
+        json(["choices": [["delta": delta]]])
+    }
+
+    static func json(_ object: Any) -> String {
+        String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
+    }
+
+    private func sendHeaders(_ status: Int) {
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    }
+
+    private func respond(_ status: Int, _ events: [String], body: String? = nil) {
+        sendHeaders(status)
+        let text = body ?? (events + ["[DONE]"]).map { "data: \($0)\n\n" }.joined()
+        client?.urlProtocol(self, didLoad: Data(text.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    /// URLSession turns a request's body into a stream before a URLProtocol sees it.
+    private static func body(of request: URLRequest) -> Data {
+        guard let stream = request.httpBodyStream else {
+            return request.httpBody ?? Data()
+        }
+
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { return data }
+            data.append(contentsOf: buffer[..<count])
+        }
+    }
+}
+
+// MARK: - Agent
+
+@MainActor
+@Suite(.serialized)
+struct AgentTests {
+    /// A chat in a temporary project, connected to the scripted provider.
+    @MainActor
+    private final class Session {
+        let viewModel: ChatSessionViewModel
+        let project: TemporaryProject
+        let container: ModelContainer
+        let config: APIProviderConfig
+
+        init(
+            _ files: [String: String] = [:],
+            mode: AgentMode = .manual,
+            format: APIProviderFormat = .openAICompatible,
+            modelInfo: String? = nil,
+            script: [ScriptedProvider.Reply]
+        ) throws {
+            ScriptedProvider.start(script, modelInfo: modelInfo)
+            project = try TemporaryProject(files)
+            // A new address each time, so what the engine learned in one test can't affect another.
+            config = APIProviderCatalog.upsert(APIProviderConfig(
+                name: "Scripted",
+                baseURL: "http://\(ScriptedProvider.host)/\(UUID().uuidString)",
+                format: format,
+                modelID: "scripted"
+            ), apiKey: nil)
+            container = try ModelContainer(
+                for: Item.self, ChatMessageRecord.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+            )
+
+            let item = Item(timestamp: Date(), title: "New chat", parentProjectPath: project.context.rootPath)
+            container.mainContext.insert(item)
+            try container.mainContext.save()
+
+            viewModel = ChatSessionViewModel(engine: LocalAIEngineRouter())
+            viewModel.configure(item: item, modelContext: container.mainContext)
+            viewModel.selectedModel = config.asLLMModel
+            viewModel.agentMode = mode
+        }
+
+        deinit {
+            let config = config
+            Task { @MainActor in APIProviderCatalog.remove(config) }
+        }
+
+        func wait(_ description: String, seconds: Double = 12, until condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(seconds)
+
+            while !condition() {
+                guard Date() < deadline else {
+                    throw TestFailure("Timed out waiting for: \(description). Error: \(viewModel.turnError ?? "none")")
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
+        func finish() async throws {
+            try await wait("the turn to finish") { !self.viewModel.isGenerating }
+        }
+
+        var lastReply: String? {
+            viewModel.messages.last { $0.role == .assistant }?.content
+        }
+
+        /// Reopens the chat from storage, as if the app had been restarted.
+        func reloadedMessages() throws -> [LLMMessage] {
+            try container.mainContext.save()
+            let descriptor = FetchDescriptor<ChatMessageRecord>(sortBy: [SortDescriptor(\.createdAt)])
+            return try container.mainContext.fetch(descriptor).map(\.message)
+        }
+    }
+
+    private static func replace(_ old: String, _ new: String) -> (name: String, arguments: [String: Any]) {
+        ("str_replace", ["path": "a.txt", "old_str": old, "new_str": new])
+    }
+
+    @Test func readsThenAnswers() async throws {
+        let session = try Session(["a.txt": "SECRET"], mode: .ask, script: [
+            .tools([("read_file", ["path": "a.txt"])]),
+            .text("It says SECRET.")
+        ])
+        session.viewModel.send("What's in @a.txt?")
+        try await session.finish()
+
+        #expect(session.lastReply == "It says SECRET.")
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.viewModel.generationStats.count == 2)
+
+        let first = ScriptedProvider.messages(inRequest: 0)
+        #expect((first.first?["content"] as? String)?.contains("ASK mode") == true)
+        #expect((first.last?["content"] as? String)?.contains("SECRET") == true, "@a.txt wasn't attached")
+        #expect((ScriptedProvider.messages(inRequest: 1).last?["content"] as? String)?.contains("SECRET") == true)
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
+    }
+
+    @Test func readOnlyModesNeverChangeFiles() async throws {
+        let session = try Session(["a.txt": "one"], mode: .plan, script: [
+            .tools([Self.replace("one", "HACKED"), ("run_terminal_command", ["command": "touch made.txt"])]),
+            .text("1. Change a.txt")
+        ])
+        session.viewModel.send("Plan it")
+        try await session.finish()
+
+        #expect(session.project.read("a.txt") == "one")
+        #expect(!session.project.exists("made.txt"))
+        #expect(session.viewModel.pendingProposals.isEmpty)
+        #expect(session.viewModel.canBuildPlan)
+    }
+
+    @Test func buildingAPlanSwitchesMode() async throws {
+        let session = try Session(["a.txt": "one"], mode: .acceptEdits, script: [
+            .text("1. Change a.txt"), .tools([Self.replace("one", "two")]), .text("Built.")
+        ])
+        session.viewModel.send("/plan change it")
+        #expect(session.viewModel.agentMode == .plan)
+        try await session.finish()
+
+        session.viewModel.buildPlan()
+        #expect(session.viewModel.agentMode == .acceptEdits)
+        try await session.finish()
+        #expect(session.project.read("a.txt") == "two")
+        #expect(!session.viewModel.canBuildPlan)
+    }
+
+    @Test func acceptingAllEditsToOneFileKeepsThemAll() async throws {
+        let session = try Session(["a.txt": "one two three"], script: [
+            .tools([Self.replace("one", "1"), Self.replace("two", "2"), Self.replace("three", "3")]),
+            .text("Done.")
+        ])
+        session.viewModel.send("Use digits")
+        try await session.wait("the edits") { session.viewModel.pendingProposals.count == 3 }
+        #expect(session.project.read("a.txt") == "one two three", "Nothing should change before approval")
+
+        session.viewModel.decideAllEdits(approved: true)
+        session.viewModel.decideAllEdits(approved: true)
+        try await session.finish()
+
+        #expect(session.project.read("a.txt") == "1 2 3")
+        #expect(session.viewModel.messages.count { $0.role == .tool } == 3)
+        #expect(session.lastReply == "Done.")
+    }
+
+    @Test func rejectedEditsAreNotApplied() async throws {
+        let session = try Session(["a.txt": "one"], script: [.tools([Self.replace("one", "two")]), .text("OK.")])
+        session.viewModel.send("Change it")
+        try await session.wait("the edit") { session.viewModel.pendingProposals.count == 1 }
+        session.viewModel.reject(session.viewModel.pendingProposals[0])
+        try await session.finish()
+
+        #expect(session.project.read("a.txt") == "one")
+        let result = ScriptedProvider.messages(inRequest: 1).last?["content"] as? String
+        #expect(result?.hasPrefix(ToolOutcome.rejectedPrefix) == true)
+    }
+
+    /// Before, this left the chat permanently broken.
+    @Test func theChatStillWorksAfterStoppingDuringApproval() async throws {
+        let session = try Session(["a.txt": "one"], script: [
+            .tools([Self.replace("one", "two"), ("read_file", ["path": "a.txt"])]),
+            .text("Still here.")
+        ])
+        session.viewModel.send("Change it")
+        try await session.wait("the edit") { session.viewModel.pendingProposals.count == 1 }
+        session.viewModel.cancel()
+
+        #expect(!session.viewModel.isGenerating)
+        #expect(session.viewModel.pendingProposals.isEmpty)
+        #expect(session.project.read("a.txt") == "one")
+
+        session.viewModel.send("Are you there?")
+        try await session.finish()
+        #expect(session.lastReply == "Still here.")
+
+        // Every call in the second request has exactly one result.
+        let sent = ScriptedProvider.messages(inRequest: 1)
+        let calls = sent.flatMap { $0["tool_calls"] as? [[String: Any]] ?? [] }.compactMap { $0["id"] as? String }
+        let results = sent.compactMap { $0["tool_call_id"] as? String }
+        #expect(calls.count == 2)
+        #expect(calls.sorted() == results.sorted())
+    }
+
+    @Test func stopEndsAnApprovedCommand() async throws {
+        let session = try Session(script: [
+            .tools([("run_terminal_command", ["command": "sleep 2; touch finished.txt"])])
+        ])
+        session.viewModel.send("Run it")
+        try await session.wait("the command") { session.viewModel.pendingProposals.count == 1 }
+        session.viewModel.approve(session.viewModel.pendingProposals[0])
+        try await session.wait("the command to start") { session.viewModel.liveCommand != nil }
+        session.viewModel.cancel()
+
+        #expect(session.viewModel.liveCommand == nil)
+        try await Task.sleep(for: .seconds(3))
+        #expect(!session.project.exists("finished.txt"))
+        #expect(session.viewModel.messages.last?.content == ToolOutcome.cancelledMessage)
+        #expect(!session.viewModel.isGenerating)
+    }
+
+    @Test func commandsWaitForTheEditsBeforeThem() async throws {
+        let session = try Session(["a.txt": "one"], script: [
+            .tools([Self.replace("one", "two"), ("run_terminal_command", ["command": "cat a.txt"])]),
+            .text("Done.")
+        ])
+        session.viewModel.send("Change and check")
+        try await session.wait("both proposals") { session.viewModel.pendingProposals.count == 2 }
+
+        let proposals = session.viewModel.pendingProposals
+        session.viewModel.approve(proposals[0])
+        session.viewModel.approve(proposals[1])
+        try await session.finish()
+
+        let output = session.viewModel.messages.last { $0.toolName == "run_terminal_command" }
+        #expect(output?.content.contains("two") == true)
+    }
+
+    @Test func checkpointsRestoreFilesAndTheChat() async throws {
+        let session = try Session(["a.txt": "one"], mode: .acceptEdits, script: [
+            .text("Hello."),
+            .tools([Self.replace("one", "two"), ("edit_file", ["path": "new.txt", "content": "new"])]),
+            .tools([Self.replace("two", "three")]),
+            .text("Done.")
+        ])
+        session.viewModel.send("Hi")
+        try await session.finish()
+        session.viewModel.send("Change things")
+        try await session.finish()
+        #expect(session.project.read("a.txt") == "three")
+        #expect(session.project.exists("new.txt"))
+
+        let message = try #require(session.viewModel.messages.last { $0.role == .user })
+        #expect(session.viewModel.hasFileEdits(after: message.id))
+        let preview = try #require(session.viewModel.checkpointPreview(for: message.id))
+        #expect(preview.restorable.count == 2)
+        #expect(preview.conflicts.isEmpty)
+        #expect(session.project.read("a.txt") == "three", "A preview must not change anything")
+
+        let removed = session.viewModel.restoreCheckpoint(preview)
+        #expect(removed?.content == "Change things", "\(session.viewModel.notice ?? "")")
+        #expect(session.project.read("a.txt") == "one")
+        #expect(!session.project.exists("new.txt"))
+        #expect(session.viewModel.messages.map(\.content) == ["Hi", "Hello."])
+        #expect(try session.reloadedMessages().map(\.content) == ["Hi", "Hello."])
+    }
+
+    @Test func checkpointsKeepTheUsersOwnChanges() async throws {
+        let session = try Session(["a.txt": "one"], mode: .acceptEdits, script: [
+            .tools([Self.replace("one", "two")]), .text("Done.")
+        ])
+        session.viewModel.send("Change it")
+        try await session.finish()
+        session.project.write("a.txt", "two, plus my work")
+
+        let preview = try #require(session.viewModel.checkpointPreview(for: session.viewModel.messages[0].id))
+        #expect(preview.conflicts.count == 1)
+        _ = session.viewModel.restoreCheckpoint(preview)
+        #expect(session.project.read("a.txt") == "two, plus my work")
+        #expect(session.viewModel.notice?.contains("a.txt") == true)
+    }
+
+    @Test func undoRefusesToDiscardNewerEdits() async throws {
+        let session = try Session(["a.txt": "one"], mode: .acceptEdits, script: [
+            .tools([Self.replace("one", "two")]), .tools([Self.replace("two", "three")]), .text("Done.")
+        ])
+        session.viewModel.send("Change it twice")
+        try await session.finish()
+
+        let edits = session.viewModel.messages.filter { $0.diffProposedContent != nil }
+        #expect(edits.count == 2)
+        #expect(!session.viewModel.undoEdit(edits[0]))
+        #expect(session.project.read("a.txt") == "three")
+        #expect(session.viewModel.undoEdit(edits[1]))
+        #expect(session.viewModel.undoEdit(edits[0]))
+        #expect(session.project.read("a.txt") == "one")
+    }
+
+    @Test func queuedMessagesAreSentInOrder() async throws {
+        let session = try Session(script: [.text("First."), .text("Second."), .text("Third.")])
+        session.viewModel.send("1")
+        session.viewModel.send("2")
+        session.viewModel.send("3")
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["2", "3"])
+
+        try await session.wait("every reply") { session.lastReply == "Third." && !session.viewModel.isGenerating }
+        #expect(session.viewModel.queuedPrompts.isEmpty)
+        #expect(session.viewModel.messages.map(\.content) == ["1", "First.", "2", "Second.", "3", "Third."])
+    }
+
+    @Test func stoppingKeepsTheQueue() async throws {
+        let session = try Session(script: [.hang, .text("Second.")])
+        session.viewModel.send("1")
+        session.viewModel.send("2")
+        try await session.wait("the request") { ScriptedProvider.requests.count == 1 }
+        session.viewModel.cancel()
+        try await Task.sleep(for: .milliseconds(200))
+
+        #expect(!session.viewModel.isGenerating)
+        #expect(session.viewModel.turnError == nil, "Stopping isn't an error")
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["2"])
+        #expect(session.viewModel.messages.map(\.content) == ["1"], "The empty reply should be removed")
+
+        session.viewModel.sendQueuedPromptNow(session.viewModel.queuedPrompts[0])
+        try await session.finish()
+        #expect(session.lastReply == "Second.")
+    }
+
+    @Test func errorsStayOutOfTheChatAndCanBeRetried() async throws {
+        let session = try Session(["a.txt": "one"], script: [
+            .tools([("read_file", ["path": "a.txt"])]),
+            .error(400, "The server broke"),
+            .text("Recovered.")
+        ])
+        session.viewModel.send("Read it")
+        session.viewModel.send("Next")
+        try await session.finish()
+
+        #expect(session.viewModel.turnError == "The server broke")
+        #expect(!session.viewModel.messages.contains { $0.content.contains("server broke") })
+        #expect(session.viewModel.queuedPrompts.count == 1, "The queue should wait after an error")
+
+        session.viewModel.removeQueuedPrompt(session.viewModel.queuedPrompts[0])
+        session.viewModel.retry()
+        try await session.finish()
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.lastReply == "Recovered.")
+        // The retry kept the work that had already been done.
+        #expect(ScriptedProvider.messages(inRequest: 2).contains { $0["role"] as? String == "tool" })
+    }
+
+    @Test func errorsPartwayThroughAndEmptyRepliesAreReported() async throws {
+        let session = try Session(script: [
+            .events([ScriptedProvider.delta(["content": "Partial"]), #"{"error":{"message":"Overloaded"}}"#]),
+            .events([])
+        ])
+        session.viewModel.send("Hi")
+        try await session.finish()
+        #expect(session.viewModel.turnError == "Overloaded")
+        #expect(session.lastReply == "Partial")
+
+        session.viewModel.retry()
+        try await session.finish()
+        #expect(session.viewModel.turnError?.contains("empty") == true)
+        #expect(session.viewModel.messages.map(\.content) == ["Hi"])
+    }
+
+    @Test func adaptsToServersThatRejectTools() async throws {
+        let call = "Reading.\n```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}\n```"
+        let session = try Session(["a.txt": "CONTENT"], script: [
+            .error(400, "Unknown parameter: stream_options"),
+            .error(400, "this model does not support tools"),
+            .text(call),
+            .text("It says CONTENT.")
+        ])
+        session.viewModel.send("Read a.txt")
+        try await session.finish()
+
+        #expect(session.lastReply == "It says CONTENT.")
+        #expect(session.viewModel.messages.contains { $0.content == "Reading." || $0.content == "Reading.\n" })
+        let requests = ScriptedProvider.requests
+        #expect(requests.count == 4, "The last request should already know what works")
+        #expect(requests.last?["tools"] == nil && requests.last?["stream_options"] == nil)
+    }
+
+    @Test func showsThinkingSeparately() async throws {
+        let session = try Session(script: [
+            .events([
+                ScriptedProvider.delta(["reasoning_content": "Let me "]),
+                ScriptedProvider.delta(["reasoning": "think."]),
+                ScriptedProvider.delta(["content": "42"]),
+                #"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#
+            ]),
+            .text("Again.")
+        ])
+        session.viewModel.send("Answer?")
+        try await session.finish()
+
+        let reply = try #require(session.viewModel.messages.last)
+        #expect(reply.reasoning == "Let me think.")
+        #expect(reply.content == "42")
+        #expect(session.viewModel.generationStats[reply.id]?.outputTokens == 7)
+        #expect(session.viewModel.generationStats[reply.id]?.isEstimated == false)
+        #expect(try session.reloadedMessages().last?.reasoning == "Let me think.")
+
+        session.viewModel.send("And again?")
+        try await session.finish()
+        #expect(!ScriptedProvider.json(ScriptedProvider.messages(inRequest: 1)).contains("Let me think"))
+    }
+
+    @Test func compactingShortensLaterRequestsButKeepsTheChat() async throws {
+        let session = try Session(script: [.text("OLD ANSWER"), .text("## Goal\nSUMMARY"), .text("New answer.")])
+        session.viewModel.send("OLD QUESTION")
+        try await session.finish()
+        session.viewModel.send("/compact")
+        #expect(session.viewModel.isCompacting)
+        try await session.finish()
+
+        #expect(session.viewModel.messages.count == 3)
+        #expect(session.viewModel.messages.last.map(ConversationHistory.isSummary) == true)
+
+        session.viewModel.send("Next")
+        try await session.finish()
+        let sent = ScriptedProvider.json(ScriptedProvider.messages(inRequest: 2))
+        #expect(sent.contains("SUMMARY") && !sent.contains("OLD ANSWER"))
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
+    }
+
+    @Test func commandsAndTodosWork() async throws {
+        let session = try Session([".mayu/commands/hello.md": "Say hello to $ARGUMENTS."], script: [
+            .tools([(AgentTodoList.toolName, ["todos": [["content": "Greet", "status": "in_progress"]]])]),
+            .text("Hello, Sam.")
+        ])
+        try await session.wait("custom commands") { session.viewModel.slashCommands.contains { $0.name == "hello" } }
+
+        session.viewModel.send("/hello Sam")
+        try await session.finish()
+
+        #expect(session.viewModel.messages.first?.content == "/hello Sam")
+        #expect((ScriptedProvider.messages(inRequest: 0).last?["content"] as? String)?.contains("Say hello to Sam.") == true)
+        #expect(session.viewModel.todos.map(\.content) == ["Greet"])
+
+        session.viewModel.send("/clear")
+        #expect(session.viewModel.isConfirmingClear)
+        #expect(!session.viewModel.messages.isEmpty, "/clear must ask first")
+        session.viewModel.clearMessages()
+        #expect(session.viewModel.messages.isEmpty && session.viewModel.todos.isEmpty)
+        #expect(try session.reloadedMessages().isEmpty)
+    }
+
+    @Test func terminalCommandsCanBeFollowedByAQuestion() async throws {
+        let session = try Session(["a.txt": "x"], script: [.text("One file.")])
+        session.viewModel.send("$ ls")
+        try await session.finish()
+        #expect(session.viewModel.messages.last?.content.contains("a.txt") == true)
+
+        // Before, strict APIs rejected this request.
+        session.viewModel.send("How many files?")
+        try await session.finish()
+        let sent = ScriptedProvider.messages(inRequest: 0)
+        #expect(sent.map { $0["role"] as? String } == ["system", "user"])
+        #expect((sent.last?["content"] as? String)?.contains("a.txt") == true)
+    }
+
+    @Test func switchingChatsDoesNotMixThemUp() async throws {
+        let session = try Session(["a.txt": "one"], script: [
+            .tools([("run_terminal_command", ["command": "sleep 1; echo LATE"])])
+        ])
+        session.viewModel.send("Run it")
+        session.viewModel.send("Queued in the first chat")
+        try await session.wait("the command") { session.viewModel.pendingProposals.count == 1 }
+        session.viewModel.approve(session.viewModel.pendingProposals[0])
+        try await session.wait("the command to start") { session.viewModel.liveCommand != nil }
+
+        let context = session.container.mainContext
+        let firstChat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let other = Item(timestamp: Date(), title: "Other")
+        context.insert(other)
+        try context.save()
+        session.viewModel.configure(item: other, modelContext: context)
+        #expect(session.viewModel.queuedPrompts.isEmpty)
+
+        try await Task.sleep(for: .seconds(2))
+        #expect(session.viewModel.messages.isEmpty, "The first chat's result appeared in the second")
+
+        session.viewModel.configure(item: firstChat, modelContext: context)
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["Queued in the first chat"])
+        #expect(session.viewModel.messages.first?.content == "Run it")
+        expectValid(ConversationHistory.prepared(from: session.viewModel.messages))
+    }
+
+    @Test func writesCommitMessages() async throws {
+        let session = try Session(script: [.text("```\nAdd login\n```")])
+        #expect(try await session.viewModel.generateCommitMessage(for: "+login") == "Add login")
+        #expect(session.viewModel.messages.isEmpty)
+
+        await #expect(throws: LLMEngineError.self) {
+            try await session.viewModel.generateCommitMessage(for: "  ")
+        }
+    }
+
+    // MARK: Thinking and reply limits
+
+    private static let claudeInfo = """
+    {"max_input_tokens":1000000,"max_tokens":128000,"capabilities":{
+      "thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},
+      "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"max":{"supported":true}}}}
+    """
+
+    /// A Claude reply that thinks, says something, thinks again, then reads a file.
+    private static func claudeToolReply(_ id: String) -> ScriptedProvider.Reply {
+        func start(_ index: Int, _ block: [String: Any]) -> String {
+            ScriptedProvider.json(["type": "content_block_start", "index": index, "content_block": block])
+        }
+        func delta(_ index: Int, _ delta: [String: Any]) -> String {
+            ScriptedProvider.json(["type": "content_block_delta", "index": index, "delta": delta])
+        }
+
+        return .events([
+            start(0, ["type": "thinking", "thinking": "", "signature": ""]),
+            delta(0, ["type": "thinking_delta", "thinking": "Plan "]),
+            delta(0, ["type": "thinking_delta", "thinking": id]),
+            delta(0, ["type": "signature_delta", "signature": "sig-\(id)"]),
+            start(1, ["type": "text", "text": ""]),
+            delta(1, ["type": "text_delta", "text": "Reading."]),
+            start(2, ["type": "redacted_thinking", "data": "hidden-\(id)"]),
+            start(3, ["type": "tool_use", "id": "call-\(id)", "name": "read_file", "input": [String: Any]()]),
+            delta(3, ["type": "input_json_delta", "partial_json": "{\"path\":"]),
+            delta(3, ["type": "input_json_delta", "partial_json": "\"a.txt\"}"]),
+            ScriptedProvider.json(["type": "message_stop"])
+        ])
+    }
+
+    private static func claudeText(_ text: String) -> ScriptedProvider.Reply {
+        .events([
+            ScriptedProvider.json(["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": ""]]),
+            ScriptedProvider.json(["type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": text]]),
+            ScriptedProvider.json(["type": "message_stop"])
+        ])
+    }
+
+    @Test func claudeGetsItsThinkingBackDuringATurnOnly() async throws {
+        let session = try Session(
+            ["a.txt": "CONTENT"], mode: .ask, format: .anthropicCompatible, modelInfo: Self.claudeInfo,
+            script: [Self.claudeToolReply("one"), Self.claudeToolReply("two"), Self.claudeText("Done."), Self.claudeText("Hi.")]
+        )
+        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.send("Read a.txt twice")
+        try await session.finish()
+        #expect(session.lastReply == "Done.")
+        #expect(session.viewModel.turnError == nil)
+
+        let requests = ScriptedProvider.requests
+        try #require(requests.count == 3)
+
+        for request in requests {
+            #expect((request["output_config"] as? [String: Any])?["effort"] as? String == "max")
+            #expect((request["thinking"] as? [String: Any])?["type"] as? String == "adaptive")
+            #expect(request["max_tokens"] as? Int == 128_000)
+            #expect(request["temperature"] == nil)
+            // If these changed partway through, Claude could reject its own thinking.
+            #expect(request["system"] as? String == requests[0]["system"] as? String)
+            #expect(ScriptedProvider.json(request["tools"] ?? "") .count == ScriptedProvider.json(requests[0]["tools"] ?? "").count)
+        }
+
+        let replies = ScriptedProvider.messages(inRequest: 2).filter { $0["role"] as? String == "assistant" }
+        try #require(replies.count == 2)
+
+        for (reply, id) in zip(replies, ["one", "two"]) {
+            let blocks = try #require(reply["content"] as? [[String: Any]])
+            #expect(blocks.map { $0["type"] as? String } == ["thinking", "text", "redacted_thinking", "tool_use"])
+            #expect(blocks[0]["thinking"] as? String == "Plan \(id)")
+            #expect(blocks[0]["signature"] as? String == "sig-\(id)")
+            #expect(blocks[2]["data"] as? String == "hidden-\(id)")
+            #expect(blocks[3]["id"] as? String == "call-\(id)")
+            #expect(blocks[3]["input"] as? [String: String] == ["path": "a.txt"])
+        }
+
+        // It isn't saved, or sent in later turns, when other parts of the request may change.
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
+        #expect(session.viewModel.messages.allSatisfy { $0.providerReply == nil })
+        session.viewModel.send("Thanks")
+        try await session.finish()
+        #expect(session.lastReply == "Hi.")
+        let later = ScriptedProvider.json(ScriptedProvider.messages(inRequest: 3))
+        #expect(!later.contains("sig-") && !later.contains("hidden-") && later.contains("call-one"))
+    }
+
+    @Test func recoversIfClaudeRejectsItsThinking() async throws {
+        let session = try Session(
+            ["a.txt": "CONTENT"], mode: .ask, format: .anthropicCompatible, modelInfo: Self.claudeInfo,
+            script: [
+                Self.claudeToolReply("one"),
+                .error(400, "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."),
+                Self.claudeText("Done.")
+            ]
+        )
+        session.viewModel.send("Read a.txt")
+        try await session.finish()
+        #expect(session.lastReply == "Done.")
+
+        let retry = try #require(ScriptedProvider.requests.last)
+        #expect(!ScriptedProvider.json(retry["messages"] ?? "").contains("sig-one"))
+        #expect(retry["thinking"] != nil && retry["output_config"] != nil, "Only the old thinking should be left out")
+    }
+
+    @Test func remembersAModelsReplyLimitAndThinkingLevels() async throws {
+        let session = try Session(script: [
+            .error(400, "max_tokens is too large: 100000. This model supports at most 16,384 completion tokens."),
+            .error(400, "Unsupported value: 'max' is not supported with this model. Supported values are: 'low', 'medium', and 'high'. (reasoning_effort)"),
+            .text("One."),
+            .text("Two.")
+        ])
+        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.lastReply == "One.")
+
+        session.viewModel.send("Again")
+        try await session.finish()
+        #expect(session.lastReply == "Two.")
+
+        let requests = ScriptedProvider.requests
+        #expect(requests.map { $0["max_tokens"] as? Int }.dropFirst() == [16_384, 16_384, 16_384])
+        #expect((requests.first?["max_tokens"] as? Int ?? 0) > 100_000)
+        #expect(requests.map { $0["reasoning_effort"] as? String } == ["max", "max", "high", "high"])
+    }
+
+    @Test func commitMessagesLeaveRoomForThinking() async throws {
+        let session = try Session(script: [.text("Add login")])
+        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        _ = try await session.viewModel.generateCommitMessage(for: "+login")
+
+        let request = try #require(ScriptedProvider.requests.first)
+        #expect(request["reasoning_effort"] as? String == "low")
+        #expect(request["max_tokens"] as? Int == 8_192)
+        #expect(session.viewModel.generationOptions.intelligence == .extraHigh)
+    }
+
+    // MARK: Responses API
+
+    /// A reply that thinks, says something, thinks again, then reads a file.
+    private static func responsesItems(_ id: String) -> [[String: Any]] {
+        [
+            ["type": "reasoning", "id": "rs-\(id)", "summary": [["type": "summary_text", "text": "Plan \(id)"]],
+             "encrypted_content": "secret-\(id)"],
+            ["type": "message", "id": "msg-\(id)", "role": "assistant", "status": "completed", "phase": "commentary",
+             "content": [["type": "output_text", "text": "Reading.", "annotations": [String]()] as [String: Any]]],
+            ["type": "reasoning", "id": "rs2-\(id)", "summary": [String](), "encrypted_content": "more-\(id)"],
+            ["type": "function_call", "id": "fc-\(id)", "call_id": "call-\(id)", "name": "read_file",
+             "arguments": "{\"path\":\"a.txt\"}", "status": "completed"]
+        ]
+    }
+
+    private static func responsesEvents(_ events: [[String: Any]]) -> ScriptedProvider.Reply {
+        .events(events.enumerated().map { index, event in
+            ScriptedProvider.json(event.merging(["sequence_number": index]) { $1 })
+        })
+    }
+
+    private static let responsesEnd: [String: Any] = [
+        "type": "response.completed",
+        "response": ["status": "completed", "error": NSNull(), "usage": ["input_tokens": 120, "output_tokens": 45]]
+    ]
+
+    private static func responsesToolReply(_ id: String) -> ScriptedProvider.Reply {
+        let items = responsesItems(id)
+        var started = items[3]
+        started["arguments"] = ""
+
+        func delta(_ type: String, _ output: Int, _ delta: String) -> [String: Any] {
+            ["type": "response.\(type).delta", "output_index": output, "delta": delta]
+        }
+        func done(_ output: Int) -> [String: Any] {
+            ["type": "response.output_item.done", "output_index": output, "item": items[output]]
+        }
+
+        return responsesEvents([
+            ["type": "response.created", "response": ["status": "in_progress", "error": NSNull()]],
+            delta("reasoning_summary_text", 0, "Plan "), delta("reasoning_summary_text", 0, id), done(0),
+            delta("output_text", 1, "Reading."), done(1),
+            done(2),
+            ["type": "response.output_item.added", "output_index": 3, "item": started],
+            delta("function_call_arguments", 3, "{\"path\":"), delta("function_call_arguments", 3, "\"a.txt\"}"), done(3),
+            responsesEnd
+        ])
+    }
+
+    private static func responsesText(_ text: String) -> ScriptedProvider.Reply {
+        responsesEvents([["type": "response.output_text.delta", "output_index": 0, "delta": text], responsesEnd])
+    }
+
+    private static let toolsNeedResponses = ScriptedProvider.Reply.error(
+        400, ResponsesErrors.toolsNeedResponses, parameter: "reasoning_effort"
+    )
+
+    private func input(_ request: [String: Any]) -> [[String: Any]] {
+        request["input"] as? [[String: Any]] ?? []
+    }
+
+    @Test func switchesToTheResponsesAPIForAWholeTurn() async throws {
+        let session = try Session(["a.txt": "CONTENT"], mode: .ask, script: [
+            Self.toolsNeedResponses, Self.responsesToolReply("one"), Self.responsesToolReply("two"),
+            Self.responsesText("Done."), Self.responsesText("Hi.")
+        ])
+        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.send("Read a.txt twice")
+        try await session.finish()
+        #expect(session.lastReply == "Done.")
+        #expect(session.viewModel.turnError == nil)
+        #expect(ScriptedProvider.endpoints == ["completions", "responses", "responses", "responses"])
+
+        let requests = Array(ScriptedProvider.requests.dropFirst())
+        try #require(requests.count == 3)
+
+        for request in requests {
+            #expect(request["store"] as? Bool == false)
+            #expect(request["include"] as? [String] == ["reasoning.encrypted_content"])
+            #expect(request["reasoning"] as? [String: String] == ["effort": "max", "summary": "auto"])
+            #expect((request["max_output_tokens"] as? Int ?? 0) > 25_000)
+            #expect(request["messages"] == nil && request["previous_response_id"] == nil)
+
+            // Real tools, not ones described in the prompt.
+            let tools = try #require(request["tools"] as? [[String: Any]])
+            #expect(tools.contains { $0["name"] as? String == "read_file" && $0["strict"] as? Bool == false })
+            #expect(!ScriptedProvider.json(input(request)).contains("# Calling tools"))
+
+            // If these changed partway through, OpenAI could ignore the thinking.
+            #expect((tools as NSArray).isEqual(to: requests[0]["tools"] as? [Any] ?? []))
+            #expect((Array(input(request).prefix(2)) as NSArray).isEqual(to: input(requests[0])))
+        }
+
+        // Everything goes back exactly as it arrived, followed by its result.
+        let returned = Array(input(requests[2]).dropFirst(2))
+        try #require(returned.count == 10)
+
+        for (start, id) in [(0, "one"), (5, "two")] {
+            #expect((Array(returned[start..<start + 4]) as NSArray).isEqual(to: Self.responsesItems(id)))
+            let result = returned[start + 4]
+            #expect(result["type"] as? String == "function_call_output")
+            #expect(result["call_id"] as? String == "call-\(id)")
+            #expect((result["output"] as? String)?.contains("CONTENT") == true)
+        }
+
+        let replies = session.viewModel.messages.filter { $0.role == .assistant }
+        #expect(replies.map(\.reasoning) == ["Plan one", "Plan two", nil])
+        #expect(replies.map(\.content) == ["Reading.", "Reading.", "Done."])
+        let stats = try #require(session.viewModel.generationStats[replies[0].id])
+        #expect(stats.inputTokens == 120 && stats.outputTokens == 45 && !stats.isEstimated)
+
+        // It isn't saved, or sent in later turns. The API that worked is remembered.
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
+        #expect(session.viewModel.messages.allSatisfy { $0.providerReply == nil })
+        session.viewModel.send("Thanks")
+        try await session.finish()
+        #expect(session.lastReply == "Hi.")
+        #expect(ScriptedProvider.endpoints.last == "responses" && ScriptedProvider.endpoints.count == 5)
+
+        let later = ScriptedProvider.json(input(try #require(ScriptedProvider.requests.last)))
+        #expect(!later.contains("secret-") && !later.contains("more-") && !later.contains("rs-") && !later.contains("fc-"))
+        #expect(later.contains("call-one") && later.contains("function_call_output"))
+    }
+
+    @Test func goesBackIfTheServerDoesNotOfferTheResponsesAPI() async throws {
+        let session = try Session(["a.txt": "x"], mode: .ask, script: [
+            Self.toolsNeedResponses, .error(404, "Not Found"), Self.toolsNeedResponses, Self.toolsNeedResponses,
+            .text("Done."), .text("Hi.")
+        ])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.lastReply == "Done.")
+        #expect(ScriptedProvider.endpoints == ["completions", "responses", "completions", "completions", "completions"])
+
+        // Prompted tools are the last resort.
+        #expect(ScriptedProvider.requests.map { $0["tools"] != nil } == [true, true, true, true, false])
+        #expect(ScriptedProvider.json(ScriptedProvider.messages(inRequest: 4)).contains("# Calling tools"))
+
+        session.viewModel.send("Again")
+        try await session.finish()
+        #expect(session.lastReply == "Hi.")
+        #expect(ScriptedProvider.endpoints.count == 6 && ScriptedProvider.endpoints.last == "completions")
+    }
+
+    @Test func responsesConnectionsRecoverFromRejectedThinking() async throws {
+        let session = try Session(["a.txt": "CONTENT"], mode: .ask, format: .openAIResponses, script: [
+            .error(400, ResponsesErrors.unsupportedEffort, parameter: "reasoning.effort"),
+            Self.responsesToolReply("one"),
+            .error(400, ResponsesErrors.unverifiedThinking),
+            Self.responsesText("Done.")
+        ])
+        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.send("Read a.txt")
+        try await session.finish()
+        #expect(session.lastReply == "Done.")
+        #expect(ScriptedProvider.endpoints == Array(repeating: "responses", count: 4))
+
+        let requests = ScriptedProvider.requests
+        #expect(requests.map { ($0["reasoning"] as? [String: String])?["effort"] } == ["max", "xhigh", "xhigh", "xhigh"])
+        #expect(ScriptedProvider.json(input(requests[2])).contains("secret-one"))
+
+        let retry = ScriptedProvider.json(input(requests[3]))
+        #expect(!retry.contains("secret-one") && !retry.contains("fc-one"), "Only the old thinking should be left out")
+        #expect(retry.contains("call-one") && retry.contains("CONTENT") && retry.contains("Reading."))
+    }
+
+    @Test func responsesErrorsPartwayThroughKeepTheText() async throws {
+        let half: [String: Any] = ["type": "response.output_text.delta", "output_index": 0, "delta": "Half an answer"]
+        let endings: [(event: [String: Any]?, error: String)] = [
+            (["type": "error", "code": "server_error", "message": "It broke", "param": NSNull()], "It broke"),
+            (["type": "response.failed", "response": ["error": ["code": "server_error", "message": "It failed"]]], "It failed"),
+            (nil, "The provider stopped responding partway through.")
+        ]
+
+        for (event, error) in endings {
+            let session = try Session(format: .openAIResponses, script: [
+                Self.responsesEvents([half] + (event.map { [$0] } ?? []))
+            ])
+            session.viewModel.send("Hello")
+            try await session.finish()
+            #expect(session.viewModel.turnError == error)
+            #expect(session.lastReply == "Half an answer")
+        }
+    }
+
+    @Test func responsesRepliesThatReachTheLimitSaySo() async throws {
+        let session = try Session(format: .openAIResponses, script: [Self.responsesEvents([
+            ["type": "response.output_text.delta", "output_index": 0, "delta": "Half"],
+            ["type": "response.incomplete", "response": ["incomplete_details": ["reason": "max_output_tokens"]]]
+        ])])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.lastReply == "Half" && session.viewModel.turnError == nil)
+        #expect(session.viewModel.notice?.contains("length limit") == true)
+    }
+
+    /// For servers that offer the Responses API with models that can't call tools.
+    @Test func promptedToolsWorkWithTheResponsesAPI() async throws {
+        let call = "```\(LocalToolProtocol.fenceTag)\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n```"
+        let session = try Session(["a.txt": "CONTENT"], mode: .ask, format: .openAIResponses, script: [
+            .error(400, "This model does not support tools"),
+            Self.responsesText("Reading.\n\n" + call), Self.responsesText("Done.")
+        ])
+        session.viewModel.send("Read a.txt")
+        try await session.finish()
+        #expect(session.lastReply == "Done." && session.viewModel.turnError == nil)
+        #expect(session.viewModel.messages.contains { $0.role == .tool && $0.content.contains("CONTENT") })
+        #expect(session.viewModel.messages.allSatisfy { !$0.content.contains("```") })
+        #expect(ScriptedProvider.requests.map { $0["tools"] != nil } == [true, false, false])
+    }
+
+    // MARK: Chat and Code side by side
+
+    @Test func sessionsDoNotCutOffEachOther() async throws {
+        let first = try Session(script: [.hang, .text("From the second.")])
+        let container = first.container
+        let other = Item(timestamp: Date(), title: "Other")
+        container.mainContext.insert(other)
+        try container.mainContext.save()
+
+        // Both use the same models in memory, as Chat and Code do.
+        let firstSession = AgentSession().viewModel
+        let secondSession = AgentSession().viewModel
+        let item = try #require(try container.mainContext.fetch(FetchDescriptor<Item>()).first { $0.title != "Other" })
+
+        for (session, chat) in [(firstSession, item), (secondSession, other)] {
+            session.configure(item: chat, modelContext: container.mainContext)
+            session.selectedModel = first.config.asLLMModel
+        }
+
+        firstSession.send("Wait")
+        try await first.wait("the first request") { ScriptedProvider.requests.count == 1 }
+
+        secondSession.send("Hello")
+        try await first.wait("the second reply") { !secondSession.isGenerating }
+        #expect(secondSession.messages.last?.content == "From the second.")
+        #expect(firstSession.isGenerating, "The second reply cut off the first")
+
+        // Nor does stopping one stop the other.
+        ScriptedProvider.start([.hang])
+        secondSession.send("Wait too")
+        try await first.wait("the third request") { ScriptedProvider.requests.count == 1 }
+        secondSession.cancel()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(firstSession.isGenerating, "Stopping the second stopped the first")
+        #expect(firstSession.turnError == nil)
+
+        firstSession.cancel()
+        #expect(!firstSession.isGenerating)
+    }
+
+    @Test func onlyOneSessionUsesALocalModelAtATime() async throws {
+        let use = LocalModelUse()
+        let (chat, code) = (UUID(), UUID())
+        let (first, second, third) = (UUID(), UUID(), UUID())
+
+        #expect(await use.begin(first, for: chat))
+        #expect(await !use.begin(second, for: code))
+        #expect(await use.isUsed(by: chat))
+        #expect(await !use.isUsed(by: code))
+
+        // A session can replace its own reply. The old one ending late changes nothing.
+        #expect(await use.begin(third, for: chat))
+        await use.end(first)
+        #expect(await use.isWriting(third))
+        #expect(await !use.begin(second, for: code))
+
+        await use.end(third)
+        #expect(await use.begin(second, for: code))
+    }
+
+    @Test func aBusyLocalModelExplainsWhyItCannotReply() async throws {
+        let use = LocalModelUse()
+        _ = await use.begin(UUID(), for: UUID())
+        let router = LocalAIEngineRouter(localModelUse: use)
+
+        for model in [LLMModel.qwen25Coder7BInstruct4Bit, .llamaCppLlama32] {
+            let events = await router.streamChat(
+                messages: [LLMMessage(role: .user, content: "Hi")],
+                model: model, options: LLMGenerationOptions(), toolAccess: .none
+            )
+
+            do {
+                for try await _ in events {}
+                Issue.record("It should have failed")
+            } catch {
+                #expect(error.localizedDescription.contains("one reply at a time"))
+            }
+        }
+    }
+}

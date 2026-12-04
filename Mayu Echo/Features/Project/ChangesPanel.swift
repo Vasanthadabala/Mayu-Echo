@@ -1,0 +1,335 @@
+import SwiftUI
+
+/// Reviews, stages, and commits the project's uncommitted changes.
+struct ChangesPanel: View {
+    @ObservedObject var changes: ProjectChangesViewModel
+    /// Writes a commit message for a diff, or nil when the model is busy.
+    let generateCommitMessage: ((String) async throws -> String)?
+    @State private var expandedFileIDs: Set<String> = []
+    @State private var isConfirmingDiscard = false
+    @State private var commitMessage = ""
+    @State private var isWritingMessage = false
+
+    private var snapshot: ProjectChangesSnapshot {
+        changes.snapshot
+    }
+
+    var body: some View {
+        Group {
+            if let error = snapshot.errorMessage {
+                ContentUnavailableView(
+                    error,
+                    systemImage: "arrow.triangle.branch",
+                    description: Text("Changes appear here for projects that use Git.")
+                )
+            } else if !snapshot.hasChanges {
+                ContentUnavailableView(
+                    "No changes",
+                    systemImage: "checkmark.circle",
+                    description: Text(changes.actionMessage ?? "Everything is committed.")
+                )
+            } else {
+                VStack(spacing: 0) {
+                    header
+                    Hairline()
+                    fileList
+                    Hairline()
+                    commitArea
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .confirmationDialog(
+            "Discard your uncommitted changes?",
+            isPresented: $isConfirmingDiscard,
+            titleVisibility: .visible
+        ) {
+            Button("Discard Changes", role: .destructive, action: changes.revertAllTrackedChanges)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This returns every file that Git tracks to the last commit. New files that Git doesn’t track yet are kept. You can’t undo this.")
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text(snapshot.fileCountDescription)
+                .font(.system(size: 13, weight: .semibold))
+                .fixedSize()
+
+            ChangeCounts(additions: snapshot.additions, deletions: snapshot.deletions)
+
+            if let branch = snapshot.branch {
+                Label(branch, systemImage: "arrow.triangle.branch")
+                    .font(.mayuCaption)
+                    .foregroundStyle(Color.mayuSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 4)
+
+            Menu {
+                Button("Stage All", systemImage: "plus", action: changes.stageAll)
+                Button(
+                    areAllExpanded ? "Collapse All" : "Expand All",
+                    systemImage: areAllExpanded ? "chevron.up" : "chevron.down",
+                    action: toggleAll
+                )
+                Button("Refresh", systemImage: "arrow.clockwise", action: changes.refresh)
+
+                Divider()
+
+                Button("Discard All Changes…", systemImage: "arrow.uturn.backward", role: .destructive) {
+                    isConfirmingDiscard = true
+                }
+            } label: {
+                Label("More", systemImage: "ellipsis")
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(IconButtonStyle())
+            .fixedSize()
+            .help("More actions")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .frame(height: 42)
+    }
+
+    private var fileList: some View {
+        ScrollView {
+            LazyVStack(spacing: 0, pinnedViews: .sectionHeaders) {
+                ForEach(snapshot.files) { file in
+                    let isExpanded = expandedFileIDs.contains(file.id)
+
+                    Section {
+                        if isExpanded {
+                            DiffRows(lines: file.diffLines)
+                        }
+                    } header: {
+                        ChangedFileRow(
+                            file: file,
+                            isExpanded: isExpanded,
+                            toggle: { toggle(file) },
+                            toggleStaged: {
+                                if file.isFullyStaged {
+                                    changes.unstage(file)
+                                } else {
+                                    changes.stage(file)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var commitArea: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 6) {
+                TextField("Commit message", text: $commitMessage, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.mayuLabel)
+                    .lineLimit(2...8)
+                    .padding(.vertical, 4)
+
+                if isWritingMessage {
+                    InlineSpinner()
+                        .frame(width: 26, height: 26)
+                } else {
+                    IconButton(
+                        generateCommitMessage == nil
+                            ? "Write a commit message (available when the model isn’t busy)"
+                            : "Write a commit message",
+                        systemImage: "pencil.and.scribble",
+                        action: writeMessage
+                    )
+                    .disabled(generateCommitMessage == nil)
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .mayuCard(fill: .mayuRaised, stroke: .mayuOutline, radius: 10)
+
+            HStack(spacing: 10) {
+                if let message = changes.actionMessage {
+                    Text(message)
+                        .font(.mayuCaption)
+                        .foregroundStyle(Color.mayuSecondary)
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                }
+
+                Spacer(minLength: 0)
+
+                Button(commitTitle, action: commit)
+                    .buttonStyle(.mayuPrimary)
+                    .disabled(!canCommit)
+            }
+        }
+        .padding(12)
+    }
+
+    // MARK: - Committing
+
+    private var canCommit: Bool {
+        !changes.isCommitting
+            && !isWritingMessage
+            && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var commitTitle: String {
+        if changes.isCommitting {
+            return "Committing…"
+        }
+
+        let count = snapshot.stagedCount
+        return count == 0 ? "Stage All and Commit" : "Commit \(count) File\(count == 1 ? "" : "s")"
+    }
+
+    private func commit() {
+        Task {
+            if await changes.commit(message: commitMessage) {
+                commitMessage = ""
+            }
+        }
+    }
+
+    private func writeMessage() {
+        guard let generateCommitMessage else {
+            return
+        }
+
+        let originalMessage = commitMessage
+        isWritingMessage = true
+        changes.actionMessage = nil
+
+        Task {
+            do {
+                let message = try await generateCommitMessage(await changes.diffForCommitMessage())
+
+                // Don't replace anything the user typed while waiting.
+                if commitMessage == originalMessage {
+                    commitMessage = message
+                }
+            } catch {
+                changes.actionMessage = error.localizedDescription
+            }
+
+            isWritingMessage = false
+        }
+    }
+
+    // MARK: - Expanding
+
+    private var areAllExpanded: Bool {
+        snapshot.files.allSatisfy { expandedFileIDs.contains($0.id) }
+    }
+
+    private func toggle(_ file: ProjectChangedFile) {
+        if expandedFileIDs.remove(file.id) == nil {
+            expandedFileIDs.insert(file.id)
+        }
+    }
+
+    private func toggleAll() {
+        expandedFileIDs = areAllExpanded ? [] : Set(snapshot.files.map(\.id))
+    }
+}
+
+private extension ProjectChangedFile {
+    var isFullyStaged: Bool {
+        isStaged && !hasUnstagedChanges
+    }
+
+    /// A word for Git's status letters.
+    var statusTitle: String {
+        if status == "??" || status.contains("A") {
+            return "New"
+        }
+
+        if status.contains("U") {
+            return "Conflict"
+        }
+
+        if status.contains("D") {
+            return "Deleted"
+        }
+
+        return status.contains("R") ? "Renamed" : "Modified"
+    }
+}
+
+private struct ChangedFileRow: View {
+    let file: ProjectChangedFile
+    let isExpanded: Bool
+    let toggle: () -> Void
+    let toggleStaged: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: toggleStaged) {
+                Image(systemName: stagedSymbol)
+                    .font(.system(size: 14))
+                    .foregroundStyle(file.isStaged ? Color.primary : Color.mayuSecondary)
+                    .frame(width: 30, height: 36)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help(file.isFullyStaged ? "Leave out of the next commit" : "Include in the next commit")
+            .accessibilityLabel(file.isFullyStaged ? "Unstage \(file.path)" : "Stage \(file.path)")
+
+            Button(action: toggle) {
+                HStack(spacing: 7) {
+                    Text((file.path as NSString).lastPathComponent)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    Text((file.path as NSString).deletingLastPathComponent)
+                        .font(.mayuCaption)
+                        .foregroundStyle(Color.mayuTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+
+                    Spacer(minLength: 4)
+
+                    if file.statusTitle != "Modified" {
+                        Tag(
+                            text: file.statusTitle,
+                            color: file.statusTitle == "Conflict" ? .mayuCaution : .mayuSecondary
+                        )
+                    }
+
+                    ChangeCounts(additions: file.additions, deletions: file.deletions)
+                    DisclosureChevron(isExpanded: isExpanded)
+                        .frame(width: 16)
+                }
+                .frame(height: 36)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help(file.path)
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 12)
+        .background { isHovered ? Color.mayuFill : .clear }
+        // Solid, so the diff doesn't show through while this stays at the top.
+        .background { Color.mayuSurface }
+        .overlay(alignment: .bottom) { Hairline() }
+        .onHover { isHovered = $0 }
+    }
+
+    /// Empty when nothing is staged, a check when everything is, and a dash for a mix.
+    private var stagedSymbol: String {
+        if file.isFullyStaged {
+            return "checkmark.square.fill"
+        }
+
+        return file.isStaged ? "minus.square.fill" : "square"
+    }
+}

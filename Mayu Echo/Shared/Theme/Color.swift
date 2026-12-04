@@ -1,77 +1,81 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
+/// Mayu Echo's colours.
+///
+/// The app is black, white, and gray. Depth comes from a few surface levels and thin lines,
+/// and emphasis comes from contrast. Colour is only used where it means something: added and
+/// removed lines, risks, and errors.
 extension Color {
-    // Warm neutral surfaces — cream in light mode, warm charcoal in dark mode.
-    static let mayuChatBackground = adaptive(
-        light: NSColor(srgbRed: 0.980, green: 0.976, blue: 0.965, alpha: 1), // #FAF9F6
-        dark: NSColor(srgbRed: 0.098, green: 0.086, blue: 0.078, alpha: 1)   // #191614
+    // MARK: Surfaces, from back to front
+
+    /// Behind the conversation and other content.
+    static let mayuCanvas = gray(light: 1.0, dark: 0.085)
+    /// Cards and grouped content on the canvas.
+    static let mayuSurface = gray(light: 0.972, dark: 0.122)
+    /// Things that sit above everything else, like the message box.
+    static let mayuRaised = gray(light: 1.0, dark: 0.145)
+    /// Code and command output.
+    static let mayuCode = gray(light: 0.965, dark: 0.112)
+
+    // MARK: Interaction
+
+    /// Behind something the pointer is over, and other quiet fills.
+    static let mayuFill = overlay(light: 0.05, dark: 0.07)
+    /// Behind something selected or pressed.
+    static let mayuFillStrong = overlay(light: 0.09, dark: 0.12)
+
+    // MARK: Lines
+
+    static let mayuHairline = overlay(light: 0.09, dark: 0.10)
+    /// Outlines that need to stand out, like the message box.
+    static let mayuOutline = overlay(light: 0.16, dark: 0.17)
+
+    // MARK: Text
+
+    // Use these instead of the system's secondary and tertiary styles. Those are too faint for
+    // small text in light mode, and mixing the two sets puts the levels out of order.
+
+    static let mayuSecondary = gray(light: 0.29, dark: 0.76)
+    /// Quiet text that still has to be easy to read.
+    static let mayuTertiary = gray(light: 0.40, dark: 0.63)
+
+    // MARK: Emphasis
+
+    /// The main action. It inverts with the appearance (near-black in light mode, near-white
+    /// in dark mode), so it's always the strongest thing on screen. Pair it with `mayuOnInk`.
+    static let mayuInk = gray(light: 0.11, dark: 0.95)
+    static let mayuOnInk = gray(light: 1.0, dark: 0.09)
+
+    // MARK: Meaning
+
+    static let mayuAdded = adaptive(
+        light: NSColor(srgbRed: 0.06, green: 0.44, blue: 0.23, alpha: 1),
+        dark: NSColor(srgbRed: 0.43, green: 0.80, blue: 0.55, alpha: 1)
     )
-    static let mayuSidebarBackground = adaptive(
-        light: NSColor(srgbRed: 0.953, green: 0.945, blue: 0.918, alpha: 1), // #F3F1EA
-        dark: NSColor(srgbRed: 0.125, green: 0.110, blue: 0.098, alpha: 1)   // #201C19
+    /// Removed lines, errors, and actions that destroy something.
+    static let mayuRemoved = adaptive(
+        light: NSColor(srgbRed: 0.74, green: 0.15, blue: 0.16, alpha: 1),
+        dark: NSColor(srgbRed: 0.98, green: 0.53, blue: 0.51, alpha: 1)
     )
-    static let mayuPanelBackground = adaptive(
-        light: NSColor(srgbRed: 1.000, green: 0.996, blue: 0.984, alpha: 0.90),
-        dark: NSColor(srgbRed: 0.149, green: 0.133, blue: 0.125, alpha: 0.92)
-    )
-    static let mayuElevatedBackground = adaptive(
-        light: NSColor(srgbRed: 0.937, green: 0.929, blue: 0.894, alpha: 1), // #EFEDE4
-        dark: NSColor(srgbRed: 0.173, green: 0.153, blue: 0.141, alpha: 1)   // #2C2724
-    )
-    static let mayuSelection = adaptive(
-        light: NSColor(srgbRed: 0.918, green: 0.902, blue: 0.855, alpha: 1), // #EAE6DA
-        dark: NSColor(srgbRed: 0.200, green: 0.176, blue: 0.161, alpha: 1)   // #332D29
-    )
-    static let mayuUserBubble = adaptive(
-        light: NSColor(srgbRed: 0.937, green: 0.918, blue: 0.882, alpha: 1), // #EFEAE1
-        dark: NSColor(srgbRed: 0.180, green: 0.161, blue: 0.145, alpha: 1)   // #2E2925
-    )
-    static let mayuCodeBackground = adaptive(
-        light: NSColor(srgbRed: 0.925, green: 0.910, blue: 0.867, alpha: 1), // #ECE8DD
-        dark: NSColor(srgbRed: 0.129, green: 0.114, blue: 0.102, alpha: 1)   // #211D1A
-    )
-    static let mayuComposerBackground = adaptive(
-        light: NSColor(srgbRed: 0.988, green: 0.984, blue: 0.973, alpha: 1), // #FCFBF8
-        dark: NSColor(srgbRed: 0.141, green: 0.122, blue: 0.110, alpha: 1)   // #241F1C
+    /// Something to check before continuing, like a risky command.
+    static let mayuCaution = adaptive(
+        light: NSColor(srgbRed: 0.55, green: 0.33, blue: 0.00, alpha: 1),
+        dark: NSColor(srgbRed: 0.96, green: 0.74, blue: 0.36, alpha: 1)
     )
 
-    static let mayuBorder = adaptive(light: NSColor(white: 0.0, alpha: 0.07), dark: NSColor(white: 1.0, alpha: 0.065))
-    static let mayuStrongBorder = adaptive(light: NSColor(white: 0.0, alpha: 0.13), dark: NSColor(white: 1.0, alpha: 0.11))
+    private static func gray(light: CGFloat, dark: CGFloat) -> Color {
+        adaptive(light: NSColor(white: light, alpha: 1), dark: NSColor(white: dark, alpha: 1))
+    }
 
-    // Signature terracotta accent (Claude-inspired), tuned per appearance for legible icon/text tinting.
-    static let mayuAccent = adaptive(
-        light: NSColor(srgbRed: 0.757, green: 0.376, blue: 0.239, alpha: 1), // #C1603D
-        dark: NSColor(srgbRed: 0.886, green: 0.537, blue: 0.373, alpha: 1)  // #E2895F
-    )
-    static let mayuAccentSoft = adaptive(
-        light: NSColor(srgbRed: 0.757, green: 0.376, blue: 0.239, alpha: 0.13),
-        dark: NSColor(srgbRed: 0.886, green: 0.537, blue: 0.373, alpha: 0.17)
-    )
-
-    /// Fixed-brightness accent for solid fills (primary buttons). Always pair with `mayuOnAccent`
-    /// so contrast holds regardless of the surrounding light/dark appearance.
-    static let mayuAccentSolid = Color(NSColor(srgbRed: 0.741, green: 0.357, blue: 0.224, alpha: 1)) // #BD5B39
-    /// Foreground for content drawn on top of `mayuAccentSolid` / `mayuWarning`.
-    static let mayuOnAccent = Color(NSColor(srgbRed: 1.0, green: 0.973, blue: 0.949, alpha: 1)) // #FFF8F2
-
-    /// Fixed warm red for destructive/stop states, always paired with `mayuOnAccent`.
-    static let mayuWarning = Color(NSColor(srgbRed: 0.722, green: 0.251, blue: 0.165, alpha: 1)) // #B8402A
-
-    // Git-diff semantics, tuned warm so they sit naturally on the cream/charcoal surfaces.
-    static let mayuDiffAdded = adaptive(
-        light: NSColor(srgbRed: 0.267, green: 0.498, blue: 0.220, alpha: 1), // #447F38
-        dark: NSColor(srgbRed: 0.463, green: 0.702, blue: 0.396, alpha: 1)  // #76B365
-    )
-    static let mayuDiffRemoved = adaptive(
-        light: NSColor(srgbRed: 0.722, green: 0.251, blue: 0.165, alpha: 1), // #B8402A
-        dark: NSColor(srgbRed: 0.847, green: 0.408, blue: 0.318, alpha: 1)  // #D86851
-    )
+    /// A see-through tint, so it works on any surface.
+    private static func overlay(light: CGFloat, dark: CGFloat) -> Color {
+        adaptive(light: NSColor(white: 0, alpha: light), dark: NSColor(white: 1, alpha: dark))
+    }
 
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
-            let match = appearance.bestMatch(from: [.aqua, .darkAqua])
-            return match == .darkAqua ? dark : light
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
         })
     }
 }

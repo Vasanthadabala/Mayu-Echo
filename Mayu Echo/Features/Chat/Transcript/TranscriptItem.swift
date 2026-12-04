@@ -1,0 +1,255 @@
+import Foundation
+
+/// One thing the agent did, and how it turned out.
+nonisolated struct ActivityStep: Identifiable, Equatable, Sendable {
+    let call: ToolCallRequest
+    /// Nil until the step finishes.
+    let result: LLMMessage?
+
+    var id: String { call.id }
+
+    var isEdit: Bool {
+        result?.diffProposedContent != nil
+    }
+
+    /// Always worth seeing, even when the other steps are hidden: file changes, and anything
+    /// that didn't go as planned.
+    var isImportant: Bool {
+        isEdit || result.map { ToolActivityStatus(message: $0) != .succeeded } ?? true
+    }
+}
+
+/// Steps the agent took one after another, without saying anything in between.
+nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
+    let id: String
+    var steps: [ActivityStep]
+
+    /// For example, "Read 3 files, searched twice, ran 1 command".
+    var summary: String {
+        var reads = Set<String>()
+        var readCalls = 0
+        var searches = 0
+        var edited = Set<String>()
+        var commands = 0
+        var others = 0
+
+        for step in steps {
+            switch step.call.name {
+            case "read_file":
+                readCalls += 1
+                if let path = Self.path(of: step.call) {
+                    reads.insert(path)
+                }
+            case "search_files", "find_files", "list_directory":
+                searches += 1
+            case "edit_file", "str_replace":
+                if step.isEdit {
+                    edited.insert(Self.path(of: step.call) ?? step.id)
+                } else {
+                    others += 1
+                }
+            case "run_terminal_command":
+                commands += 1
+            case AgentTodoList.toolName:
+                // The task list is already on screen.
+                break
+            default:
+                others += 1
+            }
+        }
+
+        func count(_ number: Int, _ noun: String) -> String {
+            "\(number) \(noun)\(number == 1 ? "" : "s")"
+        }
+
+        var parts: [String] = []
+
+        if readCalls > 0 {
+            parts.append("read \(count(max(reads.count, 1), "file"))")
+        }
+
+        switch searches {
+        case 0: break
+        case 1: parts.append("searched once")
+        case 2: parts.append("searched twice")
+        default: parts.append("searched \(searches) times")
+        }
+
+        if !edited.isEmpty {
+            parts.append("edited \(count(edited.count, "file"))")
+        }
+
+        if commands > 0 {
+            parts.append("ran \(count(commands, "command"))")
+        }
+
+        if others > 0 || parts.isEmpty {
+            parts.append("took \(count(parts.isEmpty ? steps.count : others, parts.isEmpty ? "step" : "other step"))")
+        }
+
+        let text = parts.joined(separator: ", ")
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    private static func path(of call: ToolCallRequest) -> String? {
+        let arguments = (try? JSONSerialization.jsonObject(with: Data(call.argumentsJSON.utf8))) as? [String: Any]
+        return arguments?["path"] as? String
+    }
+}
+
+/// What a group of steps shows.
+///
+/// A long group becomes a one-line summary and stays that way, even while the agent adds to
+/// it. Changing back and forth between steps would make the conversation flicker.
+nonisolated struct ActivityLayout: Equatable, Sendable {
+    /// What the agent is doing now. It's always the same row, so it changes in place.
+    enum Current: Equatable, Sendable {
+        case step(ActivityStep)
+        case thinking
+    }
+
+    static let collapseThreshold = 4
+
+    /// Whether there's a summary that shows or hides the steps.
+    let hasSummary: Bool
+    let steps: [ActivityStep]
+    let current: Current?
+
+    /// - Parameters:
+    ///   - isActive: Whether the agent is still adding to the group.
+    ///   - pendingApprovalIDs: Steps that aren't listed, because they have their own cards.
+    init(group: ActivityGroup, isActive: Bool, isExpanded: Bool, pendingApprovalIDs: Set<String>) {
+        let unfinished = isActive ? group.steps.first { $0.result == nil } : nil
+        let showsEveryStep = group.steps.count <= Self.collapseThreshold || isExpanded
+
+        hasSummary = group.steps.count > Self.collapseThreshold
+        steps = group.steps.filter { step in
+            guard !pendingApprovalIDs.contains(step.id) else {
+                return false
+            }
+
+            // Steps that haven't finished take turns in the current row.
+            return showsEveryStep || (step.isImportant && !(isActive && step.result == nil))
+        }
+
+        if !isActive {
+            current = nil
+        } else if let unfinished {
+            let isShown = showsEveryStep || pendingApprovalIDs.contains(unfinished.id)
+            current = isShown ? nil : .step(unfinished)
+        } else {
+            current = .thinking
+        }
+    }
+}
+
+/// What the conversation shows, in order.
+nonisolated enum TranscriptItem: Identifiable, Equatable, Sendable {
+    case message(LLMMessage)
+    case activity(ActivityGroup)
+    /// The result of a command the user ran with /terminal.
+    case terminal(LLMMessage)
+
+    var id: String {
+        switch self {
+        case .message(let message), .terminal(let message): return message.id.uuidString
+        case .activity(let group): return group.id
+        }
+    }
+}
+
+nonisolated enum TranscriptBuilder {
+    /// Turns messages into what the conversation shows.
+    ///
+    /// Each tool result joins the call that asked for it, and steps in a row become one group
+    /// even when they came from separate replies.
+    ///
+    /// An empty reply is only shown while it's being written, and not after a group of steps.
+    /// The group shows that the agent is thinking instead. Otherwise the group would stop and
+    /// start being the last item between every step, and change its layout each time.
+    ///
+    /// - Parameter isGenerating: Whether the last reply is still being written.
+    static func items(from messages: [LLMMessage], isGenerating: Bool) -> [TranscriptItem] {
+        let results = Dictionary(
+            messages.filter { $0.role == .tool }.compactMap { message in
+                message.toolCallID.map { ($0, message) }
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var items: [TranscriptItem] = []
+
+        for message in messages {
+            switch message.role {
+            case .user, .system:
+                items.append(.message(message))
+
+            case .tool:
+                // Other results are shown with their calls.
+                if message.toolCallID == nil {
+                    items.append(.terminal(message))
+                }
+
+            case .assistant:
+                let calls = message.toolCalls ?? []
+                // Thinking isn't shown, so a reply with nothing else counts as empty.
+                let isEmpty = ReasoningText.split(message.content).answer
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty
+                let isBeingWritten = isGenerating && message.id == messages.last?.id
+                let followsSteps: Bool
+
+                if case .activity? = items.last {
+                    followsSteps = true
+                } else {
+                    followsSteps = false
+                }
+
+                if !isEmpty || (calls.isEmpty && isBeingWritten && !followsSteps) {
+                    items.append(.message(message))
+                }
+
+                guard !calls.isEmpty else {
+                    continue
+                }
+
+                let steps = calls.map { ActivityStep(call: $0, result: results[$0.id]) }
+
+                if case .activity(var group)? = items.last {
+                    group.steps += steps
+                    items[items.count - 1] = .activity(group)
+                } else {
+                    items.append(.activity(ActivityGroup(id: "activity-\(message.id.uuidString)", steps: steps)))
+                }
+            }
+        }
+
+        return items
+    }
+}
+
+/// A terminal result saved as text, split back into its parts.
+nonisolated struct TerminalOutput: Equatable, Sendable {
+    let headline: String
+    let command: String
+    let output: String
+
+    /// Returns nil if the text isn't in the format the app saves.
+    init?(content: String) {
+        let blocks = MarkdownParser.parse(content)
+        let code = blocks.compactMap { block -> String? in
+            if case .code(_, let text, _) = block {
+                return text
+            }
+
+            return nil
+        }
+
+        guard code.count == 2, case .paragraph(let headline)? = blocks.first else {
+            return nil
+        }
+
+        self.headline = headline
+        self.command = code[0].hasPrefix("$ ") ? String(code[0].dropFirst(2)) : code[0]
+        self.output = code[1]
+    }
+}

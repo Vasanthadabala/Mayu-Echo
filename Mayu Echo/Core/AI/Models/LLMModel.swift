@@ -10,8 +10,12 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
     var isDownloaded: Bool
     var isLoaded: Bool
     var isRecommendedForCoding: Bool
-    var statusDescription: String?
     var apiProviderConfigID: String?
+    /// Known once a model is on this Mac.
+    var memory: ModelMemory?
+    /// For a .gguf file the user added from elsewhere on disk. The sandbox only lets the app
+    /// open a file chosen in an open panel until it quits; this keeps that access.
+    var bookmarkData: Data?
 
     init(
         id: String,
@@ -23,7 +27,6 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
         isDownloaded: Bool = false,
         isLoaded: Bool = false,
         isRecommendedForCoding: Bool = false,
-        statusDescription: String? = nil,
         apiProviderConfigID: String? = nil
     ) {
         self.id = id
@@ -35,7 +38,6 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
         self.isDownloaded = isDownloaded
         self.isLoaded = isLoaded
         self.isRecommendedForCoding = isRecommendedForCoding
-        self.statusDescription = statusDescription
         self.apiProviderConfigID = apiProviderConfigID
     }
 
@@ -55,8 +57,8 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
         case isDownloaded
         case isLoaded
         case isRecommendedForCoding
-        case statusDescription
         case apiProviderConfigID
+        case bookmarkData
     }
 
     init(from decoder: Decoder) throws {
@@ -71,20 +73,69 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
         isDownloaded = try container.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? false
         isLoaded = try container.decodeIfPresent(Bool.self, forKey: .isLoaded) ?? false
         isRecommendedForCoding = try container.decodeIfPresent(Bool.self, forKey: .isRecommendedForCoding) ?? false
-        statusDescription = try container.decodeIfPresent(String.self, forKey: .statusDescription)
         apiProviderConfigID = try container.decodeIfPresent(String.self, forKey: .apiProviderConfigID)
+        bookmarkData = try container.decodeIfPresent(Data.self, forKey: .bookmarkData)
+        // Read from the model's files each time, instead of being saved.
+        memory = nil
     }
 }
 
 nonisolated extension LLMModel {
-    static let defaultWorkingContextLength = 32_768
+    /// Runs `body` with access to a model file the user added from elsewhere on disk, which the
+    /// sandbox blocks after a relaunch. Other models need no access, so it just runs `body`.
+    func withLocalFileAccess<T>(_ body: () throws -> T) rethrows -> T {
+        var isStale = false
 
-    var workingContextLength: Int {
-        guard contextLength > 0 else {
-            return Self.defaultWorkingContextLength
+        guard let bookmarkData,
+              let url = try? URL(
+                  resolvingBookmarkData: bookmarkData,
+                  options: .withSecurityScope,
+                  relativeTo: nil,
+                  bookmarkDataIsStale: &isStale
+              ),
+              url.startAccessingSecurityScopedResource() else {
+            return try body()
         }
 
-        return min(contextLength, Self.defaultWorkingContextLength)
+        defer { url.stopAccessingSecurityScopedResource() }
+        return try body()
+    }
+
+    static let defaultWorkingContextLength = 32_768
+    /// Used for API models when the connection doesn't say. Hosted models almost always
+    /// support at least this much.
+    static let defaultAPIContextLength = 128_000
+    /// llama.cpp sets aside memory for the whole context when it loads a model, so it gets
+    /// less than MLX, which uses more only as a chat grows.
+    private static let maximumLlamaCppContextLength = 16_384
+    /// Used until a model's memory needs are known.
+    private static let defaultLlamaCppContextLength = 8_192
+
+    /// How much context a request can really use. API models use their full window. Models
+    /// on this Mac use what should fit in its memory.
+    var workingContextLength: Int {
+        workingContextLength(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+    }
+
+    func workingContextLength(physicalMemory: UInt64) -> Int {
+        let largest: Int
+        let defaultLength: Int
+
+        switch provider {
+        case .api:
+            return contextLength > 0 ? contextLength : Self.defaultAPIContextLength
+        case .llamaCpp:
+            largest = Self.maximumLlamaCppContextLength
+            defaultLength = Self.defaultLlamaCppContextLength
+        case .mlx:
+            largest = Self.defaultWorkingContextLength
+            defaultLength = Self.defaultWorkingContextLength
+        }
+
+        let supported = contextLength > 0 ? contextLength : .max
+
+        return memory?.contextLength(upTo: min(largest, supported), physicalMemory: physicalMemory)
+            ?? min(defaultLength, supported)
     }
 
     static let qwen25Coder7BInstruct4Bit = LLMModel(
@@ -172,7 +223,7 @@ nonisolated enum LLMModelCatalog {
     }
 
     static func customModels() -> [LLMModel] {
-        guard let data = UserDefaults.standard.data(forKey: customModelsStorageKey),
+        guard let data = AppEnvironment.defaults.data(forKey: customModelsStorageKey),
               let models = try? JSONDecoder().decode([LLMModel].self, from: data) else {
             return []
         }
@@ -185,7 +236,7 @@ nonisolated enum LLMModelCatalog {
             return
         }
 
-        UserDefaults.standard.set(data, forKey: customModelsStorageKey)
+        AppEnvironment.defaults.set(data, forKey: customModelsStorageKey)
     }
 
     static func repository(fromHuggingFaceInput input: String) throws -> String {

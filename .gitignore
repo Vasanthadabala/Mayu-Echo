@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Xcode per-user state and build output
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.xcresult
+
+# Swift Package Manager build output and caches
+# (Package.resolved stays tracked, so package versions stay pinned.)
+.build/
+.swiftpm/
+
+# Release installers
+*.dmg

@@ -1,965 +1,579 @@
 import SwiftUI
 
+/// The Settings window (⌘,).
 struct AppSettingsView: View {
-    @EnvironmentObject private var appSettings: AppSettings
-    let availableModels: [LLMModel]
-    let backAction: () -> Void
-    @State private var selectedCategory: SettingsCategory = .general
-    @State private var searchText = ""
-    @State private var apiProviderConfigs: [APIProviderConfig] = APIProviderCatalog.all()
-    @State private var editingConnection: APIProviderDraft?
-
     var body: some View {
-        HStack(spacing: 0) {
-            settingsSidebar
-
-            Divider()
-                .background(Color.mayuBorder)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    Text(selectedCategory.title)
-                        .font(.system(size: 26, weight: .semibold, design: .serif))
-                        .padding(.top, 56)
-
-                    selectedContent
-                }
-                .frame(maxWidth: 760, alignment: .leading)
-                .padding(.horizontal, 72)
-                .padding(.bottom, 56)
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.mayuChatBackground)
+        TabView {
+            Tab("General", systemImage: "gearshape") { GeneralSettings() }
+            Tab("Models", systemImage: "cpu") { ModelSettings() }
+            Tab("Responses", systemImage: "slider.horizontal.3") { ResponseSettings() }
+            Tab("Agent", systemImage: "terminal") { AgentSettings() }
+            Tab("Context", systemImage: "text.page") { ContextSettings() }
+            Tab("Rules", systemImage: "checklist") { RuleSettings() }
+            Tab("Shortcuts", systemImage: "keyboard") { ShortcutSettings() }
         }
-        .background(Color.mayuSidebarBackground)
-    }
-
-    private var settingsSidebar: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Button(action: backAction) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.left")
-                        .font(.system(size: 12, weight: .bold))
-                    Text("Back")
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background {
-                    Capsule()
-                        .fill(Color.mayuElevatedBackground)
-                        .overlay {
-                            Capsule()
-                                .stroke(Color.mayuBorder.opacity(0.6), lineWidth: 1)
-                        }
-                }
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 20)
-
-            SidebarSearchField(text: $searchText)
-
-            VStack(alignment: .leading, spacing: 16) {
-                SettingsCategoryGroup(title: "LOCAL AI") {
-                    categoryRows([.general, .models, .providers, .apiProviders, .generation, .context])
-                }
-
-                SettingsCategoryGroup(title: "SYSTEM") {
-                    categoryRows([.storage, .runtime, .privacy, .appearance])
-                }
-
-                SettingsCategoryGroup(title: "WORKSPACE") {
-                    categoryRows([.developerTools, .shortcuts])
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .frame(width: 270)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.mayuSidebarBackground)
-    }
-
-    @ViewBuilder
-    private func categoryRows(_ categories: [SettingsCategory]) -> some View {
-        ForEach(filtered(categories), id: \.self) { category in
-            SettingsCategoryRow(
-                category: category,
-                isSelected: selectedCategory == category
-            ) {
-                selectedCategory = category
-            }
-        }
-    }
-
-    private func filtered(_ categories: [SettingsCategory]) -> [SettingsCategory] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else {
-            return categories
-        }
-
-        return categories.filter { $0.title.localizedCaseInsensitiveContains(query) }
-    }
-
-    @ViewBuilder
-    private var selectedContent: some View {
-        switch selectedCategory {
-        case .general:
-            generalSettings
-        case .models:
-            modelSettings
-        case .providers:
-            providerSettings
-        case .apiProviders:
-            apiProvidersSettings
-        case .generation:
-            generationSettings
-        case .context:
-            contextSettings
-        case .storage:
-            storageSettings
-        case .runtime:
-            runtimeSettings
-        case .privacy:
-            privacySettings
-        case .appearance:
-            appearanceSettings
-        case .developerTools:
-            developerToolSettings
-        case .shortcuts:
-            shortcutSettings
-        }
-    }
-
-    private var generalSettings: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            SettingsOptionGroup(title: "Default local model", subtitle: "Choose the engine and model Mayu Echo should run first") {
-                SettingsPanel {
-                    ProviderPickerRow(selection: providerBinding)
-                    Divider()
-                    if downloadedProviderModels.isEmpty {
-                        ReadOnlySettingRow(title: "Default model", subtitle: appSettings.preferredProvider.rawValue, value: "No models available")
-                    } else {
-                        ModelPickerRow(
-                            providerName: appSettings.preferredProvider.rawValue,
-                            selectedModelName: selectedModelName,
-                            selection: modelBinding,
-                            models: downloadedProviderModels
-                        )
-                    }
-                }
-            }
-
-            SettingsOptionGroup(title: "Session defaults") {
-                SettingsPanel {
-                    ReadOnlySettingRow(title: "Local inference", subtitle: "Responses run on this Mac.", value: "On")
-                    ReadOnlySettingRow(title: "Current model", subtitle: "Used when a new chat starts.", value: selectedModelName)
-                    ReadOnlySettingRow(title: "Default context", subtitle: "Project context limit for new requests.", value: "\(appSettings.contextTokenBudget) tokens")
-                }
-            }
-        }
-    }
-
-    private var modelSettings: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            SettingsOptionGroup(title: "Download policy", subtitle: "Control how Mayu Echo handles local model files") {
-                SettingsPanel {
-                    ToggleSettingRow(title: "Prefer downloaded models", subtitle: "Show on-device models before model catalog entries.", isOn: $appSettings.preferDownloadedModels)
-                    ToggleSettingRow(title: "Confirm before downloads", subtitle: "Ask before downloading multi-GB model files.", isOn: $appSettings.confirmBeforeDownloads)
-                }
-            }
-
-            SettingsOptionGroup(title: "Model library", subtitle: "Where model files live and how they are recognized") {
-                SettingsPanel {
-                    ReadOnlySettingRow(title: "MLX library", subtitle: "Downloaded Hugging Face MLX model folders.", value: "Application Support")
-                    ReadOnlySettingRow(title: "GGUF library", subtitle: "llama.cpp model files added locally.", value: "Local files")
-                    ReadOnlySettingRow(title: "Custom models", subtitle: "User-added Hugging Face repositories.", value: "Enabled")
-                    ReadOnlySettingRow(title: "Delete order", subtitle: "Delete downloaded files before removing a model card.", value: "Files first")
-                }
-            }
-        }
-    }
-
-    private var providerSettings: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            SettingsOptionGroup(title: "Active engine", subtitle: "Choose the runtime used by the default model") {
-                SettingsPanel {
-                    ProviderPickerRow(selection: providerBinding)
-                }
-            }
-
-            SettingsOptionGroup(title: "Engine capabilities") {
-                SettingsPanel {
-                    ReadOnlySettingRow(
-                        title: selectedEngineCapability.title,
-                        subtitle: selectedEngineCapability.subtitle,
-                        value: selectedEngineCapability.value
-                    )
-                    ReadOnlySettingRow(title: "Streaming", subtitle: "Tokens appear while the selected engine generates.", value: "On")
-                    ReadOnlySettingRow(title: "Cancellation", subtitle: "Stop active local generation from the composer.", value: "On")
-                }
-            }
-
-            SettingsOptionGroup(title: "Compatibility") {
-                SettingsPanel {
-                    ReadOnlySettingRow(
-                        title: selectedEngineCompatibility.title,
-                        subtitle: selectedEngineCompatibility.subtitle,
-                        value: selectedEngineCompatibility.value
-                    )
-                }
-            }
-        }
-    }
-
-    private var selectedEngineCapability: (title: String, subtitle: String, value: String) {
-        switch appSettings.preferredProvider {
-        case .mlx:
-            return ("MLX", "Apple Silicon runtime for MLX-format models.", "Ready")
-        case .llamaCpp:
-            return ("llama.cpp", "Native GGUF runtime slot for broad quantized model support.", "Pending")
-        case .api:
-            return ("API", "Chat through a private or company-hosted API connection.", "Ready")
-        }
-    }
-
-    private var selectedEngineCompatibility: (title: String, subtitle: String, value: String) {
-        switch appSettings.preferredProvider {
-        case .mlx:
-            return ("MLX models", "Optimized folders with weights and tokenizer files.", "Safetensors")
-        case .llamaCpp:
-            return ("llama.cpp models", "Single-file quantized model format.", "GGUF")
-        case .api:
-            return ("API connections", "OpenAI-compatible and Anthropic-compatible endpoints.", "See API Providers")
-        }
-    }
-
-    private var apiProvidersSettings: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            SettingsOptionGroup(
-                title: "API connections",
-                subtitle: "Point Mayu Echo at a private or company-hosted LLM API instead of running models locally. Keys are stored in the macOS Keychain."
-            ) {
-                if apiProviderConfigs.isEmpty {
-                    SettingsPanel {
-                        ReadOnlySettingRow(title: "No connections yet", subtitle: "Add one to chat through a private API.", value: "")
-                    }
-                } else {
-                    SettingsPanel {
-                        ForEach(Array(apiProviderConfigs.enumerated()), id: \.element.id) { index, config in
-                            if index > 0 {
-                                Divider()
-                            }
-
-                            APIProviderRow(
-                                config: config,
-                                editAction: { beginEditingConnection(config) },
-                                deleteAction: { deleteConnection(config) }
-                            )
-                        }
-                    }
-                }
-
-                Button(action: beginAddingConnection) {
-                    Label("Add connection", systemImage: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.mayuOnAccent)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background {
-                            Capsule().fill(Color.mayuAccentSolid)
-                        }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .sheet(item: $editingConnection) { draft in
-            APIProviderEditorSheet(
-                draft: draft,
-                onSave: saveConnection,
-                onCancel: { editingConnection = nil }
-            )
-        }
-    }
-
-    private func beginAddingConnection() {
-        editingConnection = APIProviderDraft(
-            id: UUID().uuidString,
-            name: "",
-            baseURL: "",
-            format: .openAICompatible,
-            modelID: "",
-            apiKey: "",
-            isNew: true
-        )
-    }
-
-    private func beginEditingConnection(_ config: APIProviderConfig) {
-        editingConnection = APIProviderDraft(
-            id: config.id,
-            name: config.name,
-            baseURL: config.baseURL,
-            format: config.format,
-            modelID: config.modelID,
-            apiKey: APIProviderCatalog.apiKey(for: config) ?? "",
-            isNew: false
-        )
-    }
-
-    private func saveConnection(_ draft: APIProviderDraft) {
-        let config = APIProviderConfig(
-            id: draft.id,
-            name: draft.name.trimmingCharacters(in: .whitespacesAndNewlines),
-            baseURL: draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            format: draft.format,
-            modelID: draft.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-        APIProviderCatalog.upsert(config, apiKey: draft.apiKey)
-        editingConnection = nil
-        apiProviderConfigs = APIProviderCatalog.all()
-    }
-
-    private func deleteConnection(_ config: APIProviderConfig) {
-        APIProviderCatalog.remove(config)
-        apiProviderConfigs = APIProviderCatalog.all()
-    }
-
-    private var generationSettings: some View {
-        SettingsOptionGroup(title: "Response tuning", subtitle: "Tune quality, creativity, and response length") {
-            SettingsPanel {
-                PickerSettingRow(title: "Intelligence", subtitle: "Controls detail and response budget", value: appSettings.generationOptions.intelligence.rawValue) {
-                    Picker("", selection: intelligenceBinding) {
-                        ForEach(LLMGenerationOptions.Intelligence.allCases, id: \.self) { intelligence in
-                            Text(intelligence.rawValue)
-                                .tag(intelligence)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 220)
-                }
-
-                StepperSettingRow(title: "Max response tokens", value: maxTokensBinding, range: 512...12_288, step: 512)
-                SliderSettingRow(title: "Temperature", value: temperatureBinding, range: 0...1, formattedValue: String(format: "%.2f", appSettings.generationOptions.temperature))
-                SliderSettingRow(title: "Top P", value: topPBinding, range: 0.1...1, formattedValue: String(format: "%.2f", appSettings.generationOptions.topP))
-            }
-        }
-    }
-
-    private var contextSettings: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            SettingsOptionGroup(title: "Project context", subtitle: "Control what local models receive from your workspace") {
-                SettingsPanel {
-                    ToggleSettingRow(title: "Include project context", subtitle: "Add relevant files and snippets to chat requests.", isOn: $appSettings.includeProjectContext)
-                    StepperSettingRow(title: "Context token budget", value: $appSettings.contextTokenBudget, range: 4_096...65_536, step: 4_096)
-                    ToggleSettingRow(title: "Include Git changes", subtitle: "Send current changed files and diffs when available.", isOn: $appSettings.includeGitChanges)
-                }
-            }
-
-            SettingsOptionGroup(title: "Context safety") {
-                SettingsPanel {
-                    ReadOnlySettingRow(title: "Large files", subtitle: "Very large files should be summarized before sending.", value: "Summarize")
-                    ReadOnlySettingRow(title: "Binary files", subtitle: "Images, archives, and binaries stay out of text context.", value: "Excluded")
-                }
-            }
-        }
-    }
-
-    private var storageSettings: some View {
-        SettingsOptionGroup(title: "Local storage", subtitle: "Manage model files and local cache behavior") {
-            SettingsPanel {
-                ToggleSettingRow(title: "Confirm before downloads", subtitle: "Avoid accidental multi-GB model downloads.", isOn: $appSettings.confirmBeforeDownloads)
-                ReadOnlySettingRow(title: "MLX download location", subtitle: "Where Mayu Echo stores downloaded MLX models.", value: "Application Support")
-                ReadOnlySettingRow(title: "GGUF model files", subtitle: "llama.cpp models are stored as local .gguf files.", value: "Local")
-            }
-        }
-    }
-
-    private var runtimeSettings: some View {
-        SettingsOptionGroup(title: "Runtime behavior", subtitle: "Tune memory and startup behavior for local inference") {
-            SettingsPanel {
-                ToggleSettingRow(title: "Auto-load selected model", subtitle: "Load the selected model when a response starts.", isOn: $appSettings.autoLoadSelectedModel)
-                ToggleSettingRow(title: "Keep model loaded", subtitle: "Keep the model in memory after generation when supported.", isOn: $appSettings.keepModelLoaded)
-                ReadOnlySettingRow(title: "Streaming responses", subtitle: "Show tokens as they arrive from the local engine.", value: "On")
-                ReadOnlySettingRow(title: "Cancellation", subtitle: "Stop active local generation from the composer.", value: "On")
-            }
-        }
-    }
-
-    private var privacySettings: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            SettingsOptionGroup(title: "Privacy", subtitle: "Keep local model usage private by default") {
-                SettingsPanel {
-                    ToggleSettingRow(title: "Reduce local logging", subtitle: "Avoid writing prompt and response details to logs.", isOn: $appSettings.reduceLocalLogging)
-                    ReadOnlySettingRow(title: "Cloud inference", subtitle: "Mayu Echo runs models locally.", value: "Off")
-                    ReadOnlySettingRow(title: "Prompt storage", subtitle: "Chats are stored locally by SwiftData.", value: "Local")
-                }
-            }
-
-            SettingsOptionGroup(title: "Workspace access") {
-                SettingsPanel {
-                    ToggleSettingRow(title: "Include project context", subtitle: "Allow selected workspace content in local prompts.", isOn: $appSettings.includeProjectContext)
-                    ToggleSettingRow(title: "Include Git changes", subtitle: "Allow changed files and diffs in local prompts.", isOn: $appSettings.includeGitChanges)
-                }
-            }
-        }
-    }
-
-    private var appearanceSettings: some View {
-        SettingsOptionGroup(title: "Interface") {
-            SettingsPanel {
-                PickerSettingRow(title: "Color mode", subtitle: "Choose system, dark, or light appearance", value: appSettings.colorScheme.rawValue) {
-                    Picker("", selection: $appSettings.colorScheme) {
-                        ForEach(AppColorScheme.allCases) { scheme in
-                            Text(scheme.rawValue)
-                                .tag(scheme)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                }
-                ToggleSettingRow(title: "Compact sidebar", subtitle: "Use tighter chat and project rows.", isOn: .constant(true))
-                ToggleSettingRow(title: "Reduce visual effects", subtitle: "Use simpler shadows and surfaces.", isOn: .constant(true))
-            }
-        }
-    }
-
-    private var developerToolSettings: some View {
-        SettingsOptionGroup(title: "Developer tools", subtitle: "Controls for coding workflows with local models") {
-            SettingsPanel {
-                ToggleSettingRow(title: "Allow terminal commands", subtitle: "Enable /terminal and $ command prompts in chat.", isOn: $appSettings.allowTerminalCommands)
-                ToggleSettingRow(title: "Confirm terminal commands", subtitle: "Ask before running generated or typed terminal commands.", isOn: $appSettings.requireTerminalConfirmation)
-                ToggleSettingRow(title: "Include Git changes", subtitle: "Let the assistant reason over current file changes.", isOn: $appSettings.includeGitChanges)
-                ReadOnlySettingRow(title: "Project review panel", subtitle: "Show changed files after local model actions.", value: "On")
-            }
-        }
-    }
-
-    private var shortcutSettings: some View {
-        SettingsOptionGroup(title: "Keyboard shortcuts") {
-            SettingsPanel {
-                ReadOnlySettingRow(title: "Open settings", subtitle: "Show local LLM settings.", value: "⌘,")
-                ReadOnlySettingRow(title: "Send message", subtitle: "Submit the current prompt.", value: "Return")
-                ReadOnlySettingRow(title: "New line", subtitle: "Insert a line break in the composer.", value: "⇧ Return")
-            }
-        }
-    }
-
-    private var providerModels: [LLMModel] {
-        availableModels.filter { $0.provider == appSettings.preferredProvider }
-    }
-
-    private var downloadedProviderModels: [LLMModel] {
-        providerModels.filter(\.isDownloaded)
-    }
-
-    private var selectedModelName: String {
-        guard let model = appSettings.selectedModel(in: availableModels), model.isDownloaded else {
-            return "No models available"
-        }
-
-        return model.displayName
-    }
-
-    private var providerBinding: Binding<LLMModel.Provider> {
-        Binding {
-            appSettings.preferredProvider
-        } set: { provider in
-            appSettings.selectProvider(provider, availableModels: availableModels)
-        }
-    }
-
-    private var modelBinding: Binding<LLMModel.ID> {
-        Binding {
-            let currentModel = appSettings.selectedModel(in: availableModels)
-
-            if let currentModel, downloadedProviderModels.contains(where: { $0.id == currentModel.id }) {
-                return currentModel.id
-            }
-
-            return downloadedProviderModels.first?.id ?? ""
-        } set: { modelID in
-            guard let model = availableModels.first(where: { $0.id == modelID }) else {
-                return
-            }
-
-            appSettings.selectModel(model)
-        }
-    }
-
-    private var intelligenceBinding: Binding<LLMGenerationOptions.Intelligence> {
-        Binding {
-            appSettings.generationOptions.intelligence
-        } set: { intelligence in
-            appSettings.generationOptions.applyIntelligencePreset(intelligence)
-        }
-    }
-
-    private var maxTokensBinding: Binding<Int> {
-        Binding {
-            appSettings.generationOptions.maxTokens
-        } set: { maxTokens in
-            appSettings.generationOptions.maxTokens = maxTokens
-        }
-    }
-
-    private var temperatureBinding: Binding<Double> {
-        Binding {
-            appSettings.generationOptions.temperature
-        } set: { temperature in
-            appSettings.generationOptions.temperature = temperature
-        }
-    }
-
-    private var topPBinding: Binding<Double> {
-        Binding {
-            appSettings.generationOptions.topP
-        } set: { topP in
-            appSettings.generationOptions.topP = topP
-        }
+        .frame(width: 660, height: 600)
     }
 }
 
-private enum SettingsCategory: CaseIterable, Hashable {
-    case general
-    case models
-    case providers
-    case apiProviders
-    case generation
-    case context
-    case storage
-    case runtime
-    case privacy
-    case appearance
-    case developerTools
-    case shortcuts
-
-    var title: String {
-        switch self {
-        case .general: return "General"
-        case .models: return "Models"
-        case .providers: return "Engines"
-        case .apiProviders: return "API Providers"
-        case .generation: return "Generation"
-        case .context: return "Context"
-        case .storage: return "Storage"
-        case .runtime: return "Runtime"
-        case .privacy: return "Privacy"
-        case .appearance: return "Appearance"
-        case .developerTools: return "Developer tools"
-        case .shortcuts: return "Shortcuts"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .general: return "gearshape"
-        case .models: return "cpu"
-        case .providers: return "point.3.connected.trianglepath.dotted"
-        case .apiProviders: return "network"
-        case .generation: return "slider.horizontal.3"
-        case .context: return "text.page"
-        case .storage: return "internaldrive"
-        case .runtime: return "memorychip"
-        case .privacy: return "lock.shield"
-        case .appearance: return "sun.max"
-        case .developerTools: return "terminal"
-        case .shortcuts: return "keyboard"
-        }
-    }
-}
-
-private struct SettingsCategoryGroup<Content: View>: View {
+/// A toggle with a short explanation under its title.
+private struct SettingToggle: View {
     let title: String
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.quaternary)
-                .tracking(0.6)
-                .padding(.horizontal, 10)
-
-            VStack(alignment: .leading, spacing: 2) {
-                content
-            }
-        }
-    }
-}
-
-private struct SettingsCategoryRow: View {
-    let category: SettingsCategory
-    let isSelected: Bool
-    let action: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isSelected ? Color.mayuAccentSoft : Color.mayuPanelBackground.opacity(0.6))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(Color.mayuBorder.opacity(isSelected ? 0.5 : 0.3), lineWidth: 1)
-                        }
-
-                    Image(systemName: category.systemImage)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isSelected ? Color.mayuAccent : .secondary)
-                }
-                .frame(width: 26, height: 26)
-                .animation(.easeInOut(duration: 0.15), value: isSelected)
-
-                Text(category.title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? Color.mayuSelection : (isHovered ? Color.mayuSelection.opacity(0.55) : .clear))
-            }
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(isSelected ? .primary : (isHovered ? .primary : .secondary))
-        .animation(.easeInOut(duration: 0.12), value: isSelected)
-        .animation(.easeInOut(duration: 0.1), value: isHovered)
-        .onHover { isHovered = $0 }
-    }
-}
-
-private struct SettingsOptionGroup<Content: View>: View {
-    let title: String
-    var subtitle: String? = nil
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            content
-        }
-    }
-}
-
-private struct SettingsPanel<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            content
-        }
-        .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.mayuPanelBackground)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.mayuBorder.opacity(0.6), lineWidth: 1)
-                }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-}
-
-private struct SelectableSettingCard: View {
-    let title: String
-    let subtitle: String
-    let systemImage: String
-    let isSelected: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: systemImage)
-                .font(.system(size: 17, weight: .medium))
-                .frame(width: 24)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                Text(subtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(isSelected ? Color.mayuAccent : .secondary)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 72)
-        .background(isSelected ? Color.mayuSelection : Color.mayuPanelBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.mayuBorder.opacity(0.55), lineWidth: 1)
-        }
-    }
-}
-
-private struct ProviderPickerRow: View {
-    @Binding var selection: LLMModel.Provider
-
-    var body: some View {
-        HStack(spacing: 16) {
-            Text("Engine")
-                .font(.system(size: 14, weight: .medium))
-
-            Spacer()
-
-            Menu {
-                ForEach(LLMModel.Provider.allCases, id: \.self) { provider in
-                    Button {
-                        selection = provider
-                    } label: {
-                        if selection == provider {
-                            Label(provider.rawValue, systemImage: "checkmark")
-                        } else {
-                            Text(provider.rawValue)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: selection.systemImage)
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(selection.rawValue)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-    }
-}
-
-private struct ModelPickerRow: View {
-    let providerName: String
-    let selectedModelName: String
-    @Binding var selection: LLMModel.ID
-    let models: [LLMModel]
-
-    var body: some View {
-        PickerSettingRow(
-            title: "Default model",
-            subtitle: providerName,
-            value: selectedModelName
-        ) {
-            Menu {
-                ForEach(models, id: \.id) { model in
-                    Button {
-                        selection = model.id
-                    } label: {
-                        if selection == model.id {
-                            Label(model.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(model.displayName)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(selectedModelName)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 320, alignment: .trailing)
-        }
-    }
-}
-
-private struct ToggleSettingRow: View {
-    let title: String
-    let subtitle: String
+    let detail: String
     @Binding var isOn: Bool
 
-    var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                Text(subtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Toggle("", isOn: $isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-    }
-}
-
-private struct TextFieldSettingRow: View {
-    let title: String
-    let subtitle: String
-    @Binding var text: String
-    var isSecure = false
-
-    var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                Text(subtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Group {
-                if isSecure {
-                    SecureField("", text: $text)
-                } else {
-                    TextField("", text: $text)
-                }
-            }
-            .textFieldStyle(.plain)
-            .font(.system(size: 14, weight: .medium))
-            .multilineTextAlignment(.trailing)
-            .frame(width: 300)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-    }
-}
-
-private struct ReadOnlySettingRow: View {
-    let title: String
-    let subtitle: String
-    let value: String
-
-    var body: some View {
-        PickerSettingRow(title: title, subtitle: subtitle, value: value)
-    }
-}
-
-private struct PickerSettingRow<Trailing: View>: View {
-    let title: String
-    let subtitle: String
-    let value: String
-    let trailing: Trailing
-
-    init(title: String, subtitle: String, value: String, @ViewBuilder trailing: () -> Trailing) {
+    init(_ title: String, detail: String, isOn: Binding<Bool>) {
         self.title = title
-        self.subtitle = subtitle
-        self.value = value
-        self.trailing = trailing()
-    }
-
-    init(title: String, subtitle: String, value: String) where Trailing == Text {
-        self.title = title
-        self.subtitle = subtitle
-        self.value = value
-        self.trailing = Text(value)
+        self.detail = detail
+        _isOn = isOn
     }
 
     var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                Text(subtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            trailing
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.secondary)
+        Toggle(isOn: $isOn) {
+            Text(title)
+            Text(detail)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
     }
 }
 
-private struct StepperSettingRow: View {
+/// A number of tokens, lined up with the other values.
+private struct TokenStepper: View {
     let title: String
     @Binding var value: Int
     let range: ClosedRange<Int>
     let step: Int
 
     var body: some View {
-        Stepper(value: $value, in: range, step: step) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                Spacer()
-                Text("\(value)")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary)
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                Text("\(value.formatted()) tokens")
                     .monospacedDigit()
+
+                Stepper(title, value: $value, in: range, step: step)
+                    .labelsHidden()
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
     }
 }
 
-private struct SliderSettingRow: View {
-    let title: String
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let formattedValue: String
+// MARK: - General
+
+private struct GeneralSettings: View {
+    @EnvironmentObject private var appSettings: AppSettings
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                Spacer()
-                Text(formattedValue)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+        Form {
+            Section("Appearance") {
+                Picker("Theme", selection: $appSettings.colorScheme) {
+                    ForEach(AppColorScheme.allCases) { scheme in
+                        Text(scheme.rawValue).tag(scheme)
+                    }
+                }
+                .pickerStyle(.segmented)
             }
 
-            Slider(value: $value, in: range)
+            Section("Alerts") {
+                SettingToggle(
+                    "Alert me in the background",
+                    detail: "Bounce the Dock icon when the agent finishes or needs approval.",
+                    isOn: $appSettings.notifyWhenFinished
+                )
+            }
+
+            Section {
+                LabeledContent("Replies come from", value: replySource)
+                LabeledContent("Chats are saved", value: "On this Mac")
+            } header: {
+                Text("Privacy")
+            } footer: {
+                Text("With an API model, your messages and any project content the agent uses are sent to that provider. Mayu Echo doesn’t write prompts or replies to logs.")
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .formStyle(.grouped)
+    }
+
+    private var replySource: String {
+        guard appSettings.preferredProvider == .api else {
+            return "This Mac"
+        }
+
+        // An "API" connection can still be a server on this Mac, like Ollama.
+        let config = APIProviderCatalog.all().first { $0.llmModelID == appSettings.selectedModelID }
+
+        guard let config else {
+            return "An API provider"
+        }
+
+        return config.isLocalServer ? "A server on this Mac" : config.name
     }
 }
 
-private extension LLMModel.Provider {
-    var systemImage: String {
-        switch self {
-        case .mlx:
-            return "apple.logo"
-        case .llamaCpp:
-            return "memorychip"
-        case .api:
-            return "network"
+// MARK: - Models
+
+private struct ModelSettings: View {
+    @EnvironmentObject private var appSettings: AppSettings
+    @State private var models: [LLMModel] = []
+    @State private var storageUsed: String?
+
+    private var readyModels: [LLMModel] {
+        models.filter { $0.isDownloaded && $0.provider == appSettings.preferredProvider }
+    }
+
+    var body: some View {
+        Form {
+            Section("Default model") {
+                Picker("Engine", selection: Binding(
+                    get: { appSettings.preferredProvider },
+                    set: { appSettings.selectProvider($0, availableModels: models) }
+                )) {
+                    ForEach(LLMModel.Provider.allCases, id: \.self) { provider in
+                        Text(provider.rawValue).tag(provider)
+                    }
+                }
+
+                if readyModels.isEmpty {
+                    LabeledContent("Model", value: "None ready. Add one in Models.")
+                } else {
+                    Picker("Model", selection: selectedModelID) {
+                        ForEach(readyModels) { model in
+                            Text(model.displayName).tag(Optional(model.id))
+                        }
+                    }
+                }
+            }
+
+            Section("Models on this Mac") {
+                SettingToggle(
+                    "Load automatically",
+                    detail: "Load the model when you send a message. If off, load it first in Models.",
+                    isOn: $appSettings.autoLoadSelectedModel
+                )
+                SettingToggle(
+                    "Keep in memory",
+                    detail: "Reply faster. Turn off to free up memory after each reply.",
+                    isOn: $appSettings.keepModelLoaded
+                )
+            }
+
+            Section("Downloads") {
+                SettingToggle(
+                    "Show downloaded models first",
+                    detail: "List models that are ready to use above the others.",
+                    isOn: $appSettings.preferDownloadedModels
+                )
+                SettingToggle(
+                    "Ask before downloading",
+                    detail: "Models can be several gigabytes.",
+                    isOn: $appSettings.confirmBeforeDownloads
+                )
+
+                LabeledContent("Storage used") {
+                    if let storageUsed {
+                        Text(storageUsed)
+                    } else {
+                        InlineSpinner()
+                    }
+                }
+
+                LabeledContent("Model folders") {
+                    Button("MLX") { reveal(HuggingFaceModelDownloader.mlxModelsDirectoryURL) }
+                    Button("GGUF") { reveal(HuggingFaceModelDownloader.ggufModelsDirectoryURL) }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task { await load() }
+        .onReceive(NotificationCenter.default.publisher(for: APIProviderCatalog.didChange)) { _ in
+            Task { await load() }
+        }
+    }
+
+    private var selectedModelID: Binding<LLMModel.ID?> {
+        Binding {
+            readyModels.contains { $0.id == appSettings.selectedModelID }
+                ? appSettings.selectedModelID
+                : readyModels.first?.id
+        } set: { id in
+            if let model = readyModels.first(where: { $0.id == id }) {
+                appSettings.selectModel(model)
+            }
+        }
+    }
+
+    private func load() async {
+        let downloader = HuggingFaceModelDownloader()
+
+        models = LLMModelCatalog.allModels.map { model in
+            switch model.provider {
+            case .mlx: return downloader.modelWithLocalStatus(model)
+            case .llamaCpp: return downloader.ggufModelWithLocalStatus(model)
+            case .api: return model
+            }
+        }
+
+        // Adds up the size of every file, which takes a while for large models.
+        storageUsed = await Task.detached(priority: .utility) {
+            HuggingFaceModelDownloader.totalDownloadedModelsSize()
+        }.value
+    }
+
+    private func reveal(_ url: URL) {
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+}
+
+// MARK: - Responses
+
+private struct ResponseSettings: View {
+    @EnvironmentObject private var appSettings: AppSettings
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Intelligence", selection: Binding(
+                    get: { appSettings.generationOptions.intelligence },
+                    set: { appSettings.generationOptions.applyIntelligencePreset($0) }
+                )) {
+                    ForEach(LLMGenerationOptions.Intelligence.allCases, id: \.self) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } footer: {
+                Text("Higher levels think harder, if the model supports it. They also see more of your project and can write longer replies. They can be slower and cost much more, especially Max. Changing this resets the options below.")
+            }
+
+            Section {
+                Picker("Maximum reply length", selection: $appSettings.generationOptions.maxTokens) {
+                    ForEach(replyLengths, id: \.self) { length in
+                        Text("\(length.formatted()) tokens").tag(length)
+                    }
+                }
+
+                slider(
+                    "Temperature",
+                    detail: "Lower is more focused. Higher is more varied.",
+                    value: $appSettings.generationOptions.temperature,
+                    range: 0...1
+                )
+                slider(
+                    "Top P",
+                    detail: "Lower considers only the most likely words.",
+                    value: $appSettings.generationOptions.topP,
+                    range: 0.1...1
+                )
+            } header: {
+                Text("Fine-tuning")
+            } footer: {
+                Text("Reply length includes the model’s thinking. If your model allows less, its own limit is used. Models on this Mac use up to a quarter of their context. Some models that think ignore temperature and Top P.")
+            }
+
+            Section {
+                Button("Restore Defaults") {
+                    appSettings.generationOptions = LLMGenerationOptions()
+                }
+                .disabled(appSettings.generationOptions == LLMGenerationOptions())
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    /// Includes the current length, in case it was set in an earlier version.
+    private var replyLengths: [Int] {
+        let lengths: Set = [
+            1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 128_000,
+            appSettings.generationOptions.maxTokens
+        ]
+        return lengths.sorted()
+    }
+
+    private func slider(
+        _ title: String,
+        detail: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        LabeledContent {
+            HStack(spacing: 10) {
+                Slider(value: value, in: range) {
+                    Text(title)
+                }
+                .labelsHidden()
+                .frame(width: 180)
+
+                Text(value.wrappedValue.formatted(.number.precision(.fractionLength(2))))
+                    .monospacedDigit()
+                    .frame(width: 36, alignment: .trailing)
+            }
+        } label: {
+            Text(title)
+            Text(detail)
+        }
+    }
+}
+
+// MARK: - Agent
+
+private struct AgentSettings: View {
+    @EnvironmentObject private var appSettings: AppSettings
+
+    var body: some View {
+        Form {
+            Section {
+                SettingToggle(
+                    "Build to check changes",
+                    detail: "After editing, the agent builds the project and fixes any errors it caused.",
+                    isOn: $appSettings.verifyEditsByBuilding
+                )
+            }
+
+            Section {
+                SettingToggle(
+                    "Allow terminal commands",
+                    detail: "Let the agent suggest commands, and run your own with /terminal or $.",
+                    isOn: $appSettings.allowTerminalCommands
+                )
+                SettingToggle(
+                    "Always ask before running",
+                    detail: "Approve the agent’s commands, even in Auto mode.",
+                    isOn: $appSettings.requireTerminalConfirmation
+                )
+                .disabled(!appSettings.allowTerminalCommands)
+            } header: {
+                Text("Terminal")
+            } footer: {
+                Text("Commands that look risky, like deleting files or force-pushing, always need your approval.")
+            }
+
+            CommandAllowlistSection(commands: $appSettings.commandAllowlist)
+                .disabled(!appSettings.allowTerminalCommands)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Adds and removes commands that can run without approval.
+private struct CommandAllowlistSection: View {
+    @Binding var commands: [String]
+    @State private var draft = ""
+
+    private var newCommand: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Why this entry would never match, so the user isn't left wondering why it still asks.
+    private var problem: String? {
+        guard !newCommand.isEmpty else {
+            return nil
+        }
+
+        if CommandPolicy.riskReason(for: newCommand) != nil {
+            return "Risky commands always need approval, so this can’t be added."
+        }
+
+        if CommandPolicy.containsShellOperators(newCommand) {
+            return "Commands with symbols like &&, |, >, or $ always need approval, so this can’t be added."
+        }
+
+        return nil
+    }
+
+    var body: some View {
+        Section {
+            ForEach(commands, id: \.self) { command in
+                HStack {
+                    Text(command)
+                        .font(.mayuCodeText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer()
+
+                    IconButton("Ask again before running \(command)", systemImage: "minus.circle", size: 22) {
+                        commands.removeAll { $0 == command }
+                    }
+                }
+            }
+
+            HStack {
+                TextField("New command", text: $draft, prompt: Text("npm test"))
+                    .labelsHidden()
+                    .font(.mayuCodeText)
+                    .onSubmit(add)
+
+                Button("Add", action: add)
+                    .disabled(newCommand.isEmpty || problem != nil)
+            }
+        } header: {
+            Text("Run without asking")
+        } footer: {
+            if let problem {
+                Text(problem)
+                    .foregroundStyle(Color.mayuCaution)
+            } else {
+                Text("“npm test” also allows “npm test -- --watch”, but never anything joined with &&, ;, or |.")
+            }
+        }
+    }
+
+    private func add() {
+        guard !newCommand.isEmpty, problem == nil else {
+            return
+        }
+
+        if !commands.contains(newCommand) {
+            commands.append(newCommand)
+        }
+
+        draft = ""
+    }
+}
+
+// MARK: - Context
+
+private struct ContextSettings: View {
+    @EnvironmentObject private var appSettings: AppSettings
+
+    var body: some View {
+        Form {
+            Section {
+                SettingToggle(
+                    "Include the project",
+                    detail: "Add its list of files and its rules to each request.",
+                    isOn: $appSettings.includeProjectContext
+                )
+                SettingToggle(
+                    "Include Git status",
+                    detail: "Add the branch, the names of changed files, and recent commits.",
+                    isOn: $appSettings.includeGitChanges
+                )
+                .disabled(!appSettings.includeProjectContext)
+
+                TokenStepper(
+                    title: "Most space the project can use",
+                    value: $appSettings.contextTokenBudget,
+                    range: 4_096...65_536,
+                    step: 4_096
+                )
+                .disabled(!appSettings.includeProjectContext)
+            } header: {
+                Text("Project")
+            } footer: {
+                Text("This is mostly the list of files. The agent opens files as it needs them, so this doesn’t limit how much it can read. Nor is it the model’s context window, which you can set for each API connection in Models. To include your changes, type @diff in a message.")
+            }
+
+            Section("Long chats") {
+                Text("When a chat no longer fits, older results and then the oldest messages are left out of requests. Nothing is deleted from the chat. Use /compact to keep a summary instead.")
+                    .foregroundStyle(Color.mayuSecondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - Rules
+
+private struct RuleSettings: View {
+    @EnvironmentObject private var appSettings: AppSettings
+    /// What's typed, saved after a pause. Saving on every keystroke made every open window
+    /// re-apply its settings.
+    @State private var draft: String?
+
+    var body: some View {
+        Form {
+            Section {
+                TextEditor(text: Binding(
+                    get: { draft ?? appSettings.userRules },
+                    set: { draft = $0 }
+                ))
+                    .font(.mayuLabel)
+                    .scrollContentBackground(.hidden)
+                    .frame(height: 150)
+                    .accessibilityLabel("Your rules")
+                    .task(id: draft) {
+                        guard let draft, draft != appSettings.userRules else {
+                            return
+                        }
+
+                        try? await Task.sleep(for: .milliseconds(400))
+
+                        if !Task.isCancelled {
+                            appSettings.userRules = draft
+                        }
+                    }
+                    .onDisappear {
+                        if let draft, draft != appSettings.userRules {
+                            appSettings.userRules = draft
+                        }
+                    }
+            } header: {
+                Text("Your rules")
+            } footer: {
+                Text("Added to every chat. For example, your coding style or how you like answers.")
+            }
+
+            Section {
+                files("Instructions", ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".mayurules"])
+                files("Rules", [".mayu/rules", ".cursor/rules"])
+                files("Custom / commands", [".mayu/commands", ".cursor/commands", ".claude/commands"])
+            } header: {
+                Text("From your project")
+            } footer: {
+                Text("Only the first instructions file found is used. Each .md file in a commands folder becomes a command, and $ARGUMENTS is replaced with what you type after it.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func files(_ title: String, _ paths: [String]) -> some View {
+        LabeledContent(title) {
+            Text(paths.joined(separator: "\n"))
+                .font(.mayuCodeSmall)
+                .lineSpacing(3)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+// MARK: - Shortcuts
+
+private struct ShortcutSettings: View {
+    var body: some View {
+        Form {
+            Section("Anywhere") {
+                shortcut("New chat", "⌘N")
+                shortcut("New window", "⇧⌘N")
+                shortcut("Search", "⌘K")
+                shortcut("Switch to Chat", "⌘1")
+                shortcut("Switch to Code", "⌘2")
+                shortcut("Go back or forward", "⌘[ or ⌘]")
+                shortcut("Go to the message box", "⌘L")
+                shortcut("Previous chat", "⌥⌘↑")
+                shortcut("Next chat", "⌥⌘↓")
+                shortcut("Review changes", "⇧⌘G")
+                shortcut("Browse files", "⇧⌘E")
+                shortcut("Stop the agent", "⌘.")
+                shortcut("Settings", "⌘,")
+            }
+
+            Section("In the message box") {
+                shortcut("Send, or queue if the agent is busy", "↩")
+                shortcut("New line", "⇧↩")
+                shortcut("Switch mode", "⇧⇥")
+                shortcut("Use a command", "/")
+                shortcut("Mention a file, folder, or web page", "@")
+                shortcut("Mention certain lines", "@File.swift:10-20")
+                shortcut("Mention uncommitted changes", "@diff")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func shortcut(_ title: String, _ keys: String) -> some View {
+        LabeledContent(title) {
+            KeyHint(keys)
         }
     }
 }

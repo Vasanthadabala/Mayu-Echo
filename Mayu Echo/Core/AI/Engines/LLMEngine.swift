@@ -1,8 +1,6 @@
 import Foundation
 
 nonisolated protocol LLMEngine: Sendable {
-    var name: String { get }
-
     func availableModels() async throws -> [LLMModel]
 
     func load(model: LLMModel) async throws
@@ -10,14 +8,50 @@ nonisolated protocol LLMEngine: Sendable {
     func streamChat(
         messages: [LLMMessage],
         model: LLMModel,
-        options: LLMGenerationOptions
+        options: LLMGenerationOptions,
+        toolAccess: AgentToolAccess
     ) async -> AsyncThrowingStream<LLMStreamEvent, Error>
 
     func cancel() async
 }
 
-enum LLMStreamEvent: Sendable, Hashable {
+extension AsyncThrowingStream<LLMStreamEvent, Error>.Continuation {
+    /// Ends a filtered stream: shows any text still held back, then reports the tool calls.
+    nonisolated func finishToolAwareStream(_ filter: inout ToolAwareStreamFilter) {
+        let (text, calls) = filter.finish()
+
+        if !text.isEmpty {
+            yield(.token(text))
+        }
+
+        if !calls.isEmpty {
+            yield(.toolCalls(calls))
+        }
+    }
+}
+
+nonisolated struct ToolCallRequest: Sendable, Hashable, Codable, Identifiable {
+    let id: String
+    let name: String
+    let argumentsJSON: String
+}
+
+nonisolated enum LLMStreamEvent: Sendable, Hashable {
     case token(String)
+    /// The model's thinking, for providers that stream it separately from the answer.
+    case reasoning(String)
+    /// Token counts from the provider. May arrive more than once per response.
+    case usage(TokenUsage)
+    /// Fired on every incremental fragment of a tool call while it's still streaming in,
+    /// so the UI can show a live preview (e.g. a file edit's content growing) before the
+    /// call is complete. `argumentsJSON` is the accumulated-so-far raw JSON, which is not
+    /// guaranteed to be valid/parseable until the call finishes.
+    case toolCallProgress(index: Int, name: String?, argumentsJSON: String)
+    case toolCalls([ToolCallRequest])
+    /// Sent with tool calls, to be returned to the model along with their results.
+    case providerReply(ProviderReply)
+    /// The reply was cut off because it reached the response token limit.
+    case reachedTokenLimit
     case completed
 }
 
@@ -30,6 +64,17 @@ enum LLMEngineError: LocalizedError, Sendable {
     case dependencyMissing(String)
     case providerUnavailable(String)
     case unsupportedModel(String)
+    /// A remote API request reached the server but it responded with an error — the
+    /// string is already a clean, human-readable message (extracted from the response
+    /// body's JSON where possible), not a connectivity problem.
+    case apiError(String)
+    /// Auto-load is off, so the user has to load the model first.
+    case modelNeedsManualLoad(String)
+    case busy
+    /// Another session is using a model on this Mac.
+    case localModelInUse
+    case emptyResponse
+    case nothingToDescribe
 
     var errorDescription: String? {
         switch self {
@@ -49,6 +94,18 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "\(provider) is not reachable. Make sure its local server is running."
         case .unsupportedModel(let model):
             return "\(model) is not supported by this engine."
+        case .apiError(let message):
+            return message
+        case .modelNeedsManualLoad(let model):
+            return "\(model) isn't loaded. Load it in Models, or turn on “Load automatically” in Settings → Models."
+        case .busy:
+            return "The model is busy. Try again when it finishes."
+        case .localModelInUse:
+            return "Models on this Mac can only write one reply at a time, and one is being written in another chat. Try again when it’s finished, or use an API model."
+        case .emptyResponse:
+            return "The model returned an empty response."
+        case .nothingToDescribe:
+            return "There are no text changes to describe."
         }
     }
 }

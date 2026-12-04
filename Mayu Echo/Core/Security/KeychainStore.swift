@@ -9,11 +9,20 @@ nonisolated enum KeychainStore {
             return
         }
 
-        var query = baseQuery(for: account)
-        query[kSecValueData as String] = data
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
 
-        SecItemDelete(baseQuery(for: account) as CFDictionary)
+        // Update in place rather than delete-then-add, so a failed write (a locked keychain,
+        // say) never leaves the connection without its old key.
+        let status = SecItemUpdate(baseQuery(for: account) as CFDictionary, attributes as CFDictionary)
+
+        guard status == errSecItemNotFound else {
+            return
+        }
+
+        let query = baseQuery(for: account).merging(attributes) { _, new in new }
         SecItemAdd(query as CFDictionary, nil)
     }
 
