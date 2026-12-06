@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// An API connection that's being added or edited.
 struct APIProviderDraft: Identifiable {
@@ -11,15 +12,28 @@ struct APIProviderDraft: Identifiable {
     var isNew = true
     /// Text rather than a number, so the field can be empty ("use the default").
     var contextLength = ""
+    var service: APIService?
+    var googleCloudProject = ""
+    var googleCloudLocation = ""
+    var googleCloudAuth: GoogleCloudAuth?
 
     var config: APIProviderConfig {
-        APIProviderConfig(
+        func optional(_ text: String) -> String? {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        return APIProviderConfig(
             id: id,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             format: format,
             modelID: modelID.trimmingCharacters(in: .whitespacesAndNewlines),
-            contextLength: TokenCount.parse(contextLength)
+            contextLength: TokenCount.parse(contextLength),
+            service: service,
+            googleCloudProject: optional(googleCloudProject),
+            googleCloudLocation: optional(googleCloudLocation),
+            googleCloudAuth: googleCloudAuth
         )
     }
 
@@ -40,7 +54,11 @@ extension APIProviderDraft {
             modelID: config.modelID,
             apiKey: APIProviderCatalog.apiKey(for: config) ?? "",
             isNew: false,
-            contextLength: config.usableContextLength.map(String.init) ?? ""
+            contextLength: config.usableContextLength.map(String.init) ?? "",
+            service: config.service,
+            googleCloudProject: config.googleCloudProject ?? "",
+            googleCloudLocation: config.googleCloudLocation ?? "",
+            googleCloudAuth: config.googleCloudAuth
         )
     }
 }
@@ -113,10 +131,81 @@ private struct APIKeyField: View {
     }
 }
 
+/// Adds an API connection: choose a provider, then one of the models your key can use.
+struct APIConnectionSheet: View {
+    let onSave: (APIProviderDraft) -> Void
+    @State private var provider = APIProviderKind.openRouter
+
+    var body: some View {
+        switch provider {
+        case .openRouter:
+            OpenRouterSetupSheet(provider: $provider, onSave: onSave)
+        case .gemini, .openAI, .anthropic:
+            KeyedProviderSheet(provider: $provider, onSave: onSave)
+                // Another provider starts over, rather than sending one provider's key to another.
+                .id(provider)
+        case .vertexAI:
+            VertexAISetupSheet(provider: $provider, existing: nil, onSave: onSave)
+        case .custom:
+            APIProviderEditorSheet(provider: $provider, draft: APIProviderDraft(), onSave: onSave)
+        }
+    }
+}
+
+/// The provider picker at the top of the API sheet. Shows nothing when editing a connection.
+private struct ProviderPickerSection: View {
+    let provider: Binding<APIProviderKind>?
+
+    var body: some View {
+        if let provider {
+            Section {
+                Picker("Provider", selection: provider) {
+                    ForEach(APIProviderKind.allCases) { kind in
+                        Label(kind.title, systemImage: kind.systemImage).tag(kind)
+                    }
+                }
+            } footer: {
+                Text(provider.wrappedValue.summary)
+            }
+        }
+    }
+}
+
+/// A link to where a provider's keys are made, after a note that the key stays on this Mac.
+private struct KeyFooter: View {
+    let url: URL?
+    var note = "Saved in your Mac’s Keychain."
+    var linkTitle = "Get a key"
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(note)
+
+            if let url {
+                Link(linkTitle, destination: url)
+                    .underline()
+                    .foregroundStyle(Color.primary)
+            }
+        }
+    }
+}
+
 struct APIProviderEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @State var draft: APIProviderDraft
+    /// Nil when editing, which doesn't offer other providers.
+    let provider: Binding<APIProviderKind>?
+    @State private var draft: APIProviderDraft
     let onSave: (APIProviderDraft) -> Void
+
+    init(
+        provider: Binding<APIProviderKind>? = nil,
+        draft: APIProviderDraft,
+        onSave: @escaping (APIProviderDraft) -> Void
+    ) {
+        self.provider = provider
+        _draft = State(initialValue: draft)
+        self.onSave = onSave
+    }
 
     var body: some View {
         let config = draft.config
@@ -126,12 +215,14 @@ struct APIProviderEditorSheet: View {
             isValid: !config.name.isEmpty && !config.modelID.isEmpty
                 && URL(string: config.baseURL)?.host != nil
                 && draft.hasValidContextLength,
-            height: 520,
+            height: provider == nil ? 520 : 600,
             confirm: {
                 onSave(draft)
                 dismiss()
             }
         ) {
+            ProviderPickerSection(provider: provider)
+
             Section {
                 TextField("Name", text: $draft.name, prompt: Text("My provider"))
 
@@ -173,6 +264,7 @@ struct APIProviderEditorSheet: View {
 
 struct OpenRouterSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Binding var provider: APIProviderKind
     let onSave: (APIProviderDraft) -> Void
     @State private var apiKey = ""
     @State private var name = ""
@@ -190,24 +282,18 @@ struct OpenRouterSetupSheet: View {
 
     var body: some View {
         SetupSheet(
-            title: "Add OpenRouter",
+            title: "Add API Connection",
             confirmTitle: "Add",
             isValid: !trimmedKey.isEmpty && selectedModel != nil,
-            height: 440,
+            height: 520,
             confirm: save
         ) {
+            ProviderPickerSection(provider: $provider)
+
             Section {
                 APIKeyField(key: $apiKey, prompt: "sk-or-v1-…")
             } footer: {
-                HStack(spacing: 4) {
-                    Text("Saved in your Mac’s Keychain.")
-
-                    if let url = URL(string: "https://openrouter.ai/keys") {
-                        Link("Get a key", destination: url)
-                            .underline()
-                            .foregroundStyle(Color.primary)
-                    }
-                }
+                KeyFooter(url: URL(string: "https://openrouter.ai/keys"))
             }
 
             Section {
@@ -264,6 +350,550 @@ struct OpenRouterSetupSheet: View {
     }
 }
 
+/// Whether a setup sheet's list of models has loaded.
+private enum ModelListStatus: Equatable {
+    case waiting
+    case loading
+    case loaded
+    case failed(String)
+}
+
+/// A provider that needs only a key, and then lists the models the key can use.
+private struct KeyedProvider {
+    let keyPrompt: String
+    let keyPageURL: URL?
+    let baseURL: String
+    let format: APIProviderFormat
+    var service: APIService?
+    /// Shown under the list once it loads.
+    let listNote: String
+    let fetch: @Sendable (String) async throws -> [APIModelOption]
+
+    static func of(_ kind: APIProviderKind) -> KeyedProvider? {
+        switch kind {
+        case .gemini:
+            return KeyedProvider(
+                keyPrompt: "AIza…",
+                keyPageURL: GoogleAI.geminiKeyPageURL,
+                baseURL: GoogleAI.geminiBaseURL,
+                format: .openAICompatible,
+                service: .gemini,
+                listNote: "Listed by Google for your key. Some may need billing turned on.",
+                fetch: { try await GoogleAI.fetchGeminiModels(apiKey: $0) }
+            )
+        case .openAI:
+            // Chat Completions; the Responses API is used for models that need it.
+            return KeyedProvider(
+                keyPrompt: "sk-…",
+                keyPageURL: OpenAIModels.keyPageURL,
+                baseURL: OpenAIModels.baseURL,
+                format: .openAICompatible,
+                listNote: "Listed by OpenAI for your key, newest first.",
+                fetch: { try await OpenAIModels.fetch(apiKey: $0) }
+            )
+        case .anthropic:
+            return KeyedProvider(
+                keyPrompt: "sk-ant-…",
+                keyPageURL: AnthropicModels.keyPageURL,
+                baseURL: AnthropicModels.baseURL,
+                format: .anthropicCompatible,
+                listNote: "Listed by Anthropic for your key, newest first.",
+                fetch: { try await AnthropicModels.fetch(apiKey: $0) }
+            )
+        case .openRouter, .vertexAI, .custom:
+            return nil
+        }
+    }
+}
+
+/// Adds a Gemini, OpenAI or Anthropic model: enter a key, then pick one of its models.
+struct KeyedProviderSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var provider: APIProviderKind
+    let onSave: (APIProviderDraft) -> Void
+    @State private var apiKey = ""
+    @State private var name = ""
+    @State private var models: [APIModelOption] = []
+    @State private var selectedID = ""
+    @State private var status = ModelListStatus.waiting
+
+    private var details: KeyedProvider? {
+        KeyedProvider.of(provider)
+    }
+
+    private var trimmedKey: String {
+        apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var selectedModel: APIModelOption? {
+        models.first { $0.id == selectedID }
+    }
+
+    var body: some View {
+        SetupSheet(
+            title: "Add API Connection",
+            confirmTitle: "Add",
+            isValid: !trimmedKey.isEmpty && selectedModel != nil,
+            height: 520,
+            confirm: save
+        ) {
+            ProviderPickerSection(provider: $provider)
+
+            Section {
+                APIKeyField(key: $apiKey, prompt: details?.keyPrompt ?? "")
+            } footer: {
+                KeyFooter(url: details?.keyPageURL)
+            }
+
+            Section {
+                if models.isEmpty {
+                    LabeledContent("Model", value: status == .loading ? "Loading…" : "—")
+                } else {
+                    Picker("Model", selection: $selectedID) {
+                        ForEach(models) { model in
+                            Text(model.displayName).tag(model.id)
+                        }
+                    }
+                }
+
+                if let context = selectedModel?.contextLength {
+                    LabeledContent("Context window", value: "\(context.formatted()) tokens")
+                }
+
+                TextField("Name", text: $name, prompt: Text(selectedModel?.displayName ?? provider.title))
+            } footer: {
+                switch status {
+                case .waiting:
+                    Text("Enter your key to see the models it can use.")
+                case .loading:
+                    Text("Checking which models your key can use…")
+                case .loaded:
+                    Text(details?.listNote ?? "")
+                case .failed(let message):
+                    Text(message)
+                        .foregroundStyle(Color.mayuRemoved)
+                }
+            }
+        }
+        .task(id: trimmedKey) { await loadModels() }
+    }
+
+    private func loadModels() async {
+        guard let details, !trimmedKey.isEmpty else {
+            models = []
+            status = .waiting
+            return
+        }
+
+        // Waits until the key stops changing, so typing or pasting doesn't send a request
+        // for every character.
+        try? await Task.sleep(for: .milliseconds(500))
+
+        guard !Task.isCancelled else {
+            return
+        }
+
+        status = .loading
+
+        do {
+            let found = try await details.fetch(trimmedKey)
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            models = found
+            status = found.isEmpty ? .failed("This key can’t use any chat models.") : .loaded
+
+            if selectedModel == nil {
+                selectedID = found.first?.id ?? ""
+            }
+        } catch {
+            if !Task.isCancelled {
+                models = []
+                var message = error.localizedDescription
+
+                // Vertex AI's keys start this way, and the Gemini API turns them down.
+                if provider == .gemini, trimmedKey.hasPrefix("AQ.") {
+                    message += " If it’s a Vertex AI key, choose Vertex AI above."
+                }
+
+                status = .failed(message)
+            }
+        }
+    }
+
+    private func save() {
+        guard let details, let selectedModel else {
+            return
+        }
+
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        onSave(APIProviderDraft(
+            name: name.isEmpty ? selectedModel.displayName : name,
+            baseURL: details.baseURL,
+            format: details.format,
+            modelID: selectedModel.id,
+            apiKey: trimmedKey,
+            contextLength: selectedModel.contextLength.map(String.init) ?? "",
+            service: details.service
+        ))
+        dismiss()
+    }
+}
+
+/// Adds or edits a Gemini model on Vertex AI, signed in with an API key or a service account key.
+struct VertexAISetupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    /// Nil when editing, which doesn't offer other providers.
+    let provider: Binding<APIProviderKind>?
+    /// The connection being edited, or nil for a new one.
+    let existing: APIProviderConfig?
+    let onSave: (APIProviderDraft) -> Void
+    @State private var auth = GoogleCloudAuth.apiKey
+    @State private var apiKey = ""
+    /// A service account key chosen in this sheet. Empty when editing keeps the saved one.
+    @State private var newKeyFile = ""
+    @State private var account: GoogleServiceAccount?
+    @State private var keyError: String?
+    @State private var project = ""
+    /// The project last found from the API key, so another key's project can replace it.
+    @State private var foundProject = ""
+    @State private var location = GoogleAI.defaultVertexLocation
+    @State private var modelID = ""
+    @State private var name = ""
+    @State private var contextLength = ""
+    @State private var models: [APIModelOption] = []
+    @State private var status = ModelListStatus.waiting
+    @State private var isChoosingKey = false
+
+    init(
+        provider: Binding<APIProviderKind>? = nil,
+        existing: APIProviderConfig?,
+        onSave: @escaping (APIProviderDraft) -> Void
+    ) {
+        self.provider = provider
+        self.existing = existing
+        self.onSave = onSave
+
+        if let existing {
+            let savedKey = APIProviderCatalog.apiKey(for: existing) ?? ""
+            let auth = existing.googleCloudAuth ?? .serviceAccount
+            _auth = State(initialValue: auth)
+
+            if auth == .apiKey {
+                _apiKey = State(initialValue: savedKey)
+                _foundProject = State(initialValue: existing.googleCloudProject ?? "")
+            } else {
+                _account = State(initialValue: try? GoogleServiceAccount.parse(savedKey))
+            }
+
+            _project = State(initialValue: existing.googleCloudProject ?? "")
+            _location = State(initialValue: existing.googleCloudLocation ?? GoogleAI.defaultVertexLocation)
+            _modelID = State(initialValue: existing.modelID)
+            _name = State(initialValue: existing.name)
+            _contextLength = State(initialValue: existing.usableContextLength.map(String.init) ?? "")
+        }
+    }
+
+    private var trimmed: (project: String, location: String, modelID: String) {
+        (
+            project.trimmingCharacters(in: .whitespacesAndNewlines),
+            location.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private var trimmedKey: String {
+        apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The service account key requests will use: the one chosen here, or the saved one.
+    private var serviceAccountKey: String {
+        if !newKeyFile.isEmpty {
+            return newKeyFile
+        }
+
+        guard let existing, (existing.googleCloudAuth ?? .serviceAccount) == .serviceAccount else {
+            return ""
+        }
+
+        return APIProviderCatalog.apiKey(for: existing) ?? ""
+    }
+
+    private var hasCredential: Bool {
+        auth == .apiKey ? !trimmedKey.isEmpty : account != nil
+    }
+
+    /// What the list of models depends on, so it's loaded again when that changes. An API
+    /// key's models don't depend on the project, which is found from the key.
+    private var listID: String {
+        auth == .apiKey
+            ? "key|\(trimmedKey)"
+            : "account|\(account?.cacheKey ?? "")|\(trimmed.project)|\(trimmed.location)"
+    }
+
+    private var defaultContextLength: Int {
+        models.first { $0.id == trimmed.modelID }?.contextLength ?? GoogleAI.defaultVertexContextLength
+    }
+
+    private var hasValidContextLength: Bool {
+        contextLength.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || TokenCount.parse(contextLength).map { $0 >= TokenCount.smallestContext } == true
+    }
+
+    var body: some View {
+        let fields = trimmed
+
+        SetupSheet(
+            title: existing != nil ? "Edit Vertex AI" : provider == nil ? "Add Vertex AI" : "Add API Connection",
+            confirmTitle: existing == nil ? "Add" : "Save",
+            isValid: hasCredential && !fields.project.isEmpty && !fields.location.isEmpty
+                && !fields.modelID.isEmpty && hasValidContextLength,
+            height: provider == nil ? 640 : 720,
+            confirm: save
+        ) {
+            ProviderPickerSection(provider: provider)
+
+            Section {
+                Picker("Sign in with", selection: $auth) {
+                    Text("API Key").tag(GoogleCloudAuth.apiKey)
+                    Text("Service Account").tag(GoogleCloudAuth.serviceAccount)
+                }
+                .pickerStyle(.segmented)
+
+                if auth == .apiKey {
+                    APIKeyField(key: $apiKey, prompt: "AQ.…")
+                } else {
+                    if let account {
+                        LabeledContent("Service account", value: account.clientEmail)
+                    }
+
+                    Button(account == nil ? "Choose Key File…" : "Choose Another Key File…") {
+                        isChoosingKey = true
+                    }
+                }
+            } footer: {
+                credentialFooter
+            }
+
+            Section {
+                TextField(
+                    "Project ID",
+                    text: $project,
+                    prompt: Text(auth == .apiKey ? "Found from your key" : "my-project")
+                )
+                TextField("Location", text: $location, prompt: Text(GoogleAI.defaultVertexLocation))
+            } footer: {
+                Text("“global” works for most Gemini models. Use a region such as us-central1 if your project needs one.")
+            }
+
+            Section {
+                TextField("Model ID", text: $modelID, prompt: Text(verbatim: "google/gemini-…"))
+
+                if !models.isEmpty {
+                    Picker("Suggestions", selection: Binding(
+                        get: { models.contains { $0.id == fields.modelID } ? fields.modelID : "" },
+                        set: { if !$0.isEmpty { modelID = $0 } }
+                    )) {
+                        Text("Choose a model").tag("")
+
+                        ForEach(models) { model in
+                            Text(model.id).tag(model.id)
+                        }
+                    }
+                }
+
+                TextField(
+                    "Context window",
+                    text: $contextLength,
+                    prompt: Text("\(defaultContextLength.formatted()) tokens")
+                )
+                TextField("Name", text: $name, prompt: Text(defaultName))
+            } footer: {
+                statusFooter
+            }
+        }
+        .fileImporter(isPresented: $isChoosingKey, allowedContentTypes: [.json]) { result in
+            chooseKey(result)
+        }
+        .task(id: listID) {
+            await loadModels()
+        }
+    }
+
+    @ViewBuilder
+    private var credentialFooter: some View {
+        if auth == .apiKey {
+            KeyFooter(
+                url: GoogleAI.vertexKeyPageURL,
+                note: "A Vertex AI API key from Google Cloud. Saved in your Mac’s Keychain."
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                if let keyError {
+                    Text(keyError)
+                        .foregroundStyle(Color.mayuRemoved)
+                }
+
+                KeyFooter(
+                    url: GoogleAI.serviceAccountHelpURL,
+                    note: "The JSON key from Google Cloud. It’s saved in your Mac’s Keychain, and the account needs the Vertex AI User role.",
+                    linkTitle: "How to create one"
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusFooter: some View {
+        switch status {
+        case .waiting:
+            Text(auth == .apiKey
+                ? "Enter your key to see the models it can use, or type a model ID."
+                : "Choose a key to see the models your project can use, or type a model ID.")
+        case .loading:
+            Text(auth == .apiKey
+                ? "Checking which models your key can use…"
+                : "Signing in and checking which models are offered…")
+        case .loaded:
+            Text(auth == .apiKey
+                ? "Your key can use these models."
+                : "Signed in. Gemini 1M-token models read about 1,048,576 tokens at once.")
+        case .failed(let message):
+            Text(message)
+                .foregroundStyle(Color.mayuRemoved)
+        }
+    }
+
+    private var defaultName: String {
+        let model = trimmed.modelID.split(separator: "/").last.map(String.init) ?? ""
+        return model.isEmpty ? "Vertex AI" : "\(model) (Vertex AI)"
+    }
+
+    private func chooseKey(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else {
+            return
+        }
+
+        let isAccessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if isAccessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let parsed = try GoogleServiceAccount.parse(text)
+            // Checks the private key now, rather than at the first request.
+            _ = try parsed.assertion()
+            newKeyFile = text
+            account = parsed
+            keyError = nil
+
+            if trimmed.project.isEmpty {
+                project = parsed.projectID
+            }
+        } catch {
+            keyError = error.localizedDescription
+        }
+    }
+
+    private func loadModels() async {
+        let fields = trimmed
+
+        guard hasCredential, auth == .apiKey || (!fields.project.isEmpty && !fields.location.isEmpty) else {
+            models = []
+            status = .waiting
+            return
+        }
+
+        // Waits until typing stops, so each character doesn't send requests.
+        try? await Task.sleep(for: .milliseconds(500))
+
+        guard !Task.isCancelled else {
+            return
+        }
+
+        status = .loading
+
+        do {
+            let found: [APIModelOption]
+
+            switch auth {
+            case .apiKey:
+                found = try await modelsForAPIKey()
+            case .serviceAccount:
+                let token = try await GoogleAccessTokens.shared.token(forServiceAccountKey: serviceAccountKey)
+                found = try await GoogleAI.fetchVertexModels(
+                    token: token,
+                    project: fields.project,
+                    location: fields.location
+                )
+            }
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            models = found
+            status = found.isEmpty
+                ? .failed("No Gemini models were found. You can still type a model ID.")
+                : .loaded
+
+            // The list for a key is newest first, so its first model is a good start.
+            if auth == .apiKey, trimmed.modelID.isEmpty, let first = found.first {
+                modelID = first.id
+            }
+        } catch {
+            if !Task.isCancelled {
+                models = []
+                status = .failed("Couldn’t list models: \(error.localizedDescription) You can still type a model ID.")
+            }
+        }
+    }
+
+    /// Fills in the key's project, then finds the models the key can use.
+    private func modelsForAPIKey() async throws -> [APIModelOption] {
+        let key = trimmedKey
+
+        if let found = try await GoogleAI.findVertexProject(apiKey: key), !Task.isCancelled {
+            // A project typed in by hand stays.
+            if trimmed.project.isEmpty || trimmed.project == foundProject {
+                project = found
+            }
+
+            foundProject = found
+        }
+
+        return await GoogleAI.availableVertexModels(apiKey: key)
+    }
+
+    private func save() {
+        let fields = trimmed
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let context = contextLength.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        onSave(APIProviderDraft(
+            id: existing?.id ?? UUID().uuidString,
+            name: name.isEmpty ? defaultName : name,
+            baseURL: GoogleAI.vertexBaseURL(project: fields.project, location: fields.location),
+            modelID: fields.modelID,
+            // For a service account, empty keeps the saved key.
+            apiKey: auth == .apiKey ? trimmedKey : newKeyFile,
+            isNew: existing == nil,
+            contextLength: context.isEmpty ? "\(defaultContextLength)" : context,
+            service: .vertexAI,
+            googleCloudProject: fields.project,
+            googleCloudLocation: fields.location,
+            googleCloudAuth: auth
+        ))
+        dismiss()
+    }
+}
+
 /// Adds an MLX model from Hugging Face.
 struct HuggingFaceModelSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -281,7 +911,7 @@ struct HuggingFaceModelSheet: View {
             confirm: add
         ) {
             Section {
-                TextField("Model", text: $input, prompt: Text(verbatim: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"))
+                TextField("Model", text: $input, prompt: Text(verbatim: "mlx-community/Qwen3.5-9B-4bit"))
                     .onSubmit(add)
             } footer: {
                 if failedInput == input, let error = viewModel.addModelError {

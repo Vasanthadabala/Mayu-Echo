@@ -1,7 +1,7 @@
 import Foundation
 
-/// What the agent is allowed to do, and how much it does without asking. Mirrors the
-/// Ask / Plan / Agent split in tools like Cursor and Claude Code.
+/// What the agent is allowed to do, and how much it does without asking: the usual
+/// Ask / Plan / Agent split of coding agents.
 nonisolated enum AgentMode: String, CaseIterable, Identifiable, Sendable {
     /// Answers questions about the project. Can read, never changes anything.
     case ask
@@ -28,11 +28,11 @@ nonisolated enum AgentMode: String, CaseIterable, Identifiable, Sendable {
 
     var subtitle: String {
         switch self {
-        case .ask: return "Read-only: answers questions, never changes files"
-        case .plan: return "Read-only: researches the project and writes a plan to approve"
-        case .manual: return "Approve every edit and command"
-        case .acceptEdits: return "Apply edits automatically, ask before commands"
-        case .auto: return "Apply edits automatically; commands follow your confirmation setting"
+        case .ask: return "Answer questions without changing files"
+        case .plan: return "Research, then write a plan to approve"
+        case .manual: return "Always ask before making changes"
+        case .acceptEdits: return "Accept file edits, ask before commands"
+        case .auto: return "Accept edits; commands follow Agent settings"
         }
     }
 

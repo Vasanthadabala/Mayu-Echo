@@ -191,6 +191,8 @@ struct ThinkingIndicator: View {
 
             Text("Thinking")
                 .font(.mayuLabel)
+
+            TurnProgressLabel()
         }
         .foregroundStyle(Color.mayuSecondary)
         .frame(height: 24)

@@ -5,7 +5,7 @@ import Foundation
 /// They're kept as JSON because each provider has its own format, and changing anything,
 /// even the order, can make it reject the request.
 nonisolated enum ProviderReply: Codable, Hashable, Sendable {
-    /// Every part of a Claude reply, in order: thinking, text, and tool calls.
+    /// Every part of a reply from Anthropic's Messages API, in order: thinking, text, and tool calls.
     case anthropicBlocks(Data)
     /// Every part of a reply from OpenAI's Responses API, in order: thinking, messages, and
     /// tool calls.
@@ -47,6 +47,15 @@ nonisolated enum ProviderReply: Codable, Hashable, Sendable {
             return nil
         }
         return toolCalls[id].flatMap { try? JSONSerialization.jsonObject(with: $0) }
+    }
+
+    /// Only the signatures on tool calls, which Gemini needs back even after the chat around
+    /// them changes. Nil if there are none.
+    var toolCallSignatures: ProviderReply? {
+        guard case .openAIFields(_, let toolCalls) = self, !toolCalls.isEmpty else {
+            return nil
+        }
+        return .openAIFields(message: Data("{}".utf8), toolCalls: toolCalls)
     }
 
     /// Whether this replaces the message's own text and tool calls.

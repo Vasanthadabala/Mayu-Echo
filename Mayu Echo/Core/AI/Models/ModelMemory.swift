@@ -30,13 +30,21 @@ nonisolated struct ModelMemory: Codable, Hashable, Sendable {
         return layers * keyValueHeads * headSize * 2 * 2
     }
 
+    /// What the model and its context may use: about two thirds of the Mac's memory, which
+    /// is roughly what macOS lets the GPU use, less some working space. That also leaves some
+    /// for other apps.
+    static func usableBytes(physicalMemory: UInt64) -> Double {
+        Double(physicalMemory) * 2 / 3 - 1_000_000_000
+    }
+
+    /// Whether the model and this much context should fit in memory.
+    func fits(contextLength: Int, physicalMemory: UInt64) -> Bool {
+        Double(modelBytes) + Double(contextLength) * Double(bytesPerToken) <= Self.usableBytes(physicalMemory: physicalMemory)
+    }
+
     /// The largest context, up to `limit`, that should fit in memory with the model.
-    ///
-    /// It's allowed about two thirds of the Mac's memory, which is roughly what macOS lets
-    /// the GPU use. That also leaves some for other apps.
     func contextLength(upTo limit: Int, physicalMemory: UInt64) -> Int {
-        let workingSpace = 1_000_000_000.0
-        let available = Double(physicalMemory) * 2 / 3 - workingSpace - Double(modelBytes)
+        let available = Self.usableBytes(physicalMemory: physicalMemory) - Double(modelBytes)
         let tokens = available / Double(bytesPerToken)
         let sizes = [4_096, 8_192, 16_384, 32_768].filter { $0 < limit } + [limit]
 

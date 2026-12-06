@@ -599,6 +599,39 @@ struct ReasoningTextTests {
         let text = "Use the <think> tag, then </think>."
         #expect(ReasoningText.split(text) == .init(reasoning: nil, answer: text))
     }
+
+    /// Qwen3.5 and later open the thinking block in the prompt, unless thinking is turned off.
+    @Test func findsThinkingThePromptOpened() {
+        #expect(ReasoningText.openTag(endingPrompt: "<|im_start|>assistant\n<think>\n") == "<think>")
+        #expect(ReasoningText.openTag(endingPrompt: "<|im_start|>assistant\n<think>\n\n</think>\n\n") == nil)
+        #expect(ReasoningText.openTag(endingPrompt: "<|im_start|>assistant\n") == nil)
+    }
+}
+
+@Suite(.serialized)
+struct BuiltInModelTests {
+    @Test func eachModelHasItsOwnID() {
+        let ids = (LLMModel.defaultManagedModels + LLMModel.retiredManagedModels).map(\.id)
+        #expect(Set(ids).count == ids.count)
+    }
+
+    /// A retired built-in model that's on this Mac stays in the list, so it can be used or
+    /// deleted. One that isn't downloaded doesn't come back.
+    @Test func keepsOnlyDownloadedRetiredModels() {
+        let saved = LLMModelCatalog.customModels()
+        defer { LLMModelCatalog.saveCustomModels(saved) }
+        LLMModelCatalog.saveCustomModels([])
+
+        let downloaded = LLMModel.retiredManagedModels[0]
+        let keep = { LLMModelCatalog.keepDownloadedRetiredModels { $0.id == downloaded.id } }
+
+        keep()
+        keep()
+
+        #expect(LLMModelCatalog.customModels().map(\.id) == [downloaded.id])
+        #expect(LLMModelCatalog.allModels.contains { $0.id == downloaded.id })
+        #expect(!LLMModelCatalog.allModels.contains { $0.id == LLMModel.retiredManagedModels[1].id })
+    }
 }
 
 // MARK: - Mentions, rules, and commands
@@ -786,6 +819,29 @@ struct AgentTodoTests {
         #expect(todos.map(\.content) == ["a", "b", "c"])
         #expect(todos.map(\.status) == [.completed, .inProgress, .pending])
         #expect(AgentTodoList.resultText(argumentsJSON: "{}").hasPrefix("Error"))
+    }
+
+    /// The agent wrote the report, the last step, without ticking it off first.
+    @Test func theAnswerFinishesTheLastStep() {
+        let update = LLMMessage(role: .assistant, content: "", toolCalls: [
+            ToolCallRequest(id: "1", name: AgentTodoList.toolName, argumentsJSON: #"{"todos":[{"content":"Read","status":"completed"},{"content":"Write the report","status":"in_progress"}]}"#)
+        ])
+        let result = LLMMessage(role: .tool, content: "Task list updated", toolCallID: "1")
+        let answer = LLMMessage(role: .assistant, content: "Here's the report.")
+
+        // While it's still working, the step stays in progress.
+        #expect(AgentTodoList.latest(in: [update, result]).map(\.status) == [.completed, .inProgress])
+        #expect(AgentTodoList.latest(in: [update, result, answer]).map(\.status) == [.completed, .completed])
+    }
+
+    @Test func anAnswerDoesntFinishStepsItSkipped() {
+        let todos = [
+            AgentTodo(id: 0, content: "One", status: .completed),
+            AgentTodo(id: 1, content: "Two", status: .inProgress),
+            AgentTodo(id: 2, content: "Three", status: .pending)
+        ]
+
+        #expect(AgentTodoList.finishingLastStep(todos) == todos)
     }
 }
 

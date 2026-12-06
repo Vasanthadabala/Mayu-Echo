@@ -75,6 +75,8 @@ enum LLMEngineError: LocalizedError, Sendable {
     case localModelInUse
     case emptyResponse
     case nothingToDescribe
+    /// The context size chosen in Settings doesn't fit in memory with the model.
+    case contextTooLarge(String, String)
 
     var errorDescription: String? {
         switch self {
@@ -106,6 +108,8 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "The model returned an empty response."
         case .nothingToDescribe:
             return "There are no text changes to describe."
+        case .contextTooLarge(let model, let size):
+            return "\(model) couldn’t load with a \(size) context window. There isn’t enough memory. Choose a smaller one, or Auto, in Settings → Context."
         }
     }
 }

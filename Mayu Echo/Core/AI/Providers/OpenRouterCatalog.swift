@@ -113,6 +113,58 @@ nonisolated enum OpenRouterCatalog {
             return curatedFreeModels
         }
     }
+
+    // MARK: Other providers' models
+
+    /// A model in OpenRouter's public list, named as its maker names it.
+    struct PublicModel: Equatable, Sendable {
+        /// Without the maker, such as "gpt-5" for "openai/gpt-5".
+        let id: String
+        let contextLength: Int?
+    }
+
+    /// One maker's models from OpenRouter's public list, newest first. Some providers don't
+    /// say how much their models read, or don't list them for every kind of key, and this
+    /// list does. Empty if it can't be fetched.
+    static func publisherModels(_ publisher: String) async -> [PublicModel] {
+        guard let url = URL(string: "\(baseURL)/models") else {
+            return []
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else {
+            return []
+        }
+
+        return parsePublisherModels(data, publisher: publisher)
+    }
+
+    static func parsePublisherModels(_ data: Data, publisher: String) -> [PublicModel] {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let prefix = "\(publisher)/"
+        var seen = Set<String>()
+
+        return (json?["data"] as? [[String: Any]] ?? [])
+            .compactMap { model -> (model: PublicModel, created: Int)? in
+                guard let fullID = model["id"] as? String, fullID.hasPrefix(prefix) else {
+                    return nil
+                }
+
+                // ":free", ":batch" and the like are OpenRouter's own ways to run a model.
+                let id = String(fullID.dropFirst(prefix.count).prefix { $0 != ":" })
+
+                guard !id.isEmpty, seen.insert(id).inserted else {
+                    return nil
+                }
+
+                let window = (model["context_length"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+                return (PublicModel(id: id, contextLength: window), model["created"] as? Int ?? 0)
+            }
+            .sorted { $0.created > $1.created }
+            .map(\.model)
+    }
 }
 
 // MARK: - Decodable helpers for /api/v1/models

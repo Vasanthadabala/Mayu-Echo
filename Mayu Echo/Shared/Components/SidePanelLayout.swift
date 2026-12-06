@@ -7,10 +7,24 @@ import SwiftUI
 /// sizes come from the space that's available, so nothing has to be negotiated with AppKit.
 struct SidePanelLayout<Content: View, Panel: View>: View {
     let isPresented: Bool
-    @ViewBuilder let content: Content
-    @ViewBuilder let panel: Panel
+    let sizing: SidePanelSizing
+    let content: Content
+    let panel: Panel
 
-    @AppStorage("mayu.sidePanelWidth.v1") private var preferredWidth = SidePanelMetrics.defaultWidth
+    @AppStorage private var preferredWidth: Double
+
+    init(
+        isPresented: Bool,
+        sizing: SidePanelSizing = .inspector,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder panel: () -> Panel
+    ) {
+        self.isPresented = isPresented
+        self.sizing = sizing
+        self.content = content()
+        self.panel = panel()
+        _preferredWidth = AppStorage(wrappedValue: sizing.defaultWidth, sizing.storageKey)
+    }
     /// The panel's width when the current drag began.
     @State private var dragStartWidth: Double?
     /// The width while dragging. Saved when the drag ends: saving on every step redrew the
@@ -21,9 +35,10 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
         GeometryReader { proxy in
             let available = proxy.size.width
             let panelWidth = isPresented
-                ? SidePanelMetrics.panelWidth(preferred: liveWidth ?? preferredWidth, available: available)
+                ? sizing.panelWidth(preferred: liveWidth ?? preferredWidth, available: available)
                 : 0
-            let coversContent = isPresented && panelWidth >= available
+            let isShown = panelWidth > 0
+            let coversContent = isShown && panelWidth >= available
 
             HStack(spacing: 0) {
                 content
@@ -33,7 +48,7 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
                     .clipped()
                     .accessibilityHidden(coversContent)
 
-                if isPresented {
+                if isShown {
                     panel
                         .frame(width: panelWidth)
                         .frame(maxHeight: .infinity, alignment: .top)
@@ -48,7 +63,7 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
             }
             .frame(width: available, height: proxy.size.height, alignment: .trailing)
             .clipped()
-            .animation(.easeOut(duration: 0.18), value: isPresented)
+            .animation(.easeOut(duration: 0.18), value: isShown)
         }
     }
 
@@ -66,7 +81,7 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
                     .onChanged { drag in
                         let start = dragStartWidth ?? currentWidth
                         dragStartWidth = start
-                        liveWidth = SidePanelMetrics.panelWidth(
+                        liveWidth = sizing.panelWidth(
                             preferred: start - drag.translation.width,
                             available: available
                         )
@@ -80,7 +95,7 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
                     }
             )
             .onTapGesture(count: 2) {
-                preferredWidth = SidePanelMetrics.defaultWidth
+                preferredWidth = sizing.defaultWidth
             }
             .help("Drag to resize. Double-click to reset.")
             .accessibilityElement()
@@ -88,8 +103,45 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
             .accessibilityValue("\(Int(currentWidth)) points")
             .accessibilityAdjustableAction { direction in
                 let step: Double = direction == .increment ? 40 : -40
-                preferredWidth = SidePanelMetrics.panelWidth(preferred: currentWidth + step, available: available)
+                preferredWidth = sizing.panelWidth(preferred: currentWidth + step, available: available)
             }
+    }
+}
+
+/// How wide a side panel can be, and where its width is saved.
+nonisolated struct SidePanelSizing: Sendable {
+    let storageKey: String
+    let defaultWidth: Double
+    let minimumWidth: Double
+    /// Whether the panel takes all of the space when there isn't room for both sides. If not,
+    /// it isn't shown until there is.
+    let coversWhenCramped: Bool
+
+    /// Changes, files, and edits.
+    static let inspector = SidePanelSizing(
+        storageKey: "mayu.sidePanelWidth.v1",
+        defaultWidth: SidePanelMetrics.defaultWidth,
+        minimumWidth: SidePanelMetrics.minimumWidth,
+        coversWhenCramped: true
+    )
+
+    /// A chat's details. Only useful beside the conversation, so it never covers it.
+    static let details = SidePanelSizing(
+        storageKey: "mayu.detailsPanelWidth.v1",
+        defaultWidth: 290,
+        minimumWidth: 250,
+        coversWhenCramped: false
+    )
+
+    /// Zero when the panel shouldn't be shown.
+    func panelWidth(preferred: Double, available: Double) -> Double {
+        let largest = available - SidePanelMetrics.minimumContentWidth
+
+        guard largest >= minimumWidth else {
+            return coversWhenCramped ? max(available, 0) : 0
+        }
+
+        return min(max(preferred, minimumWidth), largest)
     }
 }
 
@@ -101,12 +153,6 @@ nonisolated enum SidePanelMetrics {
     /// How wide the panel should be. Both sides always get a usable width. If there isn't room
     /// for that, the panel takes all of the space.
     static func panelWidth(preferred: Double, available: Double) -> Double {
-        let largest = available - minimumContentWidth
-
-        guard largest >= minimumWidth else {
-            return max(available, 0)
-        }
-
-        return min(max(preferred, minimumWidth), largest)
+        SidePanelSizing.inspector.panelWidth(preferred: preferred, available: available)
     }
 }

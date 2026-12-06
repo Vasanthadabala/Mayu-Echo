@@ -82,7 +82,7 @@ nonisolated struct RequestRecovery: Sendable {
         // Switching has to come first. The error that asks for it also mentions thinking and
         // tools, so the other fixes would turn off thinking, then describe the tools in the
         // prompt.
-        if blamesRequest, switchToResponses(message.lowercased()) || fixReturnedThinking(details)
+        if blamesRequest, switchToResponses(message.lowercased()) || fixGeminiThinking(details) || fixReturnedThinking(details)
             || fixThinkingExtras(details) || fixThinking(details) {
             return true
         }
@@ -107,7 +107,7 @@ nonisolated struct RequestRecovery: Sendable {
             forError: message,
             statusCode: statusCode,
             alreadyApplied: limits.adjustments,
-            usesTools: request.toolAccess.allowsTools,
+            usesTools: request.offersTools,
             hasImages: request.hasImages
         ) {
             limits.adjustments.insert(adjustment)
@@ -146,7 +146,7 @@ nonisolated struct RequestRecovery: Sendable {
 
         let suggestsIt = message.contains("/responses") || message.contains("responses api")
         // It's this API that can't use tools, not the model.
-        let needsAnotherAPIForTools = request.toolAccess.allowsTools
+        let needsAnotherAPIForTools = request.offersTools
             && (message.contains("chat/completions") || message.contains("chat completions"))
             && (message.contains("tool") || message.contains("function"))
             && message.contains("support")
@@ -214,6 +214,19 @@ nonisolated struct RequestRecovery: Sendable {
     }
 
     // MARK: - Thinking settings
+
+    /// Not every Gemini model or server takes the settings that stream its thinking. The
+    /// usual setting still works, and its own fixes can take over from there.
+    private mutating func fixGeminiThinking(_ details: String) -> Bool {
+        guard request.config.isGoogleGemini, request.format == .openAICompatible,
+              !limits.adjustments.contains(.plainGeminiThinking),
+              ["thinking", "thought", "extra_body"].contains(where: details.contains) else {
+            return false
+        }
+
+        limits.adjustments.insert(.plainGeminiThinking)
+        return true
+    }
 
     /// Leaves out an extra that isn't supported, so thinking can stay on.
     private mutating func fixThinkingExtras(_ details: String) -> Bool {

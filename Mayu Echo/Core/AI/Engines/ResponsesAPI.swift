@@ -45,7 +45,7 @@ nonisolated extension RemoteChatRequest {
         }
 
         if offersTools {
-            payload["tools"] = ProjectAgentTools.responsesToolSchemas(for: toolAccess)
+            payload["tools"] = ProjectAgentTools.responsesToolSchemas(for: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, agents: options.canRunAgents)
         }
 
         return payload

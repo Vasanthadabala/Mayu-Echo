@@ -12,6 +12,21 @@ import SwiftData
 struct Mayu_EchoApp: App {
     @StateObject private var appSettings = AppSettings()
 
+    init() {
+        // Before anything reads the model list.
+        if !AppEnvironment.isRunningTests {
+            let downloader = HuggingFaceModelDownloader()
+
+            LLMModelCatalog.keepDownloadedRetiredModels { model in
+                switch model.provider {
+                case .mlx: downloader.modelWithLocalStatus(model).isDownloaded
+                case .llamaCpp: downloader.ggufModelWithLocalStatus(model).isDownloaded
+                case .api: false
+                }
+            }
+        }
+    }
+
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
             Item.self,
@@ -41,12 +56,5 @@ struct Mayu_EchoApp: App {
         .modelContainer(sharedModelContainer)
         .defaultSize(width: 1_240, height: 820)
         .windowToolbarStyle(.unified)
-
-        // A standard Settings window, so macOS provides the menu item and ⌘, for it.
-        Settings {
-            AppSettingsView()
-                .environmentObject(appSettings)
-                .preferredColorScheme(appSettings.colorScheme.swiftUIColorScheme)
-        }
     }
 }

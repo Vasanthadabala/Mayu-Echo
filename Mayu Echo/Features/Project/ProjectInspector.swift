@@ -3,13 +3,33 @@ import SwiftUI
 enum ProjectPanel: String, CaseIterable, Identifiable {
     case changes = "Changes"
     case files = "Files"
+    case terminal = "Terminal"
 
     var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .changes: return "plus.forwardslash.minus"
+        case .files: return "folder"
+        case .terminal: return "apple.terminal"
+        }
+    }
+
+    var keys: String {
+        switch self {
+        case .changes: return "⇧⌘G"
+        case .files: return "⇧⌘E"
+        case .terminal: return "⌘J"
+        }
+    }
 }
 
 /// The panel beside the conversation: uncommitted changes, project files, or a single edit.
 struct ProjectInspector: View {
-    @Binding var panel: ProjectPanel
+    /// Nil shows the list of panels to choose from.
+    @Binding var panel: ProjectPanel?
+    /// The panels open as tabs, in the order they were opened.
+    @Binding var openPanels: [ProjectPanel]
     @Binding var reviewedEdit: LLMMessage?
     let projectPath: String
     let bookmarkData: Data?
@@ -20,6 +40,29 @@ struct ProjectInspector: View {
 
     /// Files is only built once it's first shown, since it reads the whole project.
     @State private var hasShownFiles = false
+    @State private var hasShownTerminal = false
+    @StateObject private var terminal: TerminalSession
+
+    init(
+        panel: Binding<ProjectPanel?>,
+        openPanels: Binding<[ProjectPanel]>,
+        reviewedEdit: Binding<LLMMessage?>,
+        projectPath: String,
+        bookmarkData: Data?,
+        changes: ProjectChangesViewModel,
+        generateCommitMessage: ((String) async throws -> String)?,
+        close: @escaping () -> Void
+    ) {
+        _panel = panel
+        _openPanels = openPanels
+        _reviewedEdit = reviewedEdit
+        self.projectPath = projectPath
+        self.bookmarkData = bookmarkData
+        self.changes = changes
+        self.generateCommitMessage = generateCommitMessage
+        self.close = close
+        _terminal = StateObject(wrappedValue: TerminalSession(projectPath: projectPath, bookmarkData: bookmarkData))
+    }
 
     var body: some View {
         // The tabs stay alive underneath an opened edit, and each tab stays alive while the
@@ -40,32 +83,59 @@ struct ProjectInspector: View {
             if panel == .files {
                 hasShownFiles = true
             }
+
+            if panel == .terminal {
+                hasShownTerminal = true
+            }
         }
     }
 
     private var tabs: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("Panel", selection: $panel) {
-                    ForEach(ProjectPanel.allCases) { panel in
-                        Text(panel.rawValue).tag(panel)
+            HStack(spacing: 6) {
+                if openPanels.isEmpty {
+                    Text("Panels")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.leading, 6)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(openPanels) { item in
+                                PanelTab(
+                                    panel: item,
+                                    isSelected: item == panel,
+                                    select: { panel = item },
+                                    close: { closeTab(item) }
+                                )
+                            }
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    IconButton("Open a panel", systemImage: "plus", size: 26) {
+                        panel = nil
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 IconButton("Close panel", systemImage: "xmark", action: close)
             }
-            .padding(.leading, 14)
+            .padding(.leading, 8)
             .padding(.trailing, 10)
             .frame(height: 48)
 
             Hairline()
 
             ZStack {
+                if panel == nil {
+                    PanePicker(changes: changes.snapshot, open: open)
+                        .background(Color.mayuSurface)
+                        // Above the hidden panels, whose scroll views would otherwise take
+                        // its clicks.
+                        .zIndex(2)
+                }
+
                 ChangesPanel(changes: changes, generateCommitMessage: generateCommitMessage)
                     .modifier(Concealed(isConcealed: panel != .changes))
 
@@ -73,14 +143,98 @@ struct ProjectInspector: View {
                     FilesPanel(projectPath: projectPath, bookmarkData: bookmarkData)
                         .modifier(Concealed(isConcealed: panel != .files))
                 }
+
+                if hasShownTerminal {
+                    TerminalPanel(session: terminal)
+                        .modifier(Concealed(isConcealed: panel != .terminal))
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private func open(_ item: ProjectPanel) {
+        if !openPanels.contains(item) {
+            openPanels.append(item)
+        }
+
+        panel = item
+    }
+
+    /// Shows the tab next to it, or the list of panels if it was the last.
+    private func closeTab(_ item: ProjectPanel) {
+        guard let index = openPanels.firstIndex(of: item) else {
+            return
+        }
+
+        openPanels.remove(at: index)
+
+        if panel == item {
+            panel = openPanels.isEmpty ? nil : openPanels[min(index, openPanels.count - 1)]
+        }
+    }
+}
+
+/// An open panel in the header: its icon and name, and a close button.
+private struct PanelTab: View {
+    let panel: ProjectPanel
+    let isSelected: Bool
+    let select: () -> Void
+    let close: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: select) {
+                HStack(spacing: 6) {
+                    Image(systemName: panel.systemImage)
+                        .font(.system(size: 12))
+                    Text(panel.rawValue)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(isSelected || isHovered ? Color.primary : Color.mayuSecondary)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help("\(panel.rawValue) (\(panel.keys))")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Color.mayuSecondary)
+                    .frame(width: 18, height: 18)
+                    .background(isSelected ? Color.mayuFill : .clear, in: .rect(cornerRadius: 5))
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .opacity(isSelected || isHovered ? 1 : 0)
+            .help("Close \(panel.rawValue)")
+            .accessibilityLabel("Close \(panel.rawValue)")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
+        .frame(height: 30)
+        .background {
+            RoundedRectangle(cornerRadius: MayuMetrics.smallRadius, style: .continuous)
+                .fill(isSelected ? Color.mayuFillStrong : (isHovered ? Color.mayuFill : .clear))
+        }
+        .overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: MayuMetrics.smallRadius, style: .continuous)
+                    .strokeBorder(Color.mayuOutline)
+            }
+        }
+        .onHover { isHovered = $0 }
     }
 }
 
 /// Hides a view without removing it, so it keeps its state: not drawn, clickable, focusable,
 /// or read by VoiceOver.
+///
+/// A hidden view is also put below the others. Its AppKit views, like a scroll view, still
+/// catch clicks while they're on top, even when SwiftUI is told to let them through.
 private struct Concealed: ViewModifier {
     let isConcealed: Bool
 
@@ -90,6 +244,7 @@ private struct Concealed: ViewModifier {
             .allowsHitTesting(!isConcealed)
             .disabled(isConcealed)
             .accessibilityHidden(isConcealed)
+            .zIndex(isConcealed ? 0 : 1)
     }
 }
 

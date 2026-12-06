@@ -14,7 +14,7 @@ enum ResponsesErrors {
 private func makeRequest(
     _ format: APIProviderFormat = .openAIResponses,
     url: String = "https://example.com/v1",
-    level: LLMGenerationOptions.Intelligence = .extraHigh,
+    level: LLMGenerationOptions.Intelligence = .max,
     access: AgentToolAccess = .full,
     messages: [LLMMessage] = [LLMMessage(role: .user, content: "Hi")]
 ) -> RemoteChatRequest {

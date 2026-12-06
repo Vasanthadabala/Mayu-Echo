@@ -93,6 +93,38 @@ nonisolated struct ToolCallSummary: Sendable {
             activeTitle = "Running \(command)…"
             requestTitle = "Run \(command)"
 
+        case ImageGeneration.toolName:
+            let subject = text("prompt").map { " of “\(Self.clipped($0))”" } ?? ""
+
+            if arguments["edit_last_image"] as? Bool == true {
+                title = "Changed the picture"
+                activeTitle = "Changing the picture…"
+                requestTitle = "Change the picture"
+            } else {
+                title = "Drew a picture\(subject)"
+                activeTitle = "Drawing a picture\(subject)…"
+                requestTitle = "Draw a picture"
+            }
+
+        case WebAccess.searchToolName:
+            let query = text("query").map { "“\(Self.clipped($0))”" } ?? "the web"
+            title = "Searched the web for \(query)"
+            activeTitle = "Searching the web for \(query)…"
+            requestTitle = "Search the web"
+
+        case WebAccess.fetchToolName:
+            let site = text("url").flatMap { URL(string: $0)?.host() } ?? "a page"
+            title = "Opened \(site)"
+            activeTitle = "Opening \(site)…"
+            requestTitle = "Open \(site)"
+
+        case SubAgents.toolName:
+            let count = SubAgents.count(argumentsJSON: call.argumentsJSON)
+            let agents = count == 0 ? "helper agents" : count == 1 ? "1 helper agent" : "\(count) helper agents"
+            title = "Ran \(agents)"
+            activeTitle = "Running \(agents)…"
+            requestTitle = "Run \(agents)"
+
         case AgentTodoList.toolName:
             title = "Updated the task list"
             activeTitle = "Updating the task list…"

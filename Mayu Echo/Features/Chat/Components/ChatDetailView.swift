@@ -8,6 +8,7 @@ struct ChatDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var appSettings: AppSettings
     @EnvironmentObject private var windowCommands: WindowCommandCenter
+    @Environment(\.showSettings) private var showSettings
     @ObservedObject var viewModel: ChatSessionViewModel
     @ObservedObject var draft: ComposerDraft
     let item: Item?
@@ -20,8 +21,14 @@ struct ChatDetailView: View {
     let openModels: () -> Void
 
     @StateObject private var projectChanges = ProjectChangesViewModel()
-    @State private var panel = ProjectPanel.changes
+    /// Nil until one is chosen, which shows the list of panels.
+    @State private var panel: ProjectPanel?
+    /// The panels open as tabs.
+    @State private var openPanels: [ProjectPanel] = []
     @State private var isPanelShown = false
+    /// The chat's details on the right. Shared by every window.
+    @AppStorage("mayu.detailsShown.v1") private var isDetailsShown = true
+    @AppStorage(AppearancePreferences.showSuggestionsKey, store: AppEnvironment.defaults) private var showsSuggestions = true
     /// An edit opened from the conversation. Shown in place of the panel's tabs.
     @State private var reviewedEdit: LLMMessage?
     @State private var focusRequest = 0
@@ -34,25 +41,30 @@ struct ChatDetailView: View {
     }
 
     private var screen: some View {
-        SidePanelLayout(isPresented: isPanelShown && activeProjectPath != nil) {
-            conversation
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } panel: {
-            if let activeProjectPath {
-                ProjectInspector(
-                    panel: $panel,
-                    reviewedEdit: $reviewedEdit,
-                    projectPath: activeProjectPath,
-                    bookmarkData: item?.projectBookmarkData,
-                    changes: projectChanges,
-                    generateCommitMessage: viewModel.isGenerating
-                        ? nil
-                        : { try await viewModel.generateCommitMessage(for: $0) },
-                    close: { isPanelShown = false }
-                )
-                // Don't carry a half-written commit message into another project.
-                .id(activeProjectPath)
+        SidePanelLayout(isPresented: isDetailsShown, sizing: .details) {
+            SidePanelLayout(isPresented: isPanelShown && activeProjectPath != nil) {
+                conversation
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } panel: {
+                if let activeProjectPath {
+                    ProjectInspector(
+                        panel: $panel,
+                        openPanels: $openPanels,
+                        reviewedEdit: $reviewedEdit,
+                        projectPath: activeProjectPath,
+                        bookmarkData: item?.projectBookmarkData,
+                        changes: projectChanges,
+                        generateCommitMessage: viewModel.isGenerating
+                            ? nil
+                            : { try await viewModel.generateCommitMessage(for: $0) },
+                        close: { isPanelShown = false }
+                    )
+                    // Don't carry a half-written commit message into another project.
+                    .id(activeProjectPath)
+                }
             }
+        } panel: {
+            details
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.height) { height = $0 }
         .mayuSplitColumn(minWidth: 400)
@@ -91,12 +103,14 @@ struct ChatDetailView: View {
             }
 
             dock
-                .padding(.bottom, isEmpty ? 0 : 18)
+                .padding(.bottom, isEmpty ? 0 : 8)
 
             if isEmpty {
-                ChatSuggestions(hasProject: activeProjectPath != nil) { prompt in
-                    draft.text = prompt
-                    focusRequest += 1
+                if showsSuggestions {
+                    ChatSuggestions(hasProject: activeProjectPath != nil) { prompt in
+                        draft.text = prompt
+                        focusRequest += 1
+                    }
                 }
 
                 Spacer(minLength: 20)
@@ -130,11 +144,12 @@ struct ChatDetailView: View {
                 MessageComposer(
                     message: $draft.text,
                     attachments: $draft.attachments,
-                    selectedModel: $viewModel.selectedModel,
+                    selectedModel: Binding(get: { viewModel.selectedModel }, set: chooseModel),
                     availableModels: viewModel.availableModels,
-                    generationOptions: $viewModel.generationOptions,
-                    agentMode: $viewModel.agentMode,
-                    contextUsage: contextUsage,
+                    quickModels: appSettings.quickModels(from: viewModel.availableModels.filter(\.isDownloaded)),
+                    generationOptions: Binding(get: { viewModel.generationOptions }, set: chooseOptions),
+                    agentMode: Binding(get: { viewModel.agentMode }, set: chooseMode),
+                    context: contextStatus,
                     isGenerating: viewModel.isGenerating,
                     sendMessage: sendMessage,
                     stopGeneration: viewModel.cancel,
@@ -153,25 +168,43 @@ struct ChatDetailView: View {
         .zIndex(1)
     }
 
+    private var details: some View {
+        ChatDetailsPanel(
+            projectName: projectName,
+            projectPath: activeProjectPath,
+            branch: projectChanges.snapshot.branch,
+            hasInstructions: !appSettings.userRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            allowsCommands: $appSettings.allowTerminalCommands,
+            context: contextBreakdown,
+            canSummarize: !viewModel.isGenerating && !viewModel.messages.isEmpty,
+            outputs: ChatOutput.outputs(in: viewModel.messages),
+            changes: activeProjectPath == nil ? nil : projectChanges.snapshot,
+            taskList: ChatTaskList(
+                tasks: ChatTasks.make(
+                    messages: viewModel.messages,
+                    isWorking: viewModel.isGenerating,
+                    progress: viewModel.turnProgress,
+                    todos: viewModel.todos,
+                    liveCommand: viewModel.liveCommand.map {
+                        ChatTasks.LiveCommand(id: $0.id.uuidString, command: $0.command, output: $0.output, startedAt: $0.startedAt)
+                    },
+                    needsApproval: !viewModel.pendingProposals.isEmpty,
+                    subAgents: viewModel.subAgents
+                ),
+                queuedCount: viewModel.queuedPrompts.count,
+                stop: viewModel.cancel
+            ),
+            actions: ChatDetailsPanel.Actions(
+                openInstructions: { showSettings(.instructions) },
+                summarize: viewModel.compactConversation,
+                openOutput: openOutput,
+                reviewChanges: { show(.changes) }
+            )
+        )
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        if activeProjectPath != nil {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Toggle(isOn: isShowing(.changes)) {
-                    Label("Changes", systemImage: "plus.forwardslash.minus")
-                }
-                // Otherwise macOS uses its own accent colour, which is usually blue.
-                .tint(Color.mayuInk)
-                .help("Review uncommitted changes (⇧⌘G)")
-
-                Toggle(isOn: isShowing(.files)) {
-                    Label("Files", systemImage: "folder")
-                }
-                .tint(Color.mayuInk)
-                .help("Browse project files (⇧⌘E)")
-            }
-        }
-
         ToolbarItem(placement: .primaryAction) {
             Menu {
                 Button("Copy as Markdown", systemImage: "doc.on.doc", action: copyConversation)
@@ -195,6 +228,23 @@ struct ChatDetailView: View {
             .menuIndicator(.hidden)
             .disabled(viewModel.messages.isEmpty)
             .help("Export, summarize, or clear this chat")
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            Toggle(isOn: $isDetailsShown) {
+                Label("Details", systemImage: "list.bullet")
+            }
+            // Otherwise macOS uses its own accent colour, which is usually blue.
+            .tint(Color.mayuInk)
+            .help("Show this chat’s details (⌥⌘I)")
+
+            if activeProjectPath != nil {
+                Toggle(isOn: isPanelToggled) {
+                    Label("Panel", systemImage: "sidebar.right")
+                }
+                .tint(Color.mayuInk)
+                .help("Show changes and files")
+            }
         }
     }
 
@@ -247,23 +297,8 @@ struct ChatDetailView: View {
                 viewModel.refreshAvailableModels()
             }
             .onChange(of: appSettings.generationOptions) {
-                viewModel.generationOptions = appSettings.generationOptions
-            }
-            .onChange(of: viewModel.selectedModel) {
-                // Only write back genuine (composer-driven) selection changes. When the change
-                // originated from `apply(settings:)`, appSettings already holds this id, so
-                // skipping avoids a settings -> viewModel -> settings loop that fought engine switches.
-                guard appSettings.selectedModelID != viewModel.selectedModel.id else {
-                    return
-                }
-
-                appSettings.selectModel(viewModel.selectedModel)
-            }
-            .onChange(of: viewModel.generationOptions) {
-                appSettings.generationOptions = viewModel.generationOptions
-            }
-            .onChange(of: viewModel.agentMode) {
-                appSettings.agentMode = viewModel.agentMode
+                // Chats with their own Intelligence keep it.
+                viewModel.applyResponseSettings(appSettings)
             }
     }
 
@@ -307,6 +342,12 @@ struct ChatDetailView: View {
         viewModel.configure(item: item, modelContext: modelContext)
         viewModel.apply(settings: appSettings)
         configureProjectChanges()
+
+        // Chats from before each kept its own model, Intelligence and mode take the ones they
+        // show now, so choosing them in another chat doesn't change them.
+        if let item, !item.isProject {
+            keepChoices(in: item)
+        }
     }
 
     private func configureProjectChanges() {
@@ -322,11 +363,17 @@ struct ChatDetailView: View {
             appSettings.selectedModelID ?? "",
             "\(appSettings.includeProjectContext)",
             "\(appSettings.contextTokenBudget)",
+            "\(appSettings.localContextSize ?? 0)",
+            "\(appSettings.autoCompact)",
+            "\(appSettings.allowParallelAgents)",
             "\(appSettings.allowTerminalCommands)",
+            "\(appSettings.allowWebAccess)",
             "\(appSettings.requireTerminalConfirmation)",
             "\(appSettings.verifyEditsByBuilding)",
             "\(appSettings.includeGitChanges)",
             "\(appSettings.notifyWhenFinished)",
+            "\(appSettings.showNotifications)",
+            "\(appSettings.playSoundWhenDone)",
             "\(appSettings.keepModelLoaded)",
             "\(appSettings.autoLoadSelectedModel)",
             appSettings.commandAllowlist.joined(separator: "\n"),
@@ -347,7 +394,11 @@ struct ChatDetailView: View {
             isShowing(.changes).wrappedValue.toggle()
         case .toggleFiles:
             isShowing(.files).wrappedValue.toggle()
-        case .search, .previousChat, .nextChat, .showChat, .showCode, .goBack, .goForward:
+        case .toggleDetails:
+            isDetailsShown.toggle()
+        case .toggleTerminal:
+            isShowing(.terminal).wrappedValue.toggle()
+        case .search, .previousChat, .nextChat, .showChat, .showCode, .goBack, .goForward, .showSettings:
             break
         }
     }
@@ -383,12 +434,39 @@ struct ChatDetailView: View {
         }
     }
 
+    /// Opens the panel as it was left, or the list of panels if none has been chosen.
+    private var isPanelToggled: Binding<Bool> {
+        Binding {
+            isPanelShown
+        } set: { isOn in
+            if isOn {
+                reviewedEdit = nil
+            }
+
+            isPanelShown = isOn
+        }
+    }
+
+    private func openOutput(_ output: ChatOutput) {
+        switch output.kind {
+        case .file(_, let edit, _):
+            review(edit)
+        case .picture(let attachment):
+            PictureFiles.open(attachment)
+        }
+    }
+
     private func show(_ target: ProjectPanel) {
         guard activeProjectPath != nil else {
             return
         }
 
         panel = target
+
+        if !openPanels.contains(target) {
+            openPanels.append(target)
+        }
+
         reviewedEdit = nil
         isPanelShown = true
     }
@@ -400,6 +478,61 @@ struct ChatDetailView: View {
 
     // MARK: - Sending
 
+    /// Intelligence chosen under the message box. Like the model, it's this chat's from now
+    /// on, and new chats start with it.
+    private func chooseOptions(_ options: LLMGenerationOptions) {
+        viewModel.generationOptions = options
+
+        if let item, item.intelligence != options.intelligence.rawValue {
+            item.intelligence = options.intelligence.rawValue
+            try? modelContext.save()
+        }
+
+        if appSettings.generationOptions != options {
+            appSettings.generationOptions = options
+        }
+    }
+
+    /// A mode chosen under the message box. The chat keeps it (see `agentMode`), and new
+    /// chats start with it.
+    private func chooseMode(_ mode: AgentMode) {
+        viewModel.agentMode = mode
+
+        if appSettings.agentMode != mode {
+            appSettings.agentMode = mode
+        }
+    }
+
+    /// Saves what the chat shows now as its own, for whatever it doesn't have yet.
+    private func keepChoices(in chat: Item) {
+        if chat.modelID == nil {
+            chat.modelID = viewModel.selectedModel.id
+        }
+
+        if chat.intelligence == nil {
+            chat.intelligence = viewModel.generationOptions.intelligence.rawValue
+        }
+
+        if chat.agentMode == nil {
+            chat.agentMode = viewModel.agentMode.rawValue
+        }
+    }
+
+    /// A model chosen under the message box. It's this chat's from now on, or this project's
+    /// for its new chats, and new chats elsewhere start with it. Other chats keep theirs.
+    private func chooseModel(_ model: LLMModel) {
+        viewModel.selectedModel = model
+
+        if let item, item.modelID != model.id {
+            item.modelID = model.id
+            try? modelContext.save()
+        }
+
+        if appSettings.selectedModelID != model.id {
+            appSettings.selectModel(model)
+        }
+    }
+
     private func sendMessage() {
         let text = draft.text
         let attachments = draft.attachments
@@ -407,6 +540,8 @@ struct ChatDetailView: View {
         draft.attachments = []
 
         if let chat = ensureChat() {
+            // A new chat keeps the model, Intelligence and mode it started with.
+            keepChoices(in: chat)
             viewModel.configure(item: chat, modelContext: modelContext)
         }
 
@@ -425,12 +560,26 @@ struct ChatDetailView: View {
         focusRequest += 1
     }
 
-    private var contextUsage: ContextWindowUsage {
-        ContextWindowUsage(
-            usedTokens: ConversationHistory.estimatedTokens(
+    private var contextStatus: ContextStatus {
+        ContextStatus(breakdown: contextBreakdown, autoCompacts: appSettings.autoCompact)
+    }
+
+    /// What fills the context window: the conversation and what's being written, plus the
+    /// instructions and tools of the last request.
+    private var contextBreakdown: ContextBreakdown {
+        let contextLength = viewModel.selectedModel.workingContextLength
+        let inputBudget = ConversationHistory.inputBudget(
+            contextLength: contextLength,
+            maxResponseTokens: viewModel.generationOptions.maxTokens
+        )
+
+        return ContextBreakdown(
+            overhead: viewModel.requestOverhead,
+            messages: ConversationHistory.estimatedTokens(
                 in: ConversationHistory.activeMessages(in: viewModel.messages)
             ) + ConversationHistory.estimatedTokens(in: draft.text),
-            maxTokens: viewModel.selectedModel.workingContextLength
+            replyReserve: max(0, contextLength - inputBudget),
+            contextLength: contextLength
         )
     }
 

@@ -14,7 +14,7 @@ struct SidebarModeSwitch: View {
                 SidebarModeButton(
                     mode: option,
                     isSelected: option == mode,
-                    activity: option == mode ? nil : status(for: option).busyChat?.activity,
+                    activity: option == mode ? nil : status(for: option).activity,
                     action: { select(option) }
                 )
             }

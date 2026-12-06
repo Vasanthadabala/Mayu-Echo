@@ -53,9 +53,27 @@ extension View {
         )
     }
 
-    /// Centres content in the column shared by the conversation and the message box.
+    /// Centres content in the column shared by the conversation and the message box. It's
+    /// wider when the user chooses a wide conversation in Settings › Appearance.
     func mayuColumn(alignment: Alignment = .leading) -> some View {
-        frame(maxWidth: MayuMetrics.columnWidth, alignment: alignment)
+        modifier(MayuColumn(alignment: alignment))
+    }
+}
+
+/// Appearance choices that only change how things are drawn, so views read them directly.
+nonisolated enum AppearancePreferences {
+    static let wideConversationKey = "mayu.settings.wideConversation.v1"
+    static let showSuggestionsKey = "mayu.settings.showSuggestions.v1"
+    static let wideColumnWidth: CGFloat = 1_040
+}
+
+private struct MayuColumn: ViewModifier {
+    let alignment: Alignment
+    @AppStorage(AppearancePreferences.wideConversationKey, store: AppEnvironment.defaults) private var isWide = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: isWide ? AppearancePreferences.wideColumnWidth : MayuMetrics.columnWidth, alignment: alignment)
             .padding(.horizontal, MayuMetrics.columnPadding)
             .frame(maxWidth: .infinity)
     }

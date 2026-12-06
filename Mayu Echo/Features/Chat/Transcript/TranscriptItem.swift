@@ -31,6 +31,10 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
         var searches = 0
         var edited = Set<String>()
         var commands = 0
+        var pictures = 0
+        var webSearches = 0
+        var pages = 0
+        var helpers = 0
         var others = 0
 
         for step in steps {
@@ -50,6 +54,14 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
                 }
             case "run_terminal_command":
                 commands += 1
+            case ImageGeneration.toolName:
+                pictures += 1
+            case WebAccess.searchToolName:
+                webSearches += 1
+            case WebAccess.fetchToolName:
+                pages += 1
+            case SubAgents.toolName:
+                helpers += max(1, SubAgents.count(argumentsJSON: step.call.argumentsJSON))
             case AgentTodoList.toolName:
                 // The task list is already on screen.
                 break
@@ -81,6 +93,24 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
 
         if commands > 0 {
             parts.append("ran \(count(commands, "command"))")
+        }
+
+        if pictures > 0 {
+            parts.append("drew \(count(pictures, "picture"))")
+        }
+
+        switch webSearches {
+        case 0: break
+        case 1: parts.append("searched the web")
+        default: parts.append("searched the web \(webSearches) times")
+        }
+
+        if pages > 0 {
+            parts.append("opened \(count(pages, "page"))")
+        }
+
+        if helpers > 0 {
+            parts.append("ran \(count(helpers, "helper agent"))")
         }
 
         if others > 0 || parts.isEmpty {
@@ -149,11 +179,14 @@ nonisolated enum TranscriptItem: Identifiable, Equatable, Sendable {
     case activity(ActivityGroup)
     /// The result of a command the user ran with /terminal.
     case terminal(LLMMessage)
+    /// Pictures that were drawn: the result of a `generate_image` call.
+    case images(LLMMessage)
 
     var id: String {
         switch self {
         case .message(let message), .terminal(let message): return message.id.uuidString
         case .activity(let group): return group.id
+        case .images(let message): return "images-\(message.id.uuidString)"
         }
     }
 }
@@ -219,6 +252,13 @@ nonisolated enum TranscriptBuilder {
                     items[items.count - 1] = .activity(group)
                 } else {
                     items.append(.activity(ActivityGroup(id: "activity-\(message.id.uuidString)", steps: steps)))
+                }
+
+                // Pictures are shown under the steps that drew them, like a reply.
+                for step in steps where step.call.name == ImageGeneration.toolName {
+                    if let result = step.result, result.attachments?.contains(where: { $0.kind == .image }) == true {
+                        items.append(.images(result))
+                    }
                 }
             }
         }

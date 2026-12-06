@@ -183,11 +183,15 @@ struct SidebarActionRow: View {
     }
 }
 
+/// Opens Settings over the window.
 struct SidebarSettingsRow: View {
+    @Environment(\.showSettings) private var showSettings
     @State private var isHovered = false
 
     var body: some View {
-        SettingsLink {
+        Button {
+            showSettings()
+        } label: {
             SidebarRowLabel(title: "Settings", systemImage: "gearshape", keys: "⌘,", isHovered: isHovered)
         }
         .buttonStyle(SidebarRowStyle(isHovered: isHovered))

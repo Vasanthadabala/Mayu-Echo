@@ -153,6 +153,8 @@ private struct CurrentActivityRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .contentTransition(reduceMotion ? .identity : .opacity)
+
+            TurnProgressLabel()
         }
         .frame(height: 26)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: title)

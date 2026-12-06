@@ -18,6 +18,11 @@ struct TranscriptView: View {
 
     /// How close to the bottom still counts as being there.
     private static let bottomThreshold: CGFloat = 80
+    /// A marker after the last message. Scrolling to it, rather than to the bottom edge,
+    /// makes the lazy stack build the rows that are really there. Its guess at the height of
+    /// rows it hasn't built yet could otherwise land on an empty stretch, and the chat looked
+    /// blank until the user scrolled.
+    private static let bottomID = "transcript-bottom"
 
     var body: some View {
         let messages = viewModel.messages
@@ -79,15 +84,25 @@ struct TranscriptView: View {
                             if viewModel.liveCommand == nil || !isLast {
                                 TerminalResultView(message: message)
                             }
+
+                        case .images(let message):
+                            GeneratedImagesView(message: message)
+                                .equatable()
                         }
                     }
                     .padding(.top, index == 0 ? 0 : spacing(before: item, after: items[index - 1]))
                 }
+
+                Color.clear
+                    .frame(height: 1)
+                    .id(Self.bottomID)
             }
+            .scrollTargetLayout()
             .mayuColumn()
             .padding(.top, 20)
             .padding(.bottom, 28)
         }
+        .environment(\.turnProgress, isGenerating ? viewModel.turnProgress : nil)
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
@@ -106,7 +121,7 @@ struct TranscriptView: View {
         .onChange(of: lastUserMessageID) {
             // The user just sent something, so show it.
             isAtBottom = true
-            position.scrollTo(edge: .bottom)
+            scrollToBottom()
         }
         .overlay(alignment: .bottom) {
             // Fades text out, so it isn't cut off sharply above the message box.
@@ -124,6 +139,10 @@ struct TranscriptView: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: isAtBottom)
+    }
+
+    private func scrollToBottom() {
+        position.scrollTo(id: Self.bottomID, anchor: .bottom)
     }
 
     /// Messages that end with a row of buttons already have space below them, even when the
@@ -145,7 +164,7 @@ struct TranscriptView: View {
             isAtBottom = true
 
             withAnimation(.easeOut(duration: 0.2)) {
-                position.scrollTo(edge: .bottom)
+                scrollToBottom()
             }
         } label: {
             Label("Jump to latest", systemImage: "arrow.down")
@@ -177,7 +196,7 @@ struct TranscriptView: View {
         // counts while the agent is working. Otherwise it's the user opening something, and
         // scrolling would move what they just opened.
         if viewportChanged || (contentChanged && viewModel.isGenerating) {
-            position.scrollTo(edge: .bottom)
+            scrollToBottom()
         } else if !contentChanged, new.contentOffsetY < old.contentOffsetY - 1, new.distanceFromBottom > 1 {
             // The user scrolled up, even a little, with more below. Following would pull them
             // straight back. (Only the scroll position counts: insets changing also move the

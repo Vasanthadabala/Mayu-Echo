@@ -32,6 +32,24 @@ struct ModelNameTests {
         expectRealName(try systemPrompt())
     }
 
+    /// The date, how to answer well, the user's language, and how thorough to be.
+    @Test func plainChatsKnowHowToAnswer() throws {
+        let date = try #require(Calendar(identifier: .gregorian).date(
+            from: DateComponents(timeZone: .current, year: 2026, month: 12, day: 4, hour: 12)
+        ))
+        let medium = ProjectContextBuilder.chatSystemInstruction(intelligence: .medium, date: date)
+
+        #expect(medium.contains("Today is Friday, December 4, 2026."))
+        #expect(medium.contains("Never invent facts"))
+        #expect(medium.contains("Reply in the language the user writes in"))
+        #expect(!medium.contains("Keep answers short"))
+        #expect(ProjectContextBuilder.chatSystemInstruction(intelligence: .low, date: date)
+            .hasSuffix("Keep answers short and to the point."))
+        #expect(ProjectContextBuilder.chatSystemInstruction(intelligence: .max, date: date)
+            .contains("as thorough and careful as you can"))
+        #expect(try systemPrompt().contains("How to give a good answer"))
+    }
+
     @Test(arguments: [
         (AgentToolAccess.none, AgentMode.manual), (.readOnly, .ask), (.readOnly, .plan), (.full, .manual)
     ])

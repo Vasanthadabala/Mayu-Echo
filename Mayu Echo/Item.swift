@@ -18,6 +18,15 @@ final class Item {
     var projectPath: String?
     var parentProjectPath: String?
     var projectBookmarkData: Data?
+    /// The model this chat uses, or for a project, the one its new chats start with. Nil
+    /// follows the model chosen most recently.
+    var modelID: String?
+    /// This chat's Intelligence level, or for a project, the one its new chats start with.
+    /// Nil follows the one chosen most recently.
+    var intelligence: String?
+    /// This chat's mode, or for a project, the one its new chats start with. Nil follows the
+    /// one chosen most recently.
+    var agentMode: String?
     /// Only chats outside projects can be in a folder.
     var folder: ChatFolder?
     @Relationship(deleteRule: .cascade, inverse: \ChatMessageRecord.chat)

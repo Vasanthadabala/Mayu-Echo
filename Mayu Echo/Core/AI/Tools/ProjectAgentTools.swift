@@ -68,18 +68,23 @@ nonisolated enum ProjectAgentTools {
     /// The largest file the tools read or edit. Reads stop here, so a huge file (like a
     /// multi-gigabyte model) is never loaded just to be rejected.
     private static let maxReadableFileBytes = 8_000_000
+    /// Reading never loads a file into a reply whole, so it can open bigger ones, like a
+    /// bundled data catalog.
+    private static let maxReadOnlyFileBytes = 64_000_000
 
     // MARK: - Schemas
 
     private static let readFileSchema: [String: Any] = [
         "name": "read_file",
-        "description": "Read a file's text with line numbers. Path is relative to the project root. Large files are truncated, so use 'offset' and 'limit' to page through a big file (the result tells you the total line count and how to read the rest). Line numbers shown are 1-based and are NOT part of the file — never include them in str_replace arguments.",
+        "description": "Read a file's text with line numbers. Path is relative to the project root. Large files are truncated, so use 'offset' and 'limit' to page through a big file (the result tells you the total line count and how to read the rest). Line numbers shown are 1-based and are NOT part of the file — never include them in str_replace arguments. To read several files, call read_file once for each in the same reply: they all run in one step. A file with very long lines, like minified JSON, can't be paged by lines: for JSON you get an outline (its shape, keys, duplicates, and first entries), and 'char_offset' with 'char_count' reads the raw text by character position.",
         "parameters": [
             "type": "object",
             "properties": [
                 "path": ["type": "string", "description": "File path relative to the project root, e.g. Sources/App.swift"],
                 "offset": ["type": "integer", "description": "Optional 1-based line number to start reading from. Defaults to 1."],
-                "limit": ["type": "integer", "description": "Optional maximum number of lines to return. Defaults to \(defaultReadLineLimit)."]
+                "limit": ["type": "integer", "description": "Optional maximum number of lines to return. Defaults to \(defaultReadLineLimit)."],
+                "char_offset": ["type": "integer", "description": "Optional 0-based character position to read from, for files with very long lines. search_files shows the position of matches in such files."],
+                "char_count": ["type": "integer", "description": "Optional number of characters to read with char_offset. Defaults to \(LargeFileReading.defaultCharacterCount)."]
             ],
             "required": ["path"]
         ]
@@ -219,15 +224,19 @@ nonisolated enum ProjectAgentTools {
         }
     }
 
-    private static func schemas(for access: AgentToolAccess) -> [[String: Any]] {
+    /// The project's tools for this access, and drawing pictures if it's offered. Drawing
+    /// doesn't touch the project, so it's offered in every mode, and in chats without one.
+    private static func schemas(for access: AgentToolAccess, images: Bool, web: Bool, agents: Bool) -> [[String: Any]] {
         allSchemas.filter { schema in
             (schema["name"] as? String).map { isPermitted($0, access: access) } ?? false
-        }
+        } + (images ? [ImageGeneration.schema] : []) + (web ? WebAccess.schemas : [])
+            // Helpers only read the project, so any mode with tools can use them.
+            + (agents && access.allowsTools ? [SubAgents.schema] : [])
     }
 
     /// OpenAI-style function-calling schema (`{"type": "function", "function": {... "parameters": ...}}`).
-    static func toolSchemas(for access: AgentToolAccess) -> [[String: Any]] {
-        schemas(for: access).map { schema in
+    static func toolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [[String: Any]] {
+        schemas(for: access, images: images, web: web, agents: agents).map { schema in
             ["type": "function", "function": schema]
         }
     }
@@ -236,15 +245,15 @@ nonisolated enum ProjectAgentTools {
     ///
     /// Strict mode has to be turned off. Otherwise, the API uses it when it can, which makes
     /// every optional argument required.
-    static func responsesToolSchemas(for access: AgentToolAccess) -> [[String: Any]] {
-        schemas(for: access).map { schema in
+    static func responsesToolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [[String: Any]] {
+        schemas(for: access, images: images, web: web, agents: agents).map { schema in
             schema.merging(["type": "function", "strict": false]) { _, new in new }
         }
     }
 
     /// Anthropic-style tool schema (flat, `input_schema` instead of `parameters`).
-    static func anthropicToolSchemas(for access: AgentToolAccess) -> [[String: Any]] {
-        schemas(for: access).map { schema in
+    static func anthropicToolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [[String: Any]] {
+        schemas(for: access, images: images, web: web, agents: agents).map { schema in
             var converted = schema
             converted["input_schema"] = schema["parameters"]
             converted.removeValue(forKey: "parameters")
@@ -529,12 +538,32 @@ nonisolated enum ProjectAgentTools {
                 return "Error: '\(relativePath)' does not exist."
             }
 
-            guard let data = ProjectFileAccess.boundedData(atPath: resolvedPath, maxBytes: maxReadableFileBytes) else {
-                return "Error: '\(relativePath)' is too large to read (over 8MB), or can't be read."
+            guard let data = ProjectFileAccess.boundedData(atPath: resolvedPath, maxBytes: maxReadOnlyFileBytes) else {
+                return "Error: '\(relativePath)' is too large to read (over 64MB), or can't be read. Use search_files to look inside it."
             }
 
             guard let text = String(data: data, encoding: .utf8) else {
                 return "Error: '\(relativePath)' is not a text file."
+            }
+
+            // Minified files are one huge line, so lines are no use for paging.
+            if let charOffset = intArgument(arguments["char_offset"]) {
+                let count = min(intArgument(arguments["char_count"]) ?? LargeFileReading.defaultCharacterCount, maxToolResultCharacters)
+                return LargeFileReading.characterWindow(of: text, path: relativePath, offset: max(charOffset, 0), count: count)
+            }
+
+            if LargeFileReading.hasLongLines(text) {
+                if (relativePath as NSString).pathExtension.lowercased() == "json",
+                   let outline = LargeFileReading.jsonOutline(data, path: relativePath, characterLimit: maxToolResultCharacters) {
+                    return outline
+                }
+
+                return LargeFileReading.characterWindow(
+                    of: text,
+                    path: relativePath,
+                    offset: 0,
+                    count: LargeFileReading.defaultCharacterCount
+                ) + "\n(This file has very long lines, so it's shown by character position.)"
             }
 
             let lines = text.components(separatedBy: "\n")
@@ -631,6 +660,8 @@ nonisolated enum ProjectAgentTools {
     ]
 
     private static let maxFilesToScan = 4_000
+    /// Big data files are searched too. Most files are far smaller.
+    private static let maxSearchableFileBytes = 32_000_000
 
     private static func findFiles(arguments: [String: Any], context: ProjectAgentContext) -> String {
         let nameFilter = (arguments["name_contains"] as? String)?
@@ -721,7 +752,7 @@ nonisolated enum ProjectAgentTools {
                 }
 
                 // A NUL byte near the start means it's binary, even with a text-like extension.
-                guard let data = ProjectFileAccess.boundedData(atPath: fullPath, maxBytes: 1_000_000),
+                guard let data = ProjectFileAccess.boundedData(atPath: fullPath, maxBytes: maxSearchableFileBytes),
                       !data.prefix(8_192).contains(0),
                       let contents = String(data: data, encoding: .utf8) else {
                     continue
@@ -753,6 +784,29 @@ nonisolated enum ProjectAgentTools {
                     }
 
                     guard matched else {
+                        continue
+                    }
+
+                    // A minified file is one huge line: show each match with the text around it.
+                    if line.count > LargeFileReading.longLineLength {
+                        let snippets = LargeFileReading.matchSnippets(
+                            in: line,
+                            query: query,
+                            regex: regex,
+                            limit: matchCap - matchCount
+                        )
+
+                        for snippet in snippets {
+                            resultLines.append("\(displayPath):\(index + 1) (char_offset \(snippet.column)): \(snippet.snippet)")
+                        }
+
+                        matchCount += snippets.count
+                        fileHadMatch = fileHadMatch || !snippets.isEmpty
+
+                        if matchCount >= matchCap {
+                            break
+                        }
+
                         continue
                     }
 

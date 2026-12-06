@@ -63,7 +63,8 @@ nonisolated enum ConversationHistory {
     /// of making up what they show.
     static func replacingImages(in messages: [LLMMessage]) -> [LLMMessage] {
         messages.map { message in
-            guard let attachments = message.attachments, !attachments.isEmpty else {
+            // Pictures that were drawn are on tool results, and aren't sent anyway.
+            guard message.role == .user, let attachments = message.attachments, !attachments.isEmpty else {
                 return message
             }
 
@@ -218,7 +219,9 @@ nonisolated enum ConversationHistory {
             $0 + estimatedTokens(in: $1.name) + estimatedTokens(in: $1.argumentsJSON)
         }
 
-        let attachmentTokens = (message.attachments ?? []).reduce(0) { total, attachment in
+        // Only the user's attachments are sent. Pictures that were drawn stay in the chat.
+        let sentAttachments = message.role == .user ? message.attachments ?? [] : []
+        let attachmentTokens = sentAttachments.reduce(0) { total, attachment in
             total + (attachment.kind == .image ? tokensPerImage : attachment.data.count / charactersPerToken)
         }
 
@@ -246,8 +249,13 @@ nonisolated enum ConversationHistory {
         }
 
         // A model's thinking can only be sent back if nothing before it has changed. The chat
-        // only gets longer, so from here on, every request in this turn leaves it out.
-        var working = messages.map(\.withoutProviderReply)
+        // only gets longer, so from here on, every request in this turn leaves it out. Gemini's
+        // signatures on tool calls are kept, because it turns down calls without them.
+        var working = messages.map { message in
+            var message = message
+            message.providerReply = message.providerReply?.toolCallSignatures
+            return message
+        }
         let toolIndices = working.indices.filter { working[$0].role == .tool }
 
         for index in toolIndices.dropLast(recentResultsToKeep) {

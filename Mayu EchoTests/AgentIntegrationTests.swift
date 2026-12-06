@@ -137,6 +137,8 @@ final class ScriptedProvider: URLProtocol, @unchecked Sendable {
         case events([String])
         /// Never finishes, like a model that's still thinking.
         case hang
+        /// Sends these events, then loses the connection, as a network can while a model thinks.
+        case dropConnection([String])
     }
 
     static let host = "scripted.localhost"
@@ -215,6 +217,10 @@ final class ScriptedProvider: URLProtocol, @unchecked Sendable {
             }])])
         case .hang:
             sendHeaders(200)
+        case .dropConnection(let events):
+            sendHeaders(200)
+            client?.urlProtocol(self, didLoad: Data(events.map { "data: \($0)\n\n" }.joined().utf8))
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
         }
     }
 
@@ -340,6 +346,38 @@ struct AgentTests {
 
     private static func replace(_ old: String, _ new: String) -> (name: String, arguments: [String: Any]) {
         ("str_replace", ["path": "a.txt", "old_str": old, "new_str": new])
+    }
+
+    /// A long audit used to stop after 30 steps.
+    @Test func keepsGoingPastThirtySteps() async throws {
+        let count = 35
+        let files = Dictionary(uniqueKeysWithValues: (0..<count).map { ("f\($0).txt", "file \($0)") })
+        let session = try Session(files, mode: .ask, script:
+            (0..<count).map { .tools([("read_file", ["path": "f\($0).txt"])]) } + [.text("Read them all.")]
+        )
+        session.viewModel.send("Read every file")
+        try await session.finish()
+
+        #expect(session.lastReply == "Read them all.")
+        #expect(session.viewModel.notice == nil)
+        #expect(session.viewModel.turnError == nil)
+    }
+
+    @Test func stopsAnAgentThatKeepsAskingTheSameThing() async throws {
+        let session = try Session(["a.txt": "SECRET"], mode: .ask, script: [
+            .tools([("read_file", ["path": "a.txt"])]),
+            .tools([("read_file", ["path": "a.txt"])]),
+            .tools([("read_file", ["path": "a.txt"])]),
+            .text("Never reached.")
+        ])
+        session.viewModel.send("What's in a.txt?")
+        try await session.finish()
+
+        #expect(session.viewModel.notice?.contains("same request 3 times") == true)
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.lastReply != "Never reached.")
+        // No reply is left half-finished.
+        #expect(session.viewModel.messages.last?.role == .tool)
     }
 
     @Test func readsThenAnswers() async throws {
@@ -540,6 +578,141 @@ struct AgentTests {
         #expect(session.project.read("a.txt") == "one")
     }
 
+    private static func toolNames(inRequest index: Int) -> [String] {
+        let requests = ScriptedProvider.requests
+        let tools = requests.indices.contains(index) ? requests[index]["tools"] as? [[String: Any]] ?? [] : []
+        return tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+    }
+
+    @Test func helperAgentsWorkAtTheSameTimeAndReportBack() async throws {
+        let session = try Session(["a.txt": "LEAK"], mode: .ask, script: [
+            .tools([("run_agents", ["agents": [
+                ["title": "Memory", "task": "Look for leaks in a.txt"],
+                ["title": "CPU", "task": "Look for CPU use in a.txt"]
+            ]])]),
+            // Both helpers get the same reply, since they ask in either order.
+            .text("Found a leak in a.txt"),
+            .text("Found a leak in a.txt"),
+            .text("Both found a leak in a.txt.")
+        ])
+        session.viewModel.send("Audit the project")
+        try await session.finish()
+
+        #expect(session.lastReply == "Both found a leak in a.txt.")
+        #expect(session.viewModel.turnError == nil)
+        #expect(ScriptedProvider.requests.count == 4)
+        #expect(Self.toolNames(inRequest: 0).contains("run_agents"))
+
+        // Each helper starts fresh, can only read, and can't start helpers of its own.
+        for index in [1, 2] {
+            let messages = ScriptedProvider.messages(inRequest: index)
+            #expect((messages.first?["content"] as? String)?.contains("You are a helper agent") == true)
+            #expect(messages.count == 2)
+            let tools = Self.toolNames(inRequest: index)
+            #expect(tools.contains("read_file") && !tools.contains("str_replace") && !tools.contains("run_agents"))
+        }
+
+        // The agent got both reports, and the Tasks panel lists both helpers.
+        let result = ScriptedProvider.messages(inRequest: 3).last?["content"] as? String ?? ""
+        #expect(result.contains("## Agent 1: Memory — done"))
+        #expect(result.contains("## Agent 2: CPU — done"))
+        #expect(result.contains("Found a leak in a.txt"))
+        #expect(session.viewModel.subAgents.isEmpty)
+
+        let helpers = ChatTasks.finishedTasks(in: session.viewModel.messages)
+        #expect(helpers.map(\.title) == ["Memory", "CPU"])
+        #expect(helpers.allSatisfy { $0.kind == .agent && $0.status == .succeeded })
+        #expect(session.viewModel.messages.contains { $0.toolCalls?.first.map { ToolCallSummary(call: $0).title } == "Ran 2 helper agents" })
+    }
+
+    @Test func helperAgentsCanOnlyRead() async throws {
+        let session = try Session(["a.txt": "LEAK"], mode: .auto, script: [
+            .tools([("run_agents", ["agents": [["title": "Reader", "task": "Read a.txt and fix it"]]])]),
+            .tools([Self.replace("LEAK", "FIXED"), ("read_file", ["path": "a.txt"])]),
+            .text("a.txt says LEAK. I couldn't change it."),
+            .text("Done.")
+        ])
+        session.viewModel.send("Check a.txt")
+        try await session.finish()
+
+        #expect(session.project.read("a.txt") == "LEAK")
+        #expect(session.lastReply == "Done.")
+
+        let results = ScriptedProvider.messages(inRequest: 2).compactMap { $0["content"] as? String }.joined()
+        #expect(results.contains("read-only"))
+        #expect(results.contains("LEAK"))
+    }
+
+    /// A reply that says what it'll do next but calls no tool used to end the turn there,
+    /// with the job half done.
+    @Test func keepsGoingAfterAReplyThatStopsShort() async throws {
+        let session = try Session(["a.txt": "SECRET"], mode: .ask, script: [
+            .text("The file is big. Let me read it:"),
+            .tools([("read_file", ["path": "a.txt"])]),
+            .text("It says SECRET.")
+        ])
+        session.viewModel.send("What's in a.txt?")
+        try await session.finish()
+
+        #expect(session.lastReply == "It says SECRET.")
+        #expect(session.viewModel.turnError == nil)
+        #expect(ScriptedProvider.requests.count == 3)
+
+        // The agent was told why it's asked again. The chat doesn't show that.
+        let nudge = ScriptedProvider.messages(inRequest: 1).last?["content"] as? String
+        #expect(nudge?.contains("didn’t call a tool") == true)
+        #expect(!session.viewModel.messages.contains { $0.content.contains("didn’t call a tool") })
+        #expect(session.viewModel.messages.contains { $0.content == "The file is big. Let me read it:" })
+    }
+
+    @Test func stopsAskingAModelThatKeepsStoppingShort() async throws {
+        let session = try Session(["a.txt": "one"], mode: .ask, script: Array(
+            repeating: .text("Let me check the file:"),
+            count: UnfinishedReply.maximumNudges + 1
+        ))
+        session.viewModel.send("Check a.txt")
+        try await session.finish()
+
+        #expect(ScriptedProvider.requests.count == UnfinishedReply.maximumNudges + 1)
+        #expect(session.viewModel.turnError == nil)
+    }
+
+    /// A chat that nearly fills the context window is summarized before the next reply,
+    /// like Claude does, instead of losing its oldest messages.
+    @Test func fullChatsAreSummarizedBeforeTheNextReply() async throws {
+        let session = try Session(script: [
+            .text("First answer"),
+            .text("SUMMARY OF EARLIER"),
+            .text("Second answer")
+        ])
+        var small = session.config.asLLMModel
+        small.contextLength = 4_096
+        session.viewModel.selectedModel = small
+
+        session.viewModel.send("Remember this: " + String(repeating: "filler ", count: 1_500))
+        try await session.finish()
+        #expect(!session.viewModel.messages.contains(where: ConversationHistory.isSummary))
+
+        session.viewModel.send("Next question")
+        try await session.finish()
+
+        let messages = session.viewModel.messages
+        #expect(messages.map(\.role) == [.user, .assistant, .system, .user, .assistant])
+        #expect(ConversationHistory.isSummary(messages[2]))
+        #expect(messages[2].content == "SUMMARY OF EARLIER")
+        #expect(messages[3].content == "Next question")
+        #expect(session.lastReply == "Second answer")
+        #expect(session.viewModel.turnError == nil)
+
+        // The reply was asked for with the summary, not the long message.
+        let reply = ScriptedProvider.messages(inRequest: 2).compactMap { $0["content"] as? String }.joined()
+        #expect(reply.contains("SUMMARY OF EARLIER"))
+        #expect(!reply.contains("filler filler"))
+
+        // It stays in place after a relaunch.
+        #expect(try session.reloadedMessages() == messages)
+    }
+
     @Test func queuedMessagesAreSentInOrder() async throws {
         let session = try Session(script: [.text("First."), .text("Second."), .text("Third.")])
         session.viewModel.send("1")
@@ -591,6 +764,43 @@ struct AgentTests {
         #expect(session.lastReply == "Recovered.")
         // The retry kept the work that had already been done.
         #expect(ScriptedProvider.messages(inRequest: 2).contains { $0["role"] as? String == "tool" })
+    }
+
+    /// "The network connection was lost" used to end the turn. Now the step is tried again,
+    /// and what arrived before the drop is replaced.
+    @Test func triesAgainWhenTheConnectionDrops() async throws {
+        let session = try Session(["a.txt": "one"], mode: .ask, script: [
+            .tools([("read_file", ["path": "a.txt"])]),
+            .dropConnection([ScriptedProvider.delta(["content": "Half an ans"])]),
+            .text("It says one.")
+        ])
+        session.viewModel.send("Read it")
+        try await session.finish()
+
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.lastReply == "It says one.")
+        #expect(!session.viewModel.messages.contains { $0.content.contains("Half an ans") })
+        #expect(session.viewModel.notice == nil)
+        // The step after the tool was sent again with the same work.
+        #expect(ScriptedProvider.requests.count == 3)
+        #expect(ScriptedProvider.messages(inRequest: 2).contains { $0["role"] as? String == "tool" })
+    }
+
+    @Test func showsGeminisThinkingSeparately() async throws {
+        let thought: [String: Any] = ["google": ["thought": true]]
+        let session = try Session(script: [
+            .events([
+                ScriptedProvider.delta(["content": "**Counting**\n\nFirst idea.", "extra_content": thought]),
+                ScriptedProvider.delta(["content": "**Checking**\n\nSecond idea.", "extra_content": thought]),
+                ScriptedProvider.delta(["content": "43"])
+            ])
+        ])
+        session.viewModel.send("How many?")
+        try await session.finish()
+
+        let reply = try #require(session.viewModel.messages.last)
+        #expect(reply.content == "43")
+        #expect(reply.reasoning == "**Counting**\n\nFirst idea.\n\n**Checking**\n\nSecond idea.")
     }
 
     @Test func errorsPartwayThroughAndEmptyRepliesAreReported() async throws {
@@ -788,7 +998,7 @@ struct AgentTests {
             ["a.txt": "CONTENT"], mode: .ask, format: .anthropicCompatible, modelInfo: Self.claudeInfo,
             script: [Self.claudeToolReply("one"), Self.claudeToolReply("two"), Self.claudeText("Done."), Self.claudeText("Hi.")]
         )
-        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.generationOptions.applyIntelligencePreset(.max)
         session.viewModel.send("Read a.txt twice")
         try await session.finish()
         #expect(session.lastReply == "Done.")
@@ -855,7 +1065,7 @@ struct AgentTests {
             .text("One."),
             .text("Two.")
         ])
-        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.generationOptions.applyIntelligencePreset(.max)
         session.viewModel.send("Hello")
         try await session.finish()
         #expect(session.lastReply == "One.")
@@ -872,13 +1082,13 @@ struct AgentTests {
 
     @Test func commitMessagesLeaveRoomForThinking() async throws {
         let session = try Session(script: [.text("Add login")])
-        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.generationOptions.applyIntelligencePreset(.max)
         _ = try await session.viewModel.generateCommitMessage(for: "+login")
 
         let request = try #require(ScriptedProvider.requests.first)
         #expect(request["reasoning_effort"] as? String == "low")
         #expect(request["max_tokens"] as? Int == 8_192)
-        #expect(session.viewModel.generationOptions.intelligence == .extraHigh)
+        #expect(session.viewModel.generationOptions.intelligence == .max)
     }
 
     // MARK: Responses API
@@ -947,7 +1157,7 @@ struct AgentTests {
             Self.toolsNeedResponses, Self.responsesToolReply("one"), Self.responsesToolReply("two"),
             Self.responsesText("Done."), Self.responsesText("Hi.")
         ])
-        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.generationOptions.applyIntelligencePreset(.max)
         session.viewModel.send("Read a.txt twice")
         try await session.finish()
         #expect(session.lastReply == "Done.")
@@ -1032,7 +1242,7 @@ struct AgentTests {
             .error(400, ResponsesErrors.unverifiedThinking),
             Self.responsesText("Done.")
         ])
-        session.viewModel.generationOptions.applyIntelligencePreset(.extraHigh)
+        session.viewModel.generationOptions.applyIntelligencePreset(.max)
         session.viewModel.send("Read a.txt")
         try await session.finish()
         #expect(session.lastReply == "Done.")
@@ -1132,6 +1342,57 @@ struct AgentTests {
         #expect(!firstSession.isGenerating)
     }
 
+    /// Opening another chat, a blank page, or the other side of the sidebar while a reply is
+    /// being written doesn't stop it. Only Stop does.
+    @Test func aReplyKeepsGoingWhileOtherChatsAreOpen() async throws {
+        let first = try Session(script: [.hang])
+        let context = first.container.mainContext
+        let busy = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let other = Item(timestamp: Date(), title: "Other", parentProjectPath: busy.parentProjectPath)
+        context.insert(other)
+        try context.save()
+
+        let sessions = WindowSessions()
+        let busySession = sessions.session(for: busy, in: .code)
+        busySession.viewModel.configure(item: busy, modelContext: context)
+        busySession.viewModel.selectedModel = first.config.asLLMModel
+        busySession.viewModel.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+
+        let otherSession = sessions.session(for: other, in: .code)
+        #expect(otherSession !== busySession)
+        otherSession.viewModel.configure(item: other, modelContext: context)
+        _ = sessions.session(for: nil, in: .code)
+        _ = sessions.session(for: nil, in: .chat)
+        // Long enough for idle sessions to be dropped.
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(busySession.viewModel.isGenerating, "Opening another chat stopped the reply")
+        #expect(busySession.viewModel.turnError == nil)
+        #expect(sessions.status(for: .code).activity(for: busy) == .working)
+        #expect(sessions.session(for: busy, in: .code) === busySession, "Coming back started over")
+
+        busySession.viewModel.cancel()
+        #expect(!busySession.viewModel.isGenerating)
+        #expect(sessions.status(for: .code).busyChats.isEmpty)
+    }
+
+    /// Sending on a blank page makes a chat, and the page's session carries on as that chat's.
+    @Test func aBlankPageSessionBecomesItsChats() throws {
+        let container = try ModelContainer(
+            for: Item.self, ChatMessageRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let sessions = WindowSessions()
+        let blank = sessions.session(for: nil, in: .chat)
+        let chat = Item(timestamp: Date(), title: "New chat 1")
+        container.mainContext.insert(chat)
+        blank.viewModel.configure(item: chat, modelContext: container.mainContext)
+
+        #expect(sessions.session(for: chat, in: .chat) === blank)
+        #expect(sessions.session(for: nil, in: .chat) !== blank)
+    }
+
     @Test func onlyOneSessionUsesALocalModelAtATime() async throws {
         let use = LocalModelUse()
         let (chat, code) = (UUID(), UUID())
@@ -1157,7 +1418,7 @@ struct AgentTests {
         _ = await use.begin(UUID(), for: UUID())
         let router = LocalAIEngineRouter(localModelUse: use)
 
-        for model in [LLMModel.qwen25Coder7BInstruct4Bit, .llamaCppLlama32] {
+        for model in [LLMModel.qwen35_9B4Bit, .llamaCppQwen3_4B] {
             let events = await router.streamChat(
                 messages: [LLMMessage(role: .user, content: "Hi")],
                 model: model, options: LLMGenerationOptions(), toolAccess: .none

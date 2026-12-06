@@ -71,6 +71,8 @@ struct ChatInputTextView: NSViewRepresentable {
             return
         }
 
+        // Each chat has its own draft, so typing must go to the one on screen now.
+        context.coordinator.follow(text: $text, height: $height)
         textView.onSubmit = onSubmit
         textView.onKey = onKey
         textView.onPaste = onPaste
@@ -99,6 +101,11 @@ struct ChatInputTextView: NSViewRepresentable {
         var handledFocusRequest = 0
 
         init(text: Binding<String>, height: Binding<CGFloat>) {
+            _text = text
+            _height = height
+        }
+
+        func follow(text: Binding<String>, height: Binding<CGFloat>) {
             _text = text
             _height = height
         }

@@ -16,6 +16,9 @@ enum WindowCommand {
     case stop
     case toggleChanges
     case toggleFiles
+    case toggleDetails
+    case toggleTerminal
+    case showSettings
 }
 
 /// Sends menu commands to the window in front. Each window has its own, so ⌘N makes one chat
@@ -109,6 +112,12 @@ struct MayuCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        // Settings opens over the window, so there's no Settings window.
+        CommandGroup(replacing: .appSettings) {
+            button("Settings…", .showSettings)
+                .keyboardShortcut(",")
+        }
+
         CommandGroup(replacing: .newItem) {
             button("New Chat", .newChat)
                 .keyboardShortcut("n")
@@ -154,6 +163,10 @@ struct MayuCommands: Commands {
                 .keyboardShortcut("g", modifiers: [.command, .shift])
             button("Browse Files", .toggleFiles)
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+            button("Show Terminal", .toggleTerminal)
+                .keyboardShortcut("j")
+            button("Show Details", .toggleDetails)
+                .keyboardShortcut("i", modifiers: [.command, .option])
 
             Divider()
 
@@ -164,8 +177,8 @@ struct MayuCommands: Commands {
 
     private func button(_ title: String, _ command: WindowCommand) -> some View {
         Button(title) {
-            // With every window closed, ⌘N should still do something.
-            if !WindowCommandCenter.send(command), command == .newChat {
+            // With every window closed, ⌘N and ⌘, should still do something.
+            if !WindowCommandCenter.send(command), command == .newChat || command == .showSettings {
                 openWindow(id: Self.mainWindowID)
             }
         }

@@ -50,19 +50,43 @@ nonisolated enum AgentTodoList {
 
     /// The current list for a conversation, or an empty array if the agent hasn't made one.
     static func latest(in messages: [LLMMessage]) -> [AgentTodo] {
-        for message in messages.reversed() {
+        for (index, message) in messages.enumerated().reversed() {
             guard let calls = message.toolCalls else {
                 continue
             }
 
             for call in calls.reversed() where call.name == toolName {
                 if let todos = parse(argumentsJSON: call.argumentsJSON) {
-                    return todos
+                    return hasAnswer(after: index, in: messages) ? finishingLastStep(todos) : todos
                 }
             }
         }
 
         return []
+    }
+
+    /// Whether the agent replied in words after the list's last update. Writing the answer is
+    /// the last step, but models rarely spend another call ticking it off first.
+    private static func hasAnswer(after index: Int, in messages: [LLMMessage]) -> Bool {
+        messages[(index + 1)...].contains { message in
+            message.role == .assistant
+                && (message.toolCalls ?? []).isEmpty
+                && !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    /// Marks the one step that's left as done. With more left, the agent stopped early, so
+    /// they're shown as they are.
+    static func finishingLastStep(_ todos: [AgentTodo]) -> [AgentTodo] {
+        let unfinished = todos.filter { $0.status != .completed }
+
+        guard unfinished.count == 1, let last = unfinished.first else {
+            return todos
+        }
+
+        return todos.map { todo in
+            todo.id == last.id ? AgentTodo(id: todo.id, content: todo.content, status: .completed) : todo
+        }
     }
 
     /// The text sent back to the model after it updates the list.

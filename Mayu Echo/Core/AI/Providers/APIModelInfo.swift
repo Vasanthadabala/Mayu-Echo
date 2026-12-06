@@ -8,12 +8,17 @@ nonisolated struct APIModelInfo: Equatable, Sendable {
     var maximumReply: Int?
     /// Nil if the provider doesn't say. Empty if you can't change how hard the model thinks.
     var efforts: [ReasoningEffort]?
-    /// Whether Claude can decide for itself how much to think. Some models only think if
+    /// Whether an Anthropic model can decide for itself how much to think. Some models only think if
     /// this is turned on.
     var supportsAdaptiveThinking = false
 
     /// The request for a model's details. Nil if its provider doesn't offer them.
     static func request(for config: APIProviderConfig, apiKey: String) -> URLRequest? {
+        // Its OpenAI-compatible endpoint doesn't describe models, but the Gemini API does.
+        if config.service == .gemini {
+            return GoogleAI.geminiModelInfoRequest(modelID: config.modelID, apiKey: apiKey)
+        }
+
         var allowed = CharacterSet.urlPathAllowed
         let path: String
 
@@ -54,6 +59,10 @@ nonisolated struct APIModelInfo: Equatable, Sendable {
     static func parse(_ data: Data, for config: APIProviderConfig) -> APIModelInfo? {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
+        }
+
+        if config.service == .gemini {
+            return GoogleAI.geminiModelInfo(json)
         }
 
         if config.isOpenRouter {

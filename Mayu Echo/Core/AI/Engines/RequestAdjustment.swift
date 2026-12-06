@@ -23,6 +23,9 @@ nonisolated enum RequestAdjustment: Hashable, Sendable {
     case omitThinkingSummary
     /// The model can't encrypt its thinking. Only used by the Responses API.
     case omitEncryptedThinking
+    /// Gemini's own thinking settings, which stream its thinking, aren't accepted, so the
+    /// usual `reasoning_effort` is sent instead.
+    case plainGeminiThinking
 
     /// The change most likely to fix an error, or nil if none applies.
     static func suggested(

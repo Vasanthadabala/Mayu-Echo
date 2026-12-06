@@ -11,6 +11,12 @@ nonisolated struct PromptInstructions: Sendable {
     var userRules = ""
     /// Branch, changed files, and recent commits, if the user wants them included.
     var gitSummary: String?
+    /// Whether the model can draw pictures with `generate_image`.
+    var canGenerateImages = false
+    /// Whether the model can search the web and open pages.
+    var canBrowseWeb = false
+    /// Whether the model can run helper agents.
+    var canRunAgents = false
 
     /// What to call a model when telling it who it is.
     ///
@@ -46,6 +52,18 @@ nonisolated struct PromptInstructions: Sendable {
 
         if let gitSummary {
             section += "\n\n# Git status (when this request started)\n\(gitSummary)"
+        }
+
+        if canGenerateImages {
+            section += ImageGeneration.instructions
+        }
+
+        if canBrowseWeb {
+            section += WebAccess.instructions
+        }
+
+        if canRunAgents {
+            section += SubAgents.instructions
         }
 
         return section
@@ -139,7 +157,9 @@ nonisolated struct ProjectContextBuilder {
             Use your tools instead of guessing:
             - search_files searches the text of every file at once. It's the fastest way to find something.
             - find_files lists file paths, list_directory lists one folder, and read_file reads a file. The line numbers it shows aren't part of the file.
-            - update_todos keeps a task list the user can see. Use it when the research has three or more steps.
+            - update_todos keeps a task list the user can see. Use it when the research has three or more steps, and mark each step completed as soon as it's done, before starting the next.
+
+            Work in as few steps as you can: each step is a round trip to the model, which is the slow part, while the tools themselves are instant. Call several tools in the same reply whenever they don't depend on each other, and they all run in that one step. For example, read the 5 to 10 files you need together, or run several searches at once, instead of one per step. For a whole-project review, start with a few search_files patterns to find what matters, then read those files in batches.
 
             Investigate before you answer instead of asking the user to narrow things down. Cite exact `path:line` references. Use the project file tree below to orient yourself.
             \(languageInstruction)
@@ -163,6 +183,8 @@ nonisolated struct ProjectContextBuilder {
             - edit_file(path, content): replace a file's ENTIRE contents. Use only to create a new file or when rewriting most of a file.
             - run_terminal_command(command, timeout_seconds?): run a shell command in the project root. It can't answer prompts, and it's stopped when the time limit is reached. Don't start servers or watchers that never exit.
             - update_todos(todos): keep a task list the user can see. Use it for work with three or more steps. Send the full list each time, keep one item in_progress, and mark items completed as you finish them.
+
+            Work in as few steps as you can: each step is a round trip to the model, which is the slow part, while the tools themselves are instant. Call several tools in the same reply whenever they don't depend on each other, and they all run in that one step. For example, read the 5 to 10 files you need together, or run several searches at once, instead of one per step. For a whole-project review, start with a few search_files patterns to find what matters, then read those files in batches.
 
             You are an autonomous agent. When the user asks you to scan/review/audit the project, find bugs, or locate/understand something, DO THE INVESTIGATION YOURSELF — do NOT ask them to narrow the scope or pick a focus first. Use find_files and search_files to sweep the codebase, read_file the relevant files, and then report concrete findings with exact `path:line` references. Only ask a clarifying question if the request is genuinely ambiguous after you have already looked.
 
@@ -248,10 +270,10 @@ nonisolated struct ProjectContextBuilder {
             instructions: instructions
         )
 
-        // Plain (non-project) chat: still send a minimal base system prompt so the model has
-        // a stable identity and, importantly, replies in the user's language. Without it,
-        // some models (e.g. Chinese-first models like Hunyuan) default to their own language
-        // for self-referential questions.
+        // Plain (non-project) chat: still send a system prompt, so the model knows how to give
+        // a good answer and replies in the user's language. Without it, some models (e.g.
+        // Chinese-first models like Hunyuan) default to their own language for
+        // self-referential questions.
         // If the user turned off project context, the agent still has its tools, so it still
         // needs to know about Ask and Plan mode.
         let modeInstruction = instructions.toolAccess.allowsTools
@@ -260,7 +282,9 @@ nonisolated struct ProjectContextBuilder {
 
         return [systemMessage ?? LLMMessage(
             role: .system,
-            content: baseSystemInstruction + modeInstruction + instructions.promptSection
+            content: chatSystemInstruction(intelligence: intelligence, canBrowseWeb: instructions.canBrowseWeb)
+                + modeInstruction
+                + instructions.promptSection
         )] + conversation
     }
 
@@ -274,12 +298,41 @@ nonisolated struct ProjectContextBuilder {
         """
     }
 
-    /// Role + language directive sent when there is no project context. Kept short so it
-    /// barely costs tokens. `PromptInstructions.modelSection` tells the model its name.
-    static let baseSystemInstruction = """
-    You are a helpful AI assistant in the Mayu Echo app.
-    Always reply in the same language the user writes in — if the user writes in English, respond in English. Only switch languages if the user does.
-    """
+    /// The system prompt for a chat that isn't in a project: how to give a good answer.
+    ///
+    /// It's sent with every request, and a model on this Mac reads a few hundred tokens a
+    /// second, so each line has to earn its place. `PromptInstructions.modelSection` tells the
+    /// model its name.
+    static func chatSystemInstruction(
+        intelligence: LLMGenerationOptions.Intelligence,
+        date: Date = Date(),
+        canBrowseWeb: Bool = false
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEEE, MMMM d, yyyy"
+
+        let effort = switch intelligence {
+        case .low: "\nKeep answers short and to the point."
+        case .medium: ""
+        case .high: "\nBe thorough: check your answer and cover the cases that matter."
+        case .max: "\nBe as thorough and careful as you can: check your reasoning and cover edge cases."
+        }
+
+        return """
+        You are a helpful assistant in Mayu Echo, an app on the user's Mac. Today is \(formatter.string(from: date)).
+
+        How to give a good answer:
+        - Lead with the answer, then the details that matter. Fit the length to the question: a sentence or two for a simple one, more structure and depth for a complex one.
+        - Be accurate. If you aren't sure, say so instead of guessing. Never invent facts, numbers, quotes, links, or APIs.
+        - \(canBrowseWeb ? "You can search the web and open pages. Use them for anything recent or that you aren't sure of, and link the pages you used." : "You can't browse the web, and your knowledge stops at your training, so say when something may have changed since.") When the user includes a web page or file, use what it says.
+        - For code, write complete code that works as is, in fenced blocks that name the language. Prefer current, standard APIs, and point out anything the user has to fill in.
+        - For math and logic, work step by step, then state the result clearly.
+        - If a request is unclear, go with the most likely meaning and say what you assumed. Ask a question only when you can't continue without the answer.
+        - Use Markdown where it helps: short paragraphs, lists for steps or options, tables for comparisons. No headings in short answers, and no filler such as "Great question".
+        - Reply in the language the user writes in. Only switch if they do.\(effort)
+        """
+    }
 
     /// One-line language directive folded into the project system prompt.
     private static let languageInstruction =
@@ -405,7 +458,7 @@ nonisolated struct ProjectContextBuilder {
                 maximumDepth: 7,
                 maximumItems: 520
             )
-        case .extraHigh:
+        case .max:
             return ProjectContextProfile(
                 maximumDepth: 9,
                 maximumItems: 1_000
@@ -455,7 +508,7 @@ nonisolated struct ProjectContextBuilder {
             return "Use balanced detail and keep the response practical."
         case .high:
             return "Use more project context, be more careful, and include implementation details when useful."
-        case .extraHigh:
+        case .max:
             return "Use the largest available project context, reason carefully about code changes, and prefer complete implementation guidance."
         }
     }

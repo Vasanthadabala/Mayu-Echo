@@ -6,6 +6,9 @@ import Synchronization
 actor LlamaCppEngine: LLMEngine {
     private var llm: LLM?
     private var loadedModelID: String?
+    /// The context size chosen in Settings when the model was loaded. llama.cpp sets aside
+    /// memory for the whole context then, so a new choice needs the model loaded again.
+    private var loadedContextChoice: Int?
     /// Whether a reply has run on `llm`, so its KV cache holds that reply's tokens.
     private var llmHasReplied = false
     private var generationTask: Task<Void, Never>?
@@ -123,7 +126,9 @@ actor LlamaCppEngine: LLMEngine {
 
     /// Only call when no reply is running (see `waitForIdle`).
     private func loadModel(_ model: LLMModel) throws {
-        if isLoaded(model) {
+        let contextChoice = LocalContextSize.chosen
+
+        if isLoaded(model), loadedContextChoice == contextChoice {
             return
         }
 
@@ -142,10 +147,17 @@ actor LlamaCppEngine: LLMEngine {
             releaseModel()
 
             // Model loading is heavy and synchronous (mmap + metadata); confine it to the actor.
+            let contextLength = clampedContextLength(for: resolved)
+
             guard let instance = LLM(
                 from: URL(fileURLWithPath: localPath),
-                maxTokenCount: Int32(clampedContextLength(for: resolved))
+                maxTokenCount: Int32(contextLength)
             ) else {
+                // A size chosen by hand may be more than memory can hold.
+                if contextChoice != nil, resolved.memory?.fits(contextLength: contextLength, physicalMemory: ProcessInfo.processInfo.physicalMemory) == false {
+                    throw LLMEngineError.contextTooLarge(model.displayName, LocalContextSize.label(contextLength))
+                }
+
                 throw LLMEngineError.invalidModelDirectory(localPath)
             }
 
@@ -159,6 +171,7 @@ actor LlamaCppEngine: LLMEngine {
 
         llm = instance
         loadedModelID = model.id
+        loadedContextChoice = contextChoice
         llmHasReplied = false
     }
 
@@ -212,8 +225,10 @@ actor LlamaCppEngine: LLMEngine {
 
             // llama.cpp (via this wrapper) has no native tool API, so when tools are enabled
             // we inject a textual tool protocol and parse the reply for a tool call.
-            let effectiveMessages = toolAccess.allowsTools
-                ? LocalToolProtocol.prepare(messages, access: toolAccess)
+            // The project's tools, or just drawing pictures in a chat without a project.
+            let offersTools = toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb
+            let effectiveMessages = offersTools
+                ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb)
                 : messages
             // All of them: a /compact summary arrives as a second system message.
             let systemMessages = effectiveMessages.filter { $0.role == .system }.map(\.content)
@@ -278,7 +293,7 @@ actor LlamaCppEngine: LLMEngine {
 
                             // In tool mode, the filter holds back anything that might be a tool
                             // call so the raw block never flashes into the chat.
-                            let visible = toolAccess.allowsTools ? filterBox.filter.consume(delta) : delta
+                            let visible = offersTools ? filterBox.filter.consume(delta) : delta
 
                             if !visible.isEmpty {
                                 continuation.yield(.token(visible))
@@ -294,7 +309,7 @@ actor LlamaCppEngine: LLMEngine {
                 stopFlag.raise()
             }
 
-            if toolAccess.allowsTools {
+            if offersTools {
                 continuation.finishToolAwareStream(&filterBox.filter)
             }
 

@@ -90,7 +90,7 @@ struct OpenProjectView: View {
     }
 }
 
-/// Shown above the message box in a new chat.
+/// The greeting above the message box in a new chat.
 struct ChatGreeting: View {
     let projectName: String?
     var placePicker: PlacePicker?
@@ -98,34 +98,82 @@ struct ChatGreeting: View {
     let isModelReady: Bool
     let openModels: () -> Void
 
-    var body: some View {
-        VStack(spacing: 18) {
-            EchoMark(size: 46)
+    /// The project is named by the picker under the title, so the title doesn't repeat it.
+    private var title: String {
+        projectName == nil ? Self.greeting(at: Date(), name: Self.firstName) : "What should we build?"
+    }
 
-            Text(projectName.map { "What should we build in \($0)?" } ?? "What’s on your mind?")
-                .font(.mayuDisplay)
-                .tracking(-0.4)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 14) {
+                EchoMark(size: 36)
+                    .accessibilityHidden(true)
+
+                Text(title)
+                    .font(.mayuDisplay)
+                    .tracking(-0.4)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
 
             if let placePicker {
                 PlaceMenu(picker: placePicker)
             }
 
             if !isModelReady {
-                HStack(spacing: 12) {
-                    Text("To start chatting, download a model or connect to one.")
-                        .font(.mayuLabel)
-                        .foregroundStyle(Color.mayuSecondary)
-
-                    Button("Set Up a Model", action: openModels)
-                        .buttonStyle(.mayuPrimary)
-                }
-                .padding(.top, 2)
+                SetUpModelPill(action: openModels)
             }
         }
         .mayuColumn(alignment: .center)
-        .padding(.bottom, 26)
+        .padding(.bottom, 28)
+    }
+
+    /// The first name on the Mac's account, which never leaves it.
+    private static let firstName: String? = {
+        let name = NSFullUserName().split(separator: " ").first.map(String.init) ?? ""
+        return name.isEmpty ? nil : name
+    }()
+
+    static func greeting(at date: Date, name: String?, calendar: Calendar = .current) -> String {
+        let hour = calendar.component(.hour, from: date)
+        let greeting = switch hour {
+        case 5..<12: "Good morning"
+        case 12..<17: "Good afternoon"
+        case 17..<22: "Good evening"
+        default: "Working late"
+        }
+
+        return name.map { "\(greeting), \($0)" } ?? greeting
+    }
+}
+
+/// A quiet way into Models when there's nothing to chat with yet.
+private struct SetUpModelPill: View {
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text("Set up a model to start chatting")
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .offset(x: isHovered ? 2 : 0)
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(isHovered ? Color.primary : Color.mayuSecondary)
+            .padding(.horizontal, 15)
+            .frame(height: 32)
+            .background(isHovered ? Color.mayuFillStrong : Color.mayuFill, in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.15), value: isHovered)
+        .help("Download a model to run on this Mac, or connect to an API")
     }
 }
 
@@ -181,7 +229,45 @@ struct ChatSuggestions: View {
                     Label(suggestion.title, systemImage: suggestion.systemImage)
                         .fixedSize()
                 }
-                .buttonStyle(.mayuQuiet)
+                .buttonStyle(SuggestionChipStyle())
+            }
+        }
+    }
+}
+
+/// An outlined pill, for the ways to start under the message box.
+private struct SuggestionChipStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Chip(configuration: configuration)
+    }
+
+    private struct Chip: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+
+        var body: some View {
+            let isHighlighted = isHovered || configuration.isPressed
+
+            configuration.label
+                .font(.system(size: 12.5, weight: .medium))
+                .labelStyle(ChipLabelStyle())
+                .foregroundStyle(isHighlighted ? Color.primary : Color.mayuSecondary)
+                .padding(.horizontal, 13)
+                .frame(height: 32)
+                .background(isHighlighted ? Color.mayuFill : .clear, in: .capsule)
+                .overlay { Capsule().strokeBorder(Color.mayuOutline) }
+                .contentShape(.capsule)
+                .onHover { isHovered = $0 }
+                .animation(.easeOut(duration: 0.12), value: isHighlighted)
+        }
+    }
+
+    private struct ChipLabelStyle: LabelStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            HStack(spacing: 7) {
+                configuration.icon
+                    .font(.system(size: 12))
+                configuration.title
             }
         }
     }

@@ -13,14 +13,19 @@ struct AIModelsView: View {
     private enum SetupStep: Identifiable {
         case huggingFace
         case localServers
-        case openRouter
+        /// A new connection to OpenRouter, Gemini, Vertex AI, OpenAI, Anthropic, or another API.
+        case api
+        /// Editing a Vertex AI connection, whose key may be a file.
+        case vertexAI(APIProviderConfig)
+        /// Editing any other connection.
         case connection(APIProviderDraft)
 
         var id: String {
             switch self {
             case .huggingFace: return "huggingFace"
             case .localServers: return "localServers"
-            case .openRouter: return "openRouter"
+            case .api: return "api"
+            case .vertexAI(let config): return "vertexAI-\(config.id)"
             case .connection(let draft): return draft.id
             }
         }
@@ -135,8 +140,7 @@ struct AIModelsView: View {
 
                 Section("Connect to") {
                     Button("Local Server…", systemImage: "desktopcomputer") { sheet = .localServers }
-                    Button("OpenRouter…", systemImage: "globe") { sheet = .openRouter }
-                    Button("Custom API…", systemImage: "network") { sheet = .connection(APIProviderDraft()) }
+                    Button("API…", systemImage: "network") { sheet = .api }
                 }
             } label: {
                 Label("Add", systemImage: "plus")
@@ -158,18 +162,11 @@ struct AIModelsView: View {
                 sheet = .localServers
             }
             startRow(
-                "Connect to OpenRouter",
-                detail: "Try free hosted models. You’ll need a free API key.",
-                systemImage: "globe"
-            ) {
-                sheet = .openRouter
-            }
-            startRow(
-                "Connect to another API",
-                detail: "Use any service that works like OpenAI’s or Anthropic’s API.",
+                "Connect to an API",
+                detail: "Try free models on OpenRouter, or use your key for Google Gemini, Vertex AI, OpenAI, Anthropic, and others.",
                 systemImage: "network"
             ) {
-                sheet = .connection(APIProviderDraft())
+                sheet = .api
             }
 
             Label("Or download a model below to run it on this Mac.", systemImage: "arrow.down")
@@ -235,10 +232,8 @@ struct AIModelsView: View {
                     Text(connection.name)
                         .lineLimit(1)
 
-                    if connection.isLocalServer {
-                        Tag(text: "On this Mac")
-                    } else if connection.isOpenRouter {
-                        Tag(text: "OpenRouter")
+                    if let tag = connection.providerTag {
+                        Tag(text: tag)
                     }
                 }
 
@@ -256,7 +251,12 @@ struct AIModelsView: View {
             }
 
             RowMenu(title: connection.name) {
-                Button("Edit…") { sheet = .connection(APIProviderDraft(editing: connection)) }
+                Button("Edit…") {
+                    // Vertex AI's key is a file, not text to edit.
+                    sheet = connection.service == .vertexAI
+                        ? .vertexAI(connection)
+                        : .connection(APIProviderDraft(editing: connection))
+                }
                 Button("Remove…", role: .destructive) { confirm(.removeConnection(connection)) }
             }
         }
@@ -272,8 +272,10 @@ struct AIModelsView: View {
             HuggingFaceModelSheet(viewModel: viewModel)
         case .localServers:
             LocalServersSheet(existingConnections: connections, onAdd: save)
-        case .openRouter:
-            OpenRouterSetupSheet(onSave: save)
+        case .api:
+            APIConnectionSheet(onSave: save)
+        case .vertexAI(let config):
+            VertexAISetupSheet(existing: config, onSave: save)
         case .connection(let draft):
             APIProviderEditorSheet(draft: draft, onSave: save)
         }

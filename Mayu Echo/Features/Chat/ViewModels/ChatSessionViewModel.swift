@@ -43,13 +43,20 @@ struct QueuedPrompt: Identifiable, Equatable {
 private struct AgentTurn {
     let id: UUID
     let model: LLMModel
-    let options: LLMGenerationOptions
+    /// Lowered only when a long reply keeps dropping (see `NetworkRetry`).
+    var options: LLMGenerationOptions
     let toolAccess: AgentToolAccess
     var projectContext: ProjectAgentContext?
+    /// The connection that draws pictures for `generate_image`, or nil if it isn't offered.
+    var imageConnection: APIProviderConfig?
     /// The full request so far, including each tool call and its result. It's shortened to
     /// fit the context window only when sent, so nothing is lost for good.
     var requestMessages: [LLMMessage] = []
     var iteration = 0
+    /// What each step asked for, to notice an agent that keeps making the same request.
+    var stepSignatures: [String] = []
+    /// How many times the agent was asked to carry on after stopping short.
+    var nudges = 0
 }
 
 /// A turn that's paused until the user decides on every proposed action.
@@ -72,6 +79,7 @@ final class ChatSessionViewModel: ObservableObject {
     struct LiveCommand: Identifiable, Equatable {
         let id = UUID()
         let command: String
+        let startedAt = Date()
         var output = ""
     }
 
@@ -81,11 +89,20 @@ final class ChatSessionViewModel: ObservableObject {
     @Published private(set) var availableModels: [LLMModel]
     @Published var selectedModel: LLMModel
     @Published var generationOptions = LLMGenerationOptions()
+    /// The system prompt and tools of this chat's last request, for the Context section of
+    /// its details. Nil until a message is sent.
+    @Published private(set) var requestOverhead: RequestOverhead?
     /// What the agent may do, and how much it does without asking.
     @Published var agentMode: AgentMode = .manual {
         didSet {
             if !agentMode.isReadOnly {
                 lastExecutionMode = agentMode
+            }
+
+            // Each chat keeps its own mode, including when the agent changes it, like after
+            // a plan.
+            if let activeItem, activeItem.agentMode != agentMode.rawValue {
+                activeItem.agentMode = agentMode.rawValue
             }
         }
     }
@@ -100,6 +117,12 @@ final class ChatSessionViewModel: ObservableObject {
     @Published private(set) var queuedPrompts: [QueuedPrompt] = []
     /// Speed and token counts for responses generated since the app opened.
     @Published private(set) var generationStats: [LLMMessage.ID: GenerationStats] = [:]
+    /// The running turn's time and output so far. Nil when nothing is running.
+    @Published private(set) var turnProgress: TurnProgress?
+    /// Helper agents working for this chat's agent right now, for the Tasks panel.
+    @Published private(set) var subAgents: [SubAgentStatus] = []
+    /// Characters streamed in this turn, for `turnProgress`.
+    private var turnOutputCharacters = 0
     /// Why the last turn failed. Kept out of the transcript so the model never reads an error
     /// as something it said.
     @Published private(set) var turnError: String?
@@ -113,13 +136,20 @@ final class ChatSessionViewModel: ObservableObject {
     private let terminalRunner = TerminalCommandRunner()
     private var includeProjectContext = true
     private var includeGitChanges = true
-    private var projectContextTokenBudget = LLMModel.defaultWorkingContextLength
+    private var projectContextTokenBudget = AppSettings.defaultProjectOverviewSize
+    /// Whether to summarize earlier messages when the chat nearly fills the context window.
+    private var autoCompact = true
+    /// Whether the agent may run helper agents for big jobs.
+    private var allowParallelAgents = true
     private var allowTerminalCommands = true
+    private var allowWebAccess = true
     private var requireTerminalConfirmation = true
     private var commandAllowlist: [String] = []
     private var verifyEdits = true
     private var userRules = ""
     private var notifyWhenFinished = true
+    private var showNotifications = false
+    private var playSoundWhenDone = false
     private var keepModelLoaded = true
     private var autoLoadSelectedModel = true
     private var lastExecutionMode: AgentMode = .manual
@@ -139,20 +169,35 @@ final class ChatSessionViewModel: ObservableObject {
     /// Identifies the current turn. Work that finishes after the user stops or switches chats
     /// no longer matches, so it's discarded instead of landing in the wrong conversation.
     private var currentTurnID: UUID?
-    private let maxToolLoopIterations = 30
+    private let maxToolLoopIterations = AgentLoopGuard.stepLimit
+    /// A smaller request budget after a big request dropped, kept for the rest of that turn
+    /// so each later step doesn't fail the same way first.
+    private var reducedTokenBudget: (turnID: UUID, budget: Int)?
     /// How often streamed text is added to the transcript. Updating on every token would
     /// redraw the conversation hundreds of times a second.
     private static let streamUpdateInterval: TimeInterval = 0.05
 
-    init(engine: LocalAIEngineRouter? = nil, downloader: HuggingFaceModelDownloader? = nil) {
-        let resolvedDownloader = downloader ?? HuggingFaceModelDownloader()
-        let resolvedModels = LLMModelCatalog.allModels.map {
-            Self.resolvedModel($0, downloader: resolvedDownloader)
+    /// - Parameter models: The models with their files already checked, if known. Otherwise
+    ///   each model's files are read from disk.
+    init(
+        engine: LocalAIEngineRouter? = nil,
+        downloader: HuggingFaceModelDownloader? = nil,
+        models: [LLMModel]? = nil
+    ) {
+        let resolvedModels: [LLMModel]
+
+        if let models, !models.isEmpty {
+            resolvedModels = models
+        } else {
+            let resolvedDownloader = downloader ?? HuggingFaceModelDownloader()
+            resolvedModels = LLMModelCatalog.allModels.map {
+                Self.resolvedModel($0, downloader: resolvedDownloader)
+            }
         }
 
         self.engine = engine ?? LocalAIEngineRouter.shared
         self.availableModels = resolvedModels
-        self.selectedModel = resolvedModels.first ?? LLMModel.qwen25Coder7BInstruct4Bit
+        self.selectedModel = resolvedModels.first ?? LLMModel.qwen35_9B4Bit
     }
 
     /// The chat this session is working on.
@@ -182,6 +227,7 @@ final class ChatSessionViewModel: ObservableObject {
 
         activeItem = item
         activeItemID = item?.persistentModelID
+        requestOverhead = nil
         queuedPrompts = activeItemID.flatMap { savedQueues.removeValue(forKey: $0) } ?? []
         turnError = nil
         notice = nil
@@ -291,13 +337,92 @@ final class ChatSessionViewModel: ObservableObject {
     }
 
     private func startTurn(text: String, attachments: [MessageAttachment]) {
-        appendMessage(LLMMessage(
+        let prompt = LLMMessage(
             role: .user,
             content: text,
             attachments: attachments.isEmpty ? nil : attachments
-        ))
+        )
+        appendMessage(prompt)
         updateActiveChatMetadata(with: text.isEmpty ? attachments.first?.name ?? "" : text)
-        streamAssistantResponse()
+
+        if needsAutoCompaction {
+            compactThenReply(to: prompt)
+        } else {
+            streamAssistantResponse()
+        }
+    }
+
+    /// Whether the chat is so full that earlier messages should be summarized before the
+    /// reply, instead of being left out.
+    private var needsAutoCompaction: Bool {
+        guard autoCompact else {
+            return false
+        }
+
+        let overhead = (requestOverhead?.instructions ?? 0) + (requestOverhead?.tools ?? 0)
+
+        return AutoCompact.isNeeded(
+            transcript: messages,
+            overheadTokens: overhead,
+            inputBudget: ConversationHistory.inputBudget(
+                contextLength: selectedModel.workingContextLength,
+                maxResponseTokens: generationOptions.maxTokens
+            )
+        )
+    }
+
+    /// Summarizes everything before `prompt`, then replies to it. The message shows at once,
+    /// and the summary goes in just above it.
+    private func compactThenReply(to prompt: LLMMessage) {
+        let turnID = beginTurn()
+        isCompacting = true
+        let earlier = Array(messages.prefix { $0.id != prompt.id })
+
+        streamTask = Task { [weak self] in
+            let summary: Result<String, Error>
+
+            do {
+                guard let text = try await self?.summary(of: earlier) else {
+                    return
+                }
+
+                summary = .success(text)
+            } catch {
+                summary = .failure(error)
+            }
+
+            // Stopping ends the turn by itself.
+            guard let self, self.isCurrent(turnID) else {
+                return
+            }
+
+            switch summary {
+            case .success(let text):
+                self.insertSummary(text, before: prompt)
+            case .failure:
+                // The reply can still go ahead. Its request just leaves out the oldest
+                // messages, as it would without summaries.
+                self.notice = "Couldn’t summarize the earlier messages, so the oldest are left out."
+            }
+
+            self.isCompacting = false
+            self.streamAssistantResponse()
+        }
+    }
+
+    private func insertSummary(_ summary: String, before prompt: LLMMessage) {
+        let message = LLMMessage(
+            role: .system,
+            content: summary,
+            // Saved messages are put in order by when they were written.
+            createdAt: prompt.createdAt.addingTimeInterval(-0.001),
+            toolName: ConversationHistory.summaryMarker
+        )
+        let index = messages.firstIndex { $0.id == prompt.id } ?? messages.endIndex
+
+        messages.insert(message, at: index)
+        persist(message)
+        saveContext()
     }
 
     /// Tries again after a failure, keeping the tool calls that already worked.
@@ -581,7 +706,20 @@ final class ChatSessionViewModel: ObservableObject {
         currentTurnID = turnID
         isGenerating = true
         turnError = nil
+        turnOutputCharacters = 0
+        turnProgress = TurnProgress(startedAt: Date())
         return turnID
+    }
+
+    /// Adds streamed text to the turn's running total, at the pace the screen updates.
+    private func countOutput(_ characters: Int) {
+        guard characters > 0, turnProgress != nil else {
+            return
+        }
+
+        turnOutputCharacters += characters
+        // About four characters a token, the same estimate used for the context window.
+        turnProgress?.outputTokens = max(1, turnOutputCharacters / 4)
     }
 
     private func isCurrent(_ turnID: UUID) -> Bool {
@@ -597,12 +735,14 @@ final class ChatSessionViewModel: ObservableObject {
 
         currentTurnID = nil
         pausedTurn = nil
+        turnProgress = nil
         approvalTasks = []
         liveEditPreview = nil
         isGenerating = false
         isCompacting = false
         cleanupEmptyAssistantPlaceholder()
         resolveInterruptedToolCalls()
+        refreshTodos()
 
         if let error, !Self.isCancellation(error) {
             turnError = error.localizedDescription
@@ -631,7 +771,7 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         if !didDispatch || turnError != nil {
-            requestAttention()
+            requestAttention(turnError == nil ? .finished : .failed)
         }
     }
 
@@ -639,11 +779,22 @@ final class ChatSessionViewModel: ObservableObject {
         error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
-    /// Bounces the Dock icon if the app is in the background. Unlike a notification, this
-    /// doesn't need permission.
-    private func requestAttention() {
-        if notifyWhenFinished, !NSApp.isActive {
+    /// Lets the user know, in the ways they chose, while the app is in the background.
+    private func requestAttention(_ reason: AttentionAlert.Reason) {
+        guard !NSApp.isActive else {
+            return
+        }
+
+        if notifyWhenFinished {
             NSApp.requestUserAttention(.informationalRequest)
+        }
+
+        if playSoundWhenDone {
+            AttentionAlert.playSound()
+        }
+
+        if showNotifications {
+            AttentionAlert.post(reason, chatTitle: activeItem?.title)
         }
     }
 
@@ -674,23 +825,38 @@ final class ChatSessionViewModel: ObservableObject {
         let model = selectedModel
         let projectPath = activeProjectPath
         let bookmarkData = activeProjectBookmarkData
+        let connections = APIProviderCatalog.all()
+        let imageConnection = ImageGeneration.connection(in: connections)
+        var options = generationOptions
+        options.canGenerateImages = imageConnection != nil
+        // Searches go to Google through a Gemini API or Vertex AI connection, so without one
+        // the web isn't offered.
+        options.canBrowseWeb = allowWebAccess && WebAccess.searchConnection(in: connections) != nil
+        // Helpers need a project to read, and an API model, which can write several replies
+        // at once. A model on this Mac writes one at a time, so they'd only take turns.
+        options.canRunAgents = allowParallelAgents && model.provider == .api && projectPath != nil
+            && agentMode.toolAccess.allowsTools
         // Tool-calling works for every engine: the API engines use native tool schemas,
         // while local MLX/llama.cpp use the prompt-based LocalToolProtocol.
         let turn = AgentTurn(
             id: turnID,
             model: model,
-            options: generationOptions,
+            options: options,
             toolAccess: projectPath == nil ? .none : agentMode.toolAccess,
             projectContext: projectPath.map {
                 ProjectAgentContext(rootPath: $0, bookmarkData: bookmarkData)
-            }
+            },
+            imageConnection: imageConnection
         )
         let instructions = PromptInstructions(
             modelName: PromptInstructions.name(of: model),
             mode: agentMode,
             toolAccess: turn.toolAccess,
             verifyEdits: verifyEdits && allowTerminalCommands,
-            userRules: userRules
+            userRules: userRules,
+            canGenerateImages: imageConnection != nil,
+            canBrowseWeb: options.canBrowseWeb,
+            canRunAgents: options.canRunAgents
         )
         let contextPath = includeProjectContext ? projectPath : nil
         let includeGit = includeGitChanges && includeProjectContext
@@ -728,6 +894,13 @@ final class ChatSessionViewModel: ObservableObject {
 
                 var readyTurn = turn
                 readyTurn.requestMessages = requestMessages
+                self.requestOverhead = RequestOverhead.of(
+                    requestMessages: requestMessages,
+                    toolAccess: turn.toolAccess,
+                    images: turn.options.canGenerateImages,
+                    web: turn.options.canBrowseWeb,
+                    agents: turn.options.canRunAgents
+                )
                 try await self.runAgentLoop(readyTurn)
             } catch {
                 self.endTurn(turnID, error: error)
@@ -799,14 +972,46 @@ final class ChatSessionViewModel: ObservableObject {
                 return
             }
 
-            let (calls, providerReply) = try await streamReply(for: turn, into: assistantID)
+            let (calls, providerReply) = try await streamReplyRetrying(for: turn, into: assistantID)
 
             guard isCurrent(turn.id) else {
                 return
             }
 
-            guard !calls.isEmpty, let projectContext = turn.projectContext else {
+            // Without a project, the only tool is drawing pictures.
+            guard !calls.isEmpty,
+                  turn.projectContext != nil || turn.imageConnection != nil || turn.options.canBrowseWeb else {
+                // A reply that stops just before its next step would end the turn with the
+                // job half done, so the agent is asked to carry on.
+                if calls.isEmpty, turn.projectContext != nil, turn.toolAccess.allowsTools,
+                   turn.nudges < UnfinishedReply.maximumNudges,
+                   let reply = messages.first(where: { $0.id == assistantID }),
+                   let nudge = UnfinishedReply.nudge(for: reply.content) {
+                    turn.nudges += 1
+                    currentAssistantMessageID = nil
+                    saveContext()
+
+                    // Only the request has the nudge. The chat shows the reply as it was.
+                    turn.requestMessages.append(assistantMessageForRequest(assistantID))
+                    turn.requestMessages.append(LLMMessage(role: .user, content: nudge))
+
+                    guard prepareNextIteration(&turn) else {
+                        return
+                    }
+
+                    continue
+                }
+
                 finishReply(assistantID)
+                endTurn(turn.id)
+                return
+            }
+
+            turn.stepSignatures.append(AgentLoopGuard.signature(of: calls))
+
+            guard !AgentLoopGuard.isStuck(turn.stepSignatures) else {
+                notice = "The agent made the same request \(AgentLoopGuard.repeatLimit) times in a row, so it stopped. Send a message to point it another way, or “continue” to let it try again."
+                // Ending the turn removes the reply if it was only those requests.
                 endTurn(turn.id)
                 return
             }
@@ -820,7 +1025,7 @@ final class ChatSessionViewModel: ObservableObject {
             reply.providerReply = providerReply
             turn.requestMessages.append(reply)
 
-            guard let undecided = await runTools(calls, turn: &turn, projectContext: projectContext) else {
+            guard let undecided = await runTools(calls, turn: &turn) else {
                 return
             }
 
@@ -829,7 +1034,7 @@ final class ChatSessionViewModel: ObservableObject {
             guard undecided.isEmpty else {
                 pausedTurn = PausedTurn(turn: turn, undecided: Set(undecided.map(\.id)))
                 pendingProposals = undecided
-                requestAttention()
+                requestAttention(.needsApproval)
                 return
             }
 
@@ -854,19 +1059,85 @@ final class ChatSessionViewModel: ObservableObject {
         return true
     }
 
+    /// Streams one reply, and tries it again if the connection drops, as Try Again would.
+    /// What arrived before the drop is replaced by the new reply.
+    private func streamReplyRetrying(
+        for turn: AgentTurn,
+        into assistantID: LLMMessage.ID
+    ) async throws -> (calls: [ToolCallRequest], providerReply: ProviderReply?) {
+        var retries = 0
+        var tokenBudget = ConversationHistory.inputBudget(
+            contextLength: turn.model.workingContextLength,
+            maxResponseTokens: turn.options.maxTokens
+        )
+
+        if let reduced = reducedTokenBudget, reduced.turnID == turn.id {
+            tokenBudget = min(tokenBudget, reduced.budget)
+        }
+
+        var attempt = turn
+
+        while true {
+            let attemptStart = Date()
+
+            do {
+                let reply = try await streamReply(for: attempt, into: assistantID, tokenBudget: tokenBudget)
+
+                if retries > 0, notice?.hasPrefix(Self.retryNoticePrefix) == true {
+                    notice = nil
+                }
+
+                return reply
+            } catch where NetworkRetry.isTransient(error) && retries < NetworkRetry.maximumRetries && isCurrent(turn.id) {
+                retries += 1
+
+                // A big request can keep the model quiet until the server gives up, so the
+                // next try sends less of the earlier conversation. The chat keeps all of it.
+                let sent = ConversationHistory.estimatedTokens(
+                    in: ConversationHistory.fitted(turn.requestMessages, tokenBudget: tokenBudget)
+                )
+
+                // A reply that thought for minutes before it dropped would likely drop again,
+                // so the next try thinks less.
+                let lowered = attempt.model.provider == .api
+                    ? NetworkRetry.reducedIntelligence(attempt.options.intelligence, afterAttemptOf: Date().timeIntervalSince(attemptStart))
+                    : nil
+
+                if let smaller = NetworkRetry.reducedBudget(afterSending: sent) {
+                    tokenBudget = smaller
+                    reducedTokenBudget = (turn.id, smaller)
+                    notice = "\(Self.retryNoticePrefix) Trying again with less of the earlier conversation (\(retries) of \(NetworkRetry.maximumRetries))…"
+                } else if let lowered {
+                    attempt.options.applyIntelligencePreset(lowered)
+                    notice = "\(Self.retryNoticePrefix) Trying again with \(lowered.rawValue) Intelligence, so it doesn’t think as long (\(retries) of \(NetworkRetry.maximumRetries))…"
+                } else {
+                    notice = "\(Self.retryNoticePrefix) Trying again (\(retries) of \(NetworkRetry.maximumRetries))…"
+                }
+                liveEditPreview = nil
+                updateMessage(assistantID) { message in
+                    message.content = ""
+                    message.reasoning = nil
+                }
+
+                try await Task.sleep(for: .seconds(NetworkRetry.delay(beforeRetry: retries)))
+
+                guard isCurrent(turn.id) else {
+                    throw CancellationError()
+                }
+            }
+        }
+    }
+
+    private static let retryNoticePrefix = "The connection dropped."
+
     /// Streams one reply into the transcript. Returns the tools it asked for, along with
     /// anything the model needs back with their results.
     private func streamReply(
         for turn: AgentTurn,
-        into assistantID: LLMMessage.ID
+        into assistantID: LLMMessage.ID,
+        tokenBudget: Int
     ) async throws -> (calls: [ToolCallRequest], providerReply: ProviderReply?) {
-        let request = ConversationHistory.fitted(
-            turn.requestMessages,
-            tokenBudget: ConversationHistory.inputBudget(
-                contextLength: turn.model.workingContextLength,
-                maxResponseTokens: turn.options.maxTokens
-            )
-        )
+        let request = ConversationHistory.fitted(turn.requestMessages, tokenBudget: tokenBudget)
 
         let startDate = Date()
         var firstOutputDate: Date?
@@ -891,6 +1162,7 @@ final class ChatSessionViewModel: ObservableObject {
                 }
             }
 
+            countOutput(pendingText.count + pendingReasoning.count)
             pendingText = ""
             pendingReasoning = ""
             lastUpdate = Date()
@@ -941,6 +1213,7 @@ final class ChatSessionViewModel: ObservableObject {
                 case .toolCalls(let toolCalls):
                     calls = toolCalls
                     outputLength += toolCalls.reduce(0) { $0 + $1.argumentsJSON.utf8.count }
+                    countOutput(toolCalls.reduce(0) { $0 + $1.argumentsJSON.count })
 
                 case .providerReply(let reply):
                     providerReply = reply
@@ -1015,8 +1288,7 @@ final class ChatSessionViewModel: ObservableObject {
     /// ended in the meantime.
     private func runTools(
         _ calls: [ToolCallRequest],
-        turn: inout AgentTurn,
-        projectContext: ProjectAgentContext
+        turn: inout AgentTurn
     ) async -> [PendingToolProposal]? {
         var undecided: [PendingToolProposal] = []
 
@@ -1028,6 +1300,50 @@ final class ChatSessionViewModel: ObservableObject {
         )
 
         for call in calls {
+            if call.name == ImageGeneration.toolName {
+                await generateImage(for: call, turn: &turn)
+
+                guard isCurrent(turn.id) else {
+                    return nil
+                }
+
+                continue
+            }
+
+            if call.name == SubAgents.toolName {
+                let result = await runSubAgents(call, turn: turn, resultLimit: resultLimit)
+
+                guard isCurrent(turn.id) else {
+                    return nil
+                }
+
+                addToolResult(result, callID: call.id, to: &turn)
+                continue
+            }
+
+            // The web doesn't touch the project, so it works in any chat and any mode.
+            if WebAccess.toolNames.contains(call.name) {
+                let result = turn.options.canBrowseWeb
+                    ? await WebAccess.run(
+                        call,
+                        characterLimit: resultLimit,
+                        searchConnection: WebAccess.searchConnection(in: APIProviderCatalog.all())
+                    )
+                    : "Error: web access is turned off in Settings › Agent."
+
+                guard isCurrent(turn.id) else {
+                    return nil
+                }
+
+                addToolResult(result, callID: call.id, to: &turn)
+                continue
+            }
+
+            guard let projectContext = turn.projectContext else {
+                addToolResult("Error: '\(call.name)' isn’t available in this chat. It has no project.", callID: call.id, to: &turn)
+                continue
+            }
+
             // Switching to Ask or Plan partway through takes effect right away. Switching the
             // other way doesn't give a read-only turn more access.
             let access = min(turn.toolAccess, agentMode.toolAccess)
@@ -1103,6 +1419,72 @@ final class ChatSessionViewModel: ObservableObject {
         return undecided
     }
 
+    // MARK: - Helper agents
+
+    /// Runs the helper agents a `run_agents` call asks for, all at once, and returns their
+    /// reports for the agent. Stopping the turn stops them too.
+    private func runSubAgents(_ call: ToolCallRequest, turn: AgentTurn, resultLimit: Int) async -> String {
+        guard turn.options.canRunAgents, turn.model.provider == .api, let projectContext = turn.projectContext else {
+            return "Error: helper agents aren’t available here. Do the work yourself."
+        }
+
+        let assignments = SubAgents.assignments(argumentsJSON: call.argumentsJSON)
+
+        guard !assignments.isEmpty else {
+            return "Error: \(SubAgents.toolName) needs a list of agents, each with a title and a task."
+        }
+
+        // Helpers think less, so they finish sooner, and they can't start helpers of their own.
+        var options = turn.options
+
+        if options.intelligence.effort > .medium {
+            options.applyIntelligencePreset(.medium)
+        }
+
+        options.canRunAgents = false
+        options.canGenerateImages = false
+        options.canBrowseWeb = false
+
+        let runner = SubAgentRunner(model: turn.model, options: options, context: projectContext, resultLimit: resultLimit)
+        let ids = assignments.indices.map { "\(call.id)-\($0)" }
+        let start = Date()
+        subAgents = zip(ids, assignments).map { SubAgentStatus(id: $0, title: $1.title, startedAt: start) }
+
+        // The chat keeps the reports once they're added, and the panel reads them from there.
+        defer { subAgents = [] }
+
+        let reports = await withTaskGroup(of: (Int, SubAgents.Report).self) { group in
+            for (index, assignment) in assignments.enumerated() {
+                let id = ids[index]
+
+                group.addTask {
+                    let report = await runner.run(assignment) { progress in
+                        await self.updateSubAgent(id) { $0.progress = progress }
+                    }
+
+                    return (index, report)
+                }
+            }
+
+            var reports = [SubAgents.Report?](repeating: nil, count: assignments.count)
+
+            for await (index, report) in group {
+                reports[index] = report
+                updateSubAgent(ids[index]) { $0.report = report }
+            }
+
+            return reports.compactMap(\.self)
+        }
+
+        return SubAgents.resultText(reports)
+    }
+
+    private func updateSubAgent(_ id: String, _ change: (inout SubAgentStatus) -> Void) {
+        if let index = subAgents.firstIndex(where: { $0.id == id }) {
+            change(&subAgents[index])
+        }
+    }
+
     /// The assistant message as the model should see it again: without its thinking, and
     /// valid to send even if a call was cut off.
     private func assistantMessageForRequest(_ id: LLMMessage.ID) -> LLMMessage {
@@ -1134,6 +1516,7 @@ final class ChatSessionViewModel: ObservableObject {
         _ text: String,
         callID: String,
         edit: AppliedFileEdit? = nil,
+        images: [MessageAttachment]? = nil,
         to turn: inout AgentTurn
     ) {
         let toolMessage = LLMMessage(
@@ -1144,11 +1527,66 @@ final class ChatSessionViewModel: ObservableObject {
             // What really changed, which is what Review, Undo, and checkpoints rely on.
             diffOriginalContent: edit?.originalContent,
             diffProposedContent: edit?.newContent,
-            diffPath: edit?.path
+            diffPath: edit?.path,
+            attachments: images
         )
 
         appendMessage(toolMessage)
         turn.requestMessages.append(toolMessage)
+    }
+
+    // MARK: - Pictures
+
+    /// Draws a picture for `generate_image` and adds it to the chat.
+    private func generateImage(for call: ToolCallRequest, turn: inout AgentTurn) async {
+        guard let connection = turn.imageConnection else {
+            addToolResult("Error: no connection can draw pictures. Add a Google Gemini, Vertex AI, or OpenAI connection in Models.", callID: call.id, to: &turn)
+            return
+        }
+
+        guard var request = ImageGeneration.Request(argumentsJSON: call.argumentsJSON) else {
+            addToolResult("Error: generate_image needs a prompt describing the picture.", callID: call.id, to: &turn)
+            return
+        }
+
+        if request.editsLastImage {
+            request.sourceImage = latestImage()
+        }
+
+        // Follows the chat's Intelligence, like the rest of the reply.
+        let quality = ImageGeneration.Quality(intelligence: turn.options.intelligence)
+
+        do {
+            let images = try await ImageGeneration.generate(request, with: connection, quality: quality)
+
+            guard isCurrent(turn.id) else {
+                return
+            }
+
+            addToolResult(
+                ImageGeneration.resultText(for: images, request: request),
+                callID: call.id,
+                images: images,
+                to: &turn
+            )
+        } catch {
+            guard isCurrent(turn.id) else {
+                return
+            }
+
+            addToolResult("Error: the picture couldn’t be drawn. \(error.localizedDescription)", callID: call.id, to: &turn)
+        }
+    }
+
+    /// The newest picture in the chat: one the user attached, or one that was drawn.
+    private func latestImage() -> MessageAttachment? {
+        for message in messages.reversed() where message.role == .user || message.role == .tool {
+            if let image = message.attachments?.last(where: { $0.kind == .image }) {
+                return image
+            }
+        }
+
+        return nil
     }
 
     private func toolName(forCallID callID: String) -> String? {
@@ -1517,6 +1955,27 @@ final class ChatSessionViewModel: ObservableObject {
         let turnID = beginTurn()
         isCompacting = true
 
+        streamTask = Task { [weak self] in
+            do {
+                guard let summary = try await self?.summary(of: transcript),
+                      let self, self.isCurrent(turnID) else {
+                    return
+                }
+
+                self.appendMessage(LLMMessage(
+                    role: .system,
+                    content: summary,
+                    toolName: ConversationHistory.summaryMarker
+                ))
+                self.endTurn(turnID)
+            } catch {
+                self?.endTurn(turnID, error: error)
+            }
+        }
+    }
+
+    /// A summary of `transcript` that the chat can carry on from, written by this chat's model.
+    private func summary(of transcript: [LLMMessage]) async throws -> String {
         let model = selectedModel
         var options = generationOptions
 
@@ -1533,23 +1992,7 @@ final class ChatSessionViewModel: ObservableObject {
             )
         )
 
-        streamTask = Task { [weak self] in
-            do {
-                guard let summary = try await self?.generateText(request, model: model, options: options),
-                      let self, self.isCurrent(turnID) else {
-                    return
-                }
-
-                self.appendMessage(LLMMessage(
-                    role: .system,
-                    content: summary,
-                    toolName: ConversationHistory.summaryMarker
-                ))
-                self.endTurn(turnID)
-            } catch {
-                self?.endTurn(turnID, error: error)
-            }
-        }
+        return try await generateText(request, model: model, options: options)
     }
 
     // MARK: - Commit messages
@@ -1649,6 +2092,7 @@ final class ChatSessionViewModel: ObservableObject {
         currentTurnID = nil
         streamTask?.cancel()
         streamTask = nil
+        subAgents = []
         approvalTasks.forEach { $0.cancel() }
         approvalTasks = []
         pausedTurn = nil
@@ -1749,27 +2193,62 @@ final class ChatSessionViewModel: ObservableObject {
 
     func apply(settings: AppSettings) {
         refreshAvailableModels()
-        if generationOptions != settings.generationOptions {
-            generationOptions = settings.generationOptions
-        }
+        applyResponseSettings(settings)
         includeProjectContext = settings.includeProjectContext
         includeGitChanges = settings.includeGitChanges
         projectContextTokenBudget = settings.contextTokenBudget
+        autoCompact = settings.autoCompact
+        allowParallelAgents = settings.allowParallelAgents
         allowTerminalCommands = settings.allowTerminalCommands
+        allowWebAccess = settings.allowWebAccess
         requireTerminalConfirmation = settings.requireTerminalConfirmation
         commandAllowlist = settings.commandAllowlist
         verifyEdits = settings.verifyEditsByBuilding
         userRules = settings.userRules
         notifyWhenFinished = settings.notifyWhenFinished
+        showNotifications = settings.showNotifications
+        playSoundWhenDone = settings.playSoundWhenDone
         keepModelLoaded = settings.keepModelLoaded
         autoLoadSelectedModel = settings.autoLoadSelectedModel
 
-        if agentMode != settings.agentMode {
-            agentMode = settings.agentMode
+        // Each chat keeps its own mode, Intelligence and model. Others, and blank pages, use
+        // the ones chosen most recently.
+        let mode = chatAgentMode ?? settings.agentMode
+
+        if agentMode != mode {
+            agentMode = mode
         }
 
-        if let model = settings.selectedModel(in: availableModels), model != selectedModel {
+        if let model = chatModel ?? settings.selectedModel(in: availableModels), model != selectedModel {
             selectedModel = model
+        }
+    }
+
+    /// The response options from Settings, with this chat's own Intelligence level.
+    func applyResponseSettings(_ settings: AppSettings) {
+        var options = settings.generationOptions
+
+        if let level = chatIntelligence, level != options.intelligence {
+            options.applyIntelligencePreset(level)
+        }
+
+        if generationOptions != options {
+            generationOptions = options
+        }
+    }
+
+    private var chatIntelligence: LLMGenerationOptions.Intelligence? {
+        activeItem?.intelligence.flatMap(LLMGenerationOptions.Intelligence.init(rawValue:))
+    }
+
+    private var chatAgentMode: AgentMode? {
+        activeItem?.agentMode.flatMap(AgentMode.init(rawValue:))
+    }
+
+    /// The model this chat, or this project's blank page, was set to, if it's still available.
+    private var chatModel: LLMModel? {
+        activeItem?.modelID.flatMap { id in
+            availableModels.first { $0.id == id }
         }
     }
 
