@@ -1,173 +1,349 @@
+import AppKit
 import Combine
+import SwiftTerm
 import SwiftUI
 
-/// Commands the user types in the Terminal panel, run in the project like they would be in
-/// Terminal. Each runs in its own shell, so `cd` is remembered here and used for the next one.
+/// A real terminal for the project, like Terminal or Claude's: the user's shell runs in a
+/// pseudo-terminal, so prompts, colours, tab completion, and full-screen programs like vim
+/// and top all work. It keeps running while the panel is hidden.
 @MainActor
-final class TerminalSession: ObservableObject {
-    struct Entry: Identifiable, Equatable {
-        let id = UUID()
-        let command: String
-        let directory: String
-        var output = ""
-        var isRunning = true
-        /// Why it ended, if it didn't finish normally or failed.
-        var note: String?
-    }
-
-    @Published private(set) var entries: [Entry] = []
-    @Published private(set) var directory: String
-    private(set) var history: [String] = []
+final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalProcessTerminalViewDelegate {
+    @Published private(set) var isRunning = false
+    /// Whether the shell ran and then ended, so the panel offers to start it again.
+    @Published private(set) var hasEnded = false
 
     let projectPath: String
     private let bookmarkData: Data?
-    private var task: Task<Void, Never>?
+    private var accessedFolder: URL?
+    /// The shell's process, to hang up when the session goes away.
+    nonisolated(unsafe) private(set) var shellProcessID: pid_t = 0
 
-    /// Keeps the end of a long output, which is where errors usually are.
-    private static let outputLimit = 200_000
+    private(set) lazy var view: LocalProcessTerminalView = {
+        let view = ShellTerminalView(frame: NSRect(x: 0, y: 0, width: 480, height: 320))
+        view.processDelegate = self
+        view.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        view.optionAsMetaKey = true
+        applyColors(to: view)
+        return view
+    }()
 
     init(projectPath: String, bookmarkData: Data?) {
         self.projectPath = projectPath
         self.bookmarkData = bookmarkData
-        directory = projectPath
+        super.init()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationWillTerminate),
+            name: NSApplication.willTerminateNotification,
+            object: nil
+        )
     }
 
-    var isRunning: Bool {
-        entries.last?.isRunning == true
+    deinit {
+        hangUp()
     }
 
-    /// The folder for the prompt: the project's name, then the path inside it.
-    var promptDirectory: String {
-        let name = (projectPath as NSString).lastPathComponent
-        let relative = ProjectFileAccess.relativePath(directory, projectRoot: projectPath)
-        return directory == projectPath || relative.isEmpty || relative == "." ? name : "\(name)/\(relative)"
+    /// Quitting the app ends what the terminal is running too, such as a dev server.
+    @objc private func applicationWillTerminate(_ notification: Notification) {
+        hangUp()
     }
 
-    func run(_ command: String) {
-        let command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Hangs up the shell and everything it started, as closing a Terminal window does. The
+    /// system would do it for a shell that controls its terminal, but in the sandbox it can't
+    /// (see `ShellTerminalView`), so its programs would otherwise keep running.
+    nonisolated private func hangUp() {
+        if shellProcessID > 0 {
+            kill(-shellProcessID, SIGHUP)
+        }
+    }
 
-        guard !command.isEmpty, !isRunning else {
+    /// Starts the shell the first time the panel is shown.
+    func startIfNeeded() {
+        guard !isRunning, !hasEnded else {
             return
         }
 
-        if history.last != command {
-            history.append(command)
+        start()
+    }
+
+    func restart() {
+        hasEnded = false
+        view.getTerminal().resetToInitialState()
+        start()
+    }
+
+    private func start() {
+        let folder = TerminalShell.folder(projectPath: projectPath, bookmarkData: bookmarkData)
+
+        // The shell, and everything it runs, can only reach the project while this is open.
+        if accessedFolder == nil, folder.startAccessingSecurityScopedResource() {
+            accessedFolder = folder
         }
 
-        if command == "clear" {
-            clear()
-            return
-        }
+        let settingsFolder = TerminalShell.prepareSettingsFolder()
 
-        entries.append(Entry(command: command, directory: directory))
-        let id = entries[entries.count - 1].id
-        let changesDirectory = Self.isDirectoryChange(command)
-        // `cd` runs in a shell too, which understands quotes and ~, then reports where it is.
-        let shellCommand = changesDirectory ? "\(command) && pwd" : command
-        let directory = directory
-        let bookmarkData = bookmarkData
+        view.startProcess(
+            executable: TerminalShell.shell,
+            args: ["-i"],
+            environment: TerminalShell.environment(settingsFolder: settingsFolder),
+            // A leading dash makes it a login shell, as Terminal does.
+            execName: "-" + (TerminalShell.shell as NSString).lastPathComponent,
+            currentDirectory: folder.path
+        )
 
-        task = Task { [weak self] in
-            let result = await TerminalCommandRunner().run(
-                command: shellCommand,
-                workingDirectoryPath: directory,
-                bookmarkData: bookmarkData,
-                timeout: TerminalCommandRunner.maximumTimeout
-            ) { chunk in
-                Task { @MainActor [weak self] in
-                    guard !changesDirectory else {
-                        return
-                    }
+        shellProcessID = view.process.shellPid
+        isRunning = true
+    }
 
-                    self?.append(chunk, to: id)
-                }
-            }
+    /// Matches the app's colours, in light and dark.
+    func applyColors(to view: LocalProcessTerminalView? = nil) {
+        let view = view ?? self.view
+        let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        view.nativeBackgroundColor = NSColor(white: isDark ? 0.112 : 0.965, alpha: 1)
+        view.nativeForegroundColor = NSColor(white: isDark ? 0.92 : 0.12, alpha: 1)
+        view.caretColor = NSColor.controlAccentColor
+        view.selectedTextBackgroundColor = NSColor.selectedTextBackgroundColor
+    }
 
-            self?.finish(id, result: result, changesDirectory: changesDirectory)
+    /// Types into the shell, as if from the keyboard.
+    func type(_ text: String) {
+        view.send(txt: text)
+    }
+
+    /// The text on the screen and in the scrollback.
+    var screenText: String {
+        String(decoding: view.getTerminal().getBufferAsData(), as: UTF8.self)
+    }
+
+    func focus() {
+        DispatchQueue.main.async { [view] in
+            view.window?.makeFirstResponder(view)
         }
     }
 
-    func stop() {
-        task?.cancel()
-    }
+    // MARK: - LocalProcessTerminalViewDelegate (called on the main queue)
 
-    func clear() {
-        guard !isRunning else {
-            return
+    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+
+    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
+
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+
+    func processTerminated(source: TerminalView, exitCode: Int32?) {
+        isRunning = false
+        hasEnded = true
+        shellProcessID = 0
+
+        if let accessedFolder {
+            accessedFolder.stopAccessingSecurityScopedResource()
+            self.accessedFolder = nil
         }
-
-        entries = []
-    }
-
-    private func append(_ chunk: String, to id: Entry.ID) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-
-        entries[index].output += chunk
-
-        if entries[index].output.count > Self.outputLimit {
-            entries[index].output = "…\n" + String(entries[index].output.suffix(Self.outputLimit))
-        }
-    }
-
-    private func finish(_ id: Entry.ID, result: TerminalCommandResult, changesDirectory: Bool) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-
-        entries[index].isRunning = false
-
-        if changesDirectory {
-            if result.exitCode == 0,
-               let path = result.standardOutput.split(separator: "\n").last.map(String.init), !path.isEmpty {
-                directory = path
-            } else {
-                entries[index].output = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-
-        switch result.ending {
-        case .cancelled:
-            entries[index].note = "Stopped"
-        case .timedOut:
-            entries[index].note = "Stopped after \(Int(TerminalCommandRunner.maximumTimeout / 60)) minutes"
-        case .exited:
-            if result.exitCode != 0 {
-                entries[index].note = "Exited with code \(result.exitCode)"
-            }
-        }
-    }
-
-    /// Only a plain `cd`, since `cd x && make` changes nothing after it.
-    nonisolated static func isDirectoryChange(_ command: String) -> Bool {
-        let trimmed = command.trimmingCharacters(in: .whitespaces)
-        let isCD = trimmed == "cd" || trimmed.hasPrefix("cd ")
-        return isCD && !CommandPolicy.containsShellOperators(trimmed)
     }
 }
 
-/// A terminal for the project, beside the chat.
+/// SwiftTerm's view, turning Control-C into an interrupt itself.
+///
+/// Normally the system does that for the terminal a shell controls, but inside the app's
+/// sandbox a shell can't take control of its terminal. So when a program is running, the key
+/// is sent to the shell's processes as the signal it stands for. In full-screen programs like
+/// vim, which turn signals off, it stays an ordinary key.
+final class ShellTerminalView: LocalProcessTerminalView {
+    override func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        if process.shellPid > 0, let signal = TerminalSignals.signal(for: data, terminal: process.childfd) {
+            // The shell's group: the shell has no job control (see `TerminalShell.zshrc`), so
+            // the commands it runs are in it too.
+            kill(-process.shellPid, signal)
+        }
+
+        super.send(source: source, data: data)
+    }
+}
+
+/// The keys that stand for signals: Control-C to interrupt, and Control-\ to quit.
+nonisolated enum TerminalSignals {
+    static func signal(for data: ArraySlice<UInt8>, terminal: Int32) -> Int32? {
+        guard data.count == 1, let key = data.first else {
+            return nil
+        }
+
+        var settings = termios()
+
+        // The terminal's own settings, when they can be read: whether signals are on, and
+        // which keys send them.
+        guard terminal >= 0, tcgetattr(terminal, &settings) == 0 else {
+            return signal(for: key, interrupt: 3, quit: 0x1C)
+        }
+
+        guard settings.c_lflag & tcflag_t(ISIG) != 0 else {
+            return nil
+        }
+
+        let keys = withUnsafeBytes(of: settings.c_cc) { ($0[Int(VINTR)], $0[Int(VQUIT)]) }
+        return signal(for: key, interrupt: keys.0, quit: keys.1)
+    }
+
+    static func signal(for key: UInt8, interrupt: UInt8, quit: UInt8) -> Int32? {
+        switch key {
+        case interrupt: return SIGINT
+        case quit: return SIGQUIT
+        default: return nil
+        }
+    }
+}
+
+/// How the terminal's shell is started.
+nonisolated enum TerminalShell {
+    /// zsh, the Mac's shell, with the app's settings. Inside the sandbox the user's own shell
+    /// settings can't be read, whichever shell they use.
+    static let shell = "/bin/zsh"
+
+    /// The project folder, with the access its bookmark gives.
+    static func folder(projectPath: String, bookmarkData: Data?) -> URL {
+        if let bookmarkData {
+            var isStale = false
+
+            if let url = try? URL(resolvingBookmarkData: bookmarkData, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &isStale) {
+                return url
+            }
+        }
+
+        return URL(fileURLWithPath: projectPath, isDirectory: true)
+    }
+
+    /// A terminal's environment: colours on, the developer tools first on the path, and the
+    /// shell's settings from the app's own folder. (Inside the app's sandbox, the user's own
+    /// ~/.zshrc can't be read.)
+    static func environment(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        toolPaths: [String] = DeveloperToolPaths.directories,
+        settingsFolder: URL?
+    ) -> [String] {
+        var environment = base
+
+        // What the app's own commands set to keep their output plain, and what Xcode adds
+        // while debugging, don't belong in a terminal.
+        for key in ["NO_COLOR", "PAGER", "GIT_PAGER", "GIT_EDITOR", "GIT_TERMINAL_PROMPT", "NSUnbufferedIO", "OS_ACTIVITY_DT_MODE"] {
+            environment[key] = nil
+        }
+
+        environment["TERM"] = "xterm-256color"
+        environment["COLORTERM"] = "truecolor"
+        environment["TERM_PROGRAM"] = "MayuEcho"
+        environment["LANG"] = environment["LANG"] ?? "en_US.UTF-8"
+        environment["MAYU_TOOL_PATH"] = toolPaths.joined(separator: ":")
+        environment["PATH"] = (toolPaths + [environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+
+        if let settingsFolder {
+            environment["ZDOTDIR"] = settingsFolder.path
+        }
+
+        return environment.map { "\($0.key)=\($0.value)" }.sorted()
+    }
+
+    /// The shell's settings: the developer tools first on the path (a login shell puts
+    /// /usr/bin first again), a short prompt, history, and completion. Job control is off,
+    /// since the sandbox doesn't let the shell control its terminal: commands stay in the
+    /// shell's group, where Control-C reaches them (see `ShellTerminalView`).
+    static let zshrc = """
+    # Mayu Echo's terminal.
+    unsetopt MONITOR
+    [ -n "$MAYU_TOOL_PATH" ] && export PATH="$MAYU_TOOL_PATH:$PATH"
+    HISTFILE="$ZDOTDIR/.zsh_history"
+    HISTSIZE=5000
+    SAVEHIST=5000
+    setopt SHARE_HISTORY HIST_IGNORE_DUPS INTERACTIVE_COMMENTS
+    autoload -Uz compinit && compinit -d "$ZDOTDIR/.zcompdump" 2>/dev/null
+    PROMPT='%F{8}%1~%f %# '
+    """
+
+    /// Writes the settings to the app's own folder, and returns it. Nil if it can't.
+    static func prepareSettingsFolder() -> URL? {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+
+        let folder = support.appendingPathComponent("Terminal", isDirectory: true)
+
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try zshrc.write(to: folder.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+            return folder
+        } catch {
+            return nil
+        }
+    }
+}
+
+/// A window's terminals, one for each project. They last as long as the window, so a shell
+/// (and a dev server running in it) carries on while its panel is hidden, another chat is
+/// open, or another screen is shown.
+@MainActor
+final class TerminalSessions: ObservableObject {
+    private var sessions: [String: TerminalSession] = [:]
+
+    /// The project's terminal, made the first time it's asked for. Its shell starts when the
+    /// panel first shows it.
+    func session(projectPath: String, bookmarkData: Data?) -> TerminalSession {
+        if let session = sessions[projectPath] {
+            return session
+        }
+
+        let session = TerminalSession(projectPath: projectPath, bookmarkData: bookmarkData)
+        sessions[projectPath] = session
+        return session
+    }
+
+    /// Hangs up the terminal of a project that was removed.
+    func end(projectPath: String) {
+        sessions[projectPath] = nil
+    }
+}
+
+/// The terminal panel beside the chat.
 struct TerminalPanel: View {
     @ObservedObject var session: TerminalSession
+    /// Whether the panel is the one showing, so typing goes to the terminal.
+    var isShown = true
     @EnvironmentObject private var appSettings: AppSettings
     @Environment(\.showSettings) private var showSettings
-    @State private var input = ""
-    /// Which earlier command ↑ and ↓ have reached. Nil while typing a new one.
-    @State private var historyIndex: Int?
-    @FocusState private var isInputFocused: Bool
-
-    private static let bottomID = "terminal-bottom"
 
     var body: some View {
         if appSettings.allowTerminalCommands {
-            VStack(spacing: 0) {
-                scrollback
-                Hairline()
-                inputRow
+            ZStack(alignment: .bottom) {
+                TerminalHostView(session: session)
+                    .padding(.leading, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+
+                if session.hasEnded {
+                    HStack(spacing: 10) {
+                        Text("The shell ended.")
+                            .font(.mayuLabel)
+                            .foregroundStyle(Color.mayuSecondary)
+
+                        Button("Restart") {
+                            session.restart()
+                            session.focus()
+                        }
+                        .buttonStyle(.mayuSecondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: .capsule)
+                    .padding(.bottom, 16)
+                }
             }
             .background(Color.mayuCode)
-            .onAppear { isInputFocused = true }
+            .onAppear {
+                session.startIfNeeded()
+                session.focus()
+            }
+            .onChange(of: isShown) {
+                if isShown {
+                    session.focus()
+                }
+            }
         } else {
             VStack(spacing: 10) {
                 Image(systemName: "terminal")
@@ -183,130 +359,21 @@ struct TerminalPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
-
-    private var scrollback: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if session.entries.isEmpty {
-                        Text("Commands run in \(session.promptDirectory), as they would in Terminal. Programs that take over the whole screen, like vim, don’t work here.")
-                            .font(.mayuCaption)
-                            .foregroundStyle(Color.mayuTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    ForEach(session.entries) { entry in
-                        TerminalEntryView(entry: entry, stop: session.stop)
-                    }
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id(Self.bottomID)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .onChange(of: session.entries) {
-                proxy.scrollTo(Self.bottomID, anchor: .bottom)
-            }
-        }
-        .contentShape(.rect)
-        .onTapGesture { isInputFocused = true }
-    }
-
-    private var inputRow: some View {
-        HStack(spacing: 8) {
-            Text("\(session.promptDirectory) $")
-                .foregroundStyle(Color.mayuSecondary)
-                .lineLimit(1)
-                .truncationMode(.head)
-                .layoutPriority(-1)
-
-            TextField("Command", text: $input)
-                .textFieldStyle(.plain)
-                .focused($isInputFocused)
-                .disabled(session.isRunning)
-                .onSubmit(run)
-                .onKeyPress(.upArrow) {
-                    recall(-1)
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    recall(1)
-                    return .handled
-                }
-                .accessibilityLabel("Command")
-
-            if session.isRunning {
-                Button("Stop", action: session.stop)
-                    .buttonStyle(.mayuSecondary)
-                    .keyboardShortcut(".", modifiers: [.control])
-            } else {
-                IconButton("Clear", systemImage: "trash", size: 24, action: session.clear)
-                    .disabled(session.entries.isEmpty)
-            }
-        }
-        .font(.mayuCodeText)
-        .padding(.horizontal, 12)
-        .frame(height: 40)
-    }
-
-    private func run() {
-        session.run(input)
-        input = ""
-        historyIndex = nil
-        isInputFocused = true
-    }
-
-    private func recall(_ step: Int) {
-        let history = session.history
-
-        guard !history.isEmpty else {
-            return
-        }
-
-        let index = (historyIndex ?? history.count) + step
-
-        if index >= history.count {
-            historyIndex = nil
-            input = ""
-        } else {
-            historyIndex = max(index, 0)
-            input = history[max(index, 0)]
-        }
-    }
 }
 
-private struct TerminalEntryView: View {
-    let entry: TerminalSession.Entry
-    let stop: () -> Void
+/// Shows the session's terminal view. The view belongs to the session, so hiding the panel
+/// doesn't end the shell.
+private struct TerminalHostView: NSViewRepresentable {
+    let session: TerminalSession
+    @Environment(\.colorScheme) private var colorScheme
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text("$ \(entry.command)")
-                    .fontWeight(.semibold)
-                    .textSelection(.enabled)
+    func makeNSView(context: Context) -> LocalProcessTerminalView {
+        session.view
+    }
 
-                if entry.isRunning {
-                    InlineSpinner()
-                }
-            }
-
-            if !entry.output.isEmpty {
-                Text(entry.output.trimmingCharacters(in: .newlines))
-                    .foregroundStyle(Color.mayuSecondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let note = entry.note {
-                Text(note)
-                    .font(.mayuCaption)
-                    .foregroundStyle(Color.mayuTertiary)
-            }
-        }
-        .font(.mayuCodeSmall)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    func updateNSView(_ view: LocalProcessTerminalView, context: Context) {
+        // Light and dark follow the app.
+        _ = colorScheme
+        session.applyColors()
     }
 }

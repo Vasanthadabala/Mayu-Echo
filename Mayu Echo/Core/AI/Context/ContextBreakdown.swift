@@ -91,10 +91,11 @@ nonisolated struct RequestOverhead: Equatable, Sendable {
         toolAccess: AgentToolAccess,
         images: Bool,
         web: Bool = false,
-        agents: Bool = false
+        agents: Bool = false,
+        external: [ExternalToolSpec] = []
     ) -> RequestOverhead {
         let instructions = ConversationHistory.estimatedTokens(in: requestMessages.filter { $0.role == .system })
-        let schemas = ProjectAgentTools.toolSchemas(for: toolAccess, images: images, web: web, agents: agents)
+        let schemas = ProjectAgentTools.toolSchemas(for: toolAccess, images: images, web: web, agents: agents, external: external)
         let tools = schemas.isEmpty
             ? 0
             : (try? JSONSerialization.data(withJSONObject: schemas))
@@ -122,20 +123,27 @@ nonisolated struct ChatOutput: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// In the order they were first made. A file edited several times is listed once.
+    /// In the order they were first made. A file edited several times is listed once, a file
+    /// that was moved is listed where it is now, and a file that was deleted isn't listed.
     static func outputs(in messages: [LLMMessage]) -> [ChatOutput] {
         var outputs: [ChatOutput] = []
-        var fileIndexes: [String: Int] = [:]
 
         for message in messages where message.role == .tool {
             if let path = message.diffPath {
-                let created = message.diffOriginalContent == nil
+                let index = outputs.firstIndex { $0.id == message.diffMovedFromPath ?? path }
+                var isNew = message.diffOriginalContent == nil
 
-                if let index = fileIndexes[path], case .file(_, _, let wasNew) = outputs[index].kind {
-                    outputs[index] = ChatOutput(id: path, kind: .file(path: path, latestEdit: message, isNew: wasNew || created))
-                } else {
-                    fileIndexes[path] = outputs.count
-                    outputs.append(ChatOutput(id: path, kind: .file(path: path, latestEdit: message, isNew: created)))
+                if let index, case .file(_, _, true) = outputs[index].kind {
+                    isNew = true
+                }
+
+                let output = ChatOutput(id: path, kind: .file(path: path, latestEdit: message, isNew: isNew))
+
+                switch (index, message.diffProposedContent) {
+                case (let index?, nil): outputs.remove(at: index)
+                case (let index?, _): outputs[index] = output
+                case (nil, nil): break
+                case (nil, _): outputs.append(output)
                 }
             }
 

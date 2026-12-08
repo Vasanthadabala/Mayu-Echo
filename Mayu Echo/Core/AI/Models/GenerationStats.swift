@@ -2,15 +2,24 @@ import Foundation
 
 /// Token counts reported by a provider for one request.
 nonisolated struct TokenUsage: Hashable, Sendable {
+    /// All of the prompt, including what the provider read from its cache or wrote to it.
     var inputTokens: Int?
     var outputTokens: Int?
+    /// The part of the prompt the provider read from its cache, which costs a fraction of
+    /// the usual price. Nil if the provider doesn't say.
+    var cachedInputTokens: Int?
+    /// The part of the prompt the provider added to its cache, which costs a little more
+    /// than usual. Nil if the provider doesn't say.
+    var cacheWriteTokens: Int?
 
     /// Providers report usage in pieces (Anthropic sends input first and output last), so
     /// newer values replace older ones field by field.
     func merging(_ newer: TokenUsage) -> TokenUsage {
         TokenUsage(
             inputTokens: newer.inputTokens ?? inputTokens,
-            outputTokens: newer.outputTokens ?? outputTokens
+            outputTokens: newer.outputTokens ?? outputTokens,
+            cachedInputTokens: newer.cachedInputTokens ?? cachedInputTokens,
+            cacheWriteTokens: newer.cacheWriteTokens ?? cacheWriteTokens
         )
     }
 }
@@ -23,6 +32,10 @@ nonisolated struct GenerationStats: Hashable, Sendable {
     let inputTokens: Int?
     let timeToFirstToken: TimeInterval
     let totalDuration: TimeInterval
+    /// How much of the input the provider read from its cache, and how much it added. Nil
+    /// if the provider doesn't say.
+    var cachedInputTokens: Int?
+    var cacheWriteTokens: Int?
 
     /// Speed while actually generating. The wait for the first token (prompt processing or
     /// network) is excluded so it doesn't make the model look slower than it is.
@@ -57,6 +70,15 @@ nonisolated struct GenerationStats: Hashable, Sendable {
 
         if let inputTokens {
             lines.append("\(inputTokens.formatted()) input tokens")
+        }
+
+        // Reading costs a fraction of the usual price, and writing a little more than it.
+        if let cachedInputTokens, cachedInputTokens > 0 {
+            lines.append("\(cachedInputTokens.formatted()) of them read from the provider's cache")
+        }
+
+        if let cacheWriteTokens, cacheWriteTokens > 0 {
+            lines.append("\(cacheWriteTokens.formatted()) of them written to the provider's cache")
         }
 
         if isEstimated {

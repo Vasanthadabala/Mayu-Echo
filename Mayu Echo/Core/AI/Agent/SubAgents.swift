@@ -68,7 +68,11 @@ nonisolated enum SubAgents {
 
 
     # Helper agents
-    You can run up to \(maximumAgents) helper agents at the same time with \(toolName). Use them for big jobs that span many files and split into independent parts: a codebase audit, a review of several areas, or checking for several kinds of problems. Give each helper a self-contained task that names the folders or files to cover and what to report, and split the work so they don't overlap. They can only read. When their reports come back, check anything important yourself if needed, then combine them into one answer. For small tasks, or anything that needs changes, work on your own.
+    You can run up to \(maximumAgents) helper agents at the same time with \(toolName). Use them for big jobs that span many files and split into independent parts: a codebase audit, a review of several areas, or checking for several kinds of problems. Give each helper a self-contained task that names the folders or files to cover and what to report, and split the work so they don't overlap. They can only read. For small tasks, or anything that needs changes, work on your own.
+
+    In the same reply as the \(toolName) call, before it, tell the user how you've split the work: a sentence on what's being covered and how big it is (for example, "about 38k lines across 157 files"), a short numbered list with what each helper covers, and a sentence on what you'll do when they report back. Give each helper a short title that says the same, like "Bug scan: chat view model".
+
+    When their reports come back, check the most important findings against the code yourself before you rely on them, then combine everything into one answer. Say which findings you checked.
     """
 
     /// The helpers asked for in a call, at most `maximumAgents`.

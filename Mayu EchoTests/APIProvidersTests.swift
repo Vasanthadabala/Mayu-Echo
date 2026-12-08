@@ -3,6 +3,31 @@ import Testing
 @testable import Mayu_Echo
 
 struct APIProvidersTests {
+    @Test func vertexAIConnectionsAreNamedAfterTheModelAlone() {
+        #expect(APIProviderConfig.defaultVertexAIName(modelID: "google/gemini-4-neon") == "gemini-4-neon")
+        #expect(APIProviderConfig.defaultVertexAIName(modelID: "") == "Vertex AI")
+
+        func vertex(_ name: String) -> APIProviderConfig {
+            APIProviderConfig(
+                name: name,
+                baseURL: GoogleAI.vertexBaseURL(project: "p", location: "global"),
+                format: .openAICompatible,
+                modelID: "google/gemini-4-neon",
+                service: .vertexAI
+            )
+        }
+
+        // The old default loses its suffix; a name the user typed is kept.
+        #expect(vertex("gemini-4-neon (Vertex AI)").withoutOldDefaultName.name == "gemini-4-neon")
+        #expect(vertex("Work Gemini (Vertex AI)").withoutOldDefaultName.name == "Work Gemini (Vertex AI)")
+    }
+
+    @Test func shortModelNamesLeaveOutQuantizationAndFormat() {
+        #expect(LLMModel.qwen35_9B4Bit.shortDisplayName == "Qwen3.5 9B")
+        #expect(LLMModel.llamaCppQwen3_4B.shortDisplayName == "Qwen3 4B")
+        #expect(LLMModel.llamaCppQwen3Coder30B.shortDisplayName == "Qwen3 Coder 30B-A3B")
+    }
+
     @Test func listsOpenAIChatModelsNewestFirst() throws {
         let json = #"""
         {"object": "list", "data": [

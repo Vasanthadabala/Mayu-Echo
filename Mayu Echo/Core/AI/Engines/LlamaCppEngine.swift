@@ -226,9 +226,9 @@ actor LlamaCppEngine: LLMEngine {
             // llama.cpp (via this wrapper) has no native tool API, so when tools are enabled
             // we inject a textual tool protocol and parse the reply for a tool call.
             // The project's tools, or just drawing pictures in a chat without a project.
-            let offersTools = toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb
+            let offersTools = toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb || !options.externalTools.isEmpty
             let effectiveMessages = offersTools
-                ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb)
+                ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, external: options.externalTools)
                 : messages
             // All of them: a /compact summary arrives as a second system message.
             let systemMessages = effectiveMessages.filter { $0.role == .system }.map(\.content)

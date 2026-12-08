@@ -11,6 +11,7 @@ nonisolated struct ProjectAgentContext: Sendable {
 nonisolated enum ToolExecutionResult: Sendable {
     case text(String)
     case pendingEdit(ProjectFileEditProposal)
+    case pendingMove(ProjectFileMoveProposal)
     case pendingCommand(ProjectCommandProposal)
 }
 
@@ -35,12 +36,30 @@ nonisolated struct ProjectFileEditProposal: Sendable, Identifiable, Hashable {
     var replacement: TextReplacement? = nil
 }
 
-/// What an approved edit actually changed. This can differ from the proposal if the file
-/// changed while it was waiting for approval.
+/// A model-proposed delete or move of one file, held for approval like an edit. Deleting is
+/// moving to the Trash.
+nonisolated struct ProjectFileMoveProposal: Sendable, Identifiable, Hashable {
+    let id: UUID
+    /// Absolute, safety-checked path of the file.
+    let path: String
+    /// Where the file goes, also absolute and safety-checked. Nil for the Trash.
+    let destination: String?
+    /// The file's text when this was proposed. If it has changed by the time this is
+    /// approved, nothing happens. It's also what a checkpoint writes back after a delete.
+    let content: String
+    let toolCallID: String
+}
+
+/// What an approved edit, delete, or move actually changed. This can differ from the proposal
+/// if the file changed while it was waiting for approval.
 nonisolated struct AppliedFileEdit: Sendable, Hashable {
+    /// Where the file is now, or where it was if it was deleted.
     let path: String
     let originalContent: String?
-    let newContent: String
+    /// Nil if the file was deleted.
+    let newContent: String?
+    /// Where the file was, if it was moved.
+    var movedFrom: String? = nil
 }
 
 /// A model-proposed shell command, held for user approval before it runs (when the
@@ -52,6 +71,50 @@ nonisolated struct ProjectCommandProposal: Sendable, Identifiable, Hashable {
     var timeout: TimeInterval = TerminalCommandRunner.defaultTimeout
     /// Why this command was flagged as risky, shown on its approval card.
     var riskReason: String? = nil
+    /// Left running, like a dev server: the agent carries on, and reads its output later.
+    var runsInBackground = false
+}
+
+/// Reading and stopping commands left running in the background. The chat keeps them, so
+/// these are answered there, not by `ProjectAgentTools.execute`.
+nonisolated enum BackgroundCommandTools {
+    static let readToolName = "read_background_output"
+    static let stopToolName = "stop_background_command"
+
+    static let readSchema: [String: Any] = [
+        "name": readToolName,
+        "description": "Read what a command started with run_in_background has printed since you last read it, and whether it's still running.",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "id": ["type": "string", "description": "The ID it was given when it started, like \"bg1\"."],
+                "all": ["type": "boolean", "description": "True to read all the output that's kept, not just what's new."]
+            ],
+            "required": ["id"]
+        ]
+    ]
+
+    static let stopSchema: [String: Any] = [
+        "name": stopToolName,
+        "description": "Stop a command started with run_in_background, and everything it started.",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "id": ["type": "string", "description": "The ID it was given when it started, like \"bg1\"."]
+            ],
+            "required": ["id"]
+        ]
+    ]
+
+    static func id(in argumentsJSON: String) -> String? {
+        let object = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any]
+        return (object?["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func readsAll(_ argumentsJSON: String) -> Bool {
+        let object = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any]
+        return object?["all"] as? Bool ?? false
+    }
 }
 
 nonisolated enum ProjectAgentTools {
@@ -129,6 +192,44 @@ nonisolated enum ProjectAgentTools {
         ]
     ]
 
+    private static let deleteFileSchema: [String: Any] = [
+        "name": "delete_file",
+        "description": "Delete one file by moving it to the Trash. ALWAYS use this instead of 'rm' in a terminal command: the user can undo it, and it works when terminal commands are turned off. It deletes one text file at a time, not folders. The user may have to approve it first. Path is relative to the project root.",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "path": ["type": "string", "description": "Path of the file to delete, relative to the project root."]
+            ],
+            "required": ["path"]
+        ]
+    ]
+
+    private static let moveFileSchema: [String: Any] = [
+        "name": "move_file",
+        "description": "Rename a file, or move it to another folder in the project. ALWAYS use this instead of 'mv' in a terminal command: the user can undo it, and it works when terminal commands are turned off. Folders in 'to' that don't exist yet are created. It never overwrites: if a file already exists at 'to', nothing is moved. It moves one text file at a time, not folders. The file's contents don't change, so update whatever refers to its old path afterwards. The user may have to approve it first.",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "from": ["type": "string", "description": "Current path of the file, relative to the project root."],
+                "to": ["type": "string", "description": "New path of the file, including its file name, relative to the project root, e.g. Sources/Models/User.swift"]
+            ],
+            "required": ["from", "to"]
+        ]
+    ]
+
+    private static let semanticSearchSchema: [String: Any] = [
+        "name": "semantic_search",
+        "description": "Find code by what it does, when you don't know the names to search for, like \"where API keys are stored\" or \"how a chat is saved\". It ranks sections of files by meaning and by words, and returns the best with their line numbers. Use search_files instead for exact text or names. The first search in a project takes a moment while it's indexed.",
+        "parameters": [
+            "type": "object",
+            "properties": [
+                "query": ["type": "string", "description": "What you're looking for, in plain words."],
+                "limit": ["type": "integer", "description": "How many sections to return. Defaults to 8, at most 20."]
+            ],
+            "required": ["query"]
+        ]
+    ]
+
     private static let searchFilesSchema: [String: Any] = [
         "name": "search_files",
         "description": "Search the text of every file in the project for a pattern and return matching lines with their file path and line number — like grep. Use this to locate code across the WHOLE project (find a symbol, a string, a TODO, an anti-pattern, etc.) instead of opening files one by one. This is the fastest way to scan the project.",
@@ -164,7 +265,8 @@ nonisolated enum ProjectAgentTools {
             "type": "object",
             "properties": [
                 "command": ["type": "string", "description": "The shell command to run, e.g. 'swift build' or 'ls -la'. It cannot answer prompts, so pass flags like --yes where needed."],
-                "timeout_seconds": ["type": "integer", "description": "Optional time limit. Defaults to \(Int(TerminalCommandRunner.defaultTimeout)), maximum \(Int(TerminalCommandRunner.maximumTimeout)). Raise it for slow builds or test suites. Never start a server or watcher that doesn't exit on its own."]
+                "timeout_seconds": ["type": "integer", "description": "Optional time limit. Defaults to \(Int(TerminalCommandRunner.defaultTimeout)), maximum \(Int(TerminalCommandRunner.maximumTimeout)). Raise it for slow builds or test suites."],
+                "run_in_background": ["type": "boolean", "description": "True for something that keeps running, like a dev server or a watcher. It starts, you get an ID like \"bg1\" back at once, and you carry on. Read its output with \(BackgroundCommandTools.readToolName) and stop it with \(BackgroundCommandTools.stopToolName). Never start one without it."]
             ],
             "required": ["command"]
         ]
@@ -172,17 +274,21 @@ nonisolated enum ProjectAgentTools {
 
     private static let updateTodosSchema: [String: Any] = [
         "name": AgentTodoList.toolName,
-        "description": "Create or update your task list, which the user sees live. Use it for work with three or more steps. Send the COMPLETE list every time, because it replaces the previous one. Keep exactly one item in_progress while you work, and mark each item completed as soon as it is done. Skip it for simple requests.",
+        "description": "Create or update your task list, which the user sees live in the conversation. Use it for work with three or more steps, before you start. Send the COMPLETE list every time, because it replaces the previous one. Keep exactly one item in_progress while you work, and mark each item completed as soon as it is done, before starting the next. Skip it for simple requests.",
         "parameters": [
             "type": "object",
             "properties": [
+                "summary": [
+                    "type": "string",
+                    "description": "One sentence, in the first person, saying what you'll do overall, shown above the list. For example: \"I'll map the codebase, scan it for bugs in parallel, verify the findings, and write up a report.\" Send it with the first list. Later updates can leave it out."
+                ],
                 "todos": [
                     "type": "array",
                     "description": "The full task list, in order.",
                     "items": [
                         "type": "object",
                         "properties": [
-                            "content": ["type": "string", "description": "A short description of the step."],
+                            "content": ["type": "string", "description": "A short step in plain words, starting with a verb, such as \"Verify the most serious findings\"."],
                             "status": ["type": "string", "enum": ["pending", "in_progress", "completed"]]
                         ],
                         "required": ["content", "status"]
@@ -198,16 +304,21 @@ nonisolated enum ProjectAgentTools {
         listDirectorySchema,
         findFilesSchema,
         searchFilesSchema,
+        semanticSearchSchema,
         updateTodosSchema,
         strReplaceSchema,
         editFileSchema,
-        runCommandSchema
+        deleteFileSchema,
+        moveFileSchema,
+        runCommandSchema,
+        BackgroundCommandTools.readSchema,
+        BackgroundCommandTools.stopSchema
     ]
 
     /// Tools that can't change anything. Everything else needs `.full` access, so a tool
     /// added later is off-limits to Ask and Plan until it's deliberately listed here.
     private static let readOnlyToolNames: Set<String> = [
-        "read_file", "list_directory", "find_files", "search_files", AgentTodoList.toolName
+        "read_file", "list_directory", "find_files", "search_files", "semantic_search", AgentTodoList.toolName
     ]
 
     private static let allToolNames = Set(allSchemas.compactMap { $0["name"] as? String })
@@ -226,17 +337,20 @@ nonisolated enum ProjectAgentTools {
 
     /// The project's tools for this access, and drawing pictures if it's offered. Drawing
     /// doesn't touch the project, so it's offered in every mode, and in chats without one.
-    private static func schemas(for access: AgentToolAccess, images: Bool, web: Bool, agents: Bool) -> [[String: Any]] {
+    ///
+    /// - Parameter external: Tools from the user's MCP servers, already chosen for the mode.
+    private static func schemas(for access: AgentToolAccess, images: Bool, web: Bool, agents: Bool, external: [ExternalToolSpec]) -> [[String: Any]] {
         allSchemas.filter { schema in
             (schema["name"] as? String).map { isPermitted($0, access: access) } ?? false
         } + (images ? [ImageGeneration.schema] : []) + (web ? WebAccess.schemas : [])
             // Helpers only read the project, so any mode with tools can use them.
             + (agents && access.allowsTools ? [SubAgents.schema] : [])
+            + external.map(\.schema)
     }
 
     /// OpenAI-style function-calling schema (`{"type": "function", "function": {... "parameters": ...}}`).
-    static func toolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [[String: Any]] {
-        schemas(for: access, images: images, web: web, agents: agents).map { schema in
+    static func toolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> [[String: Any]] {
+        schemas(for: access, images: images, web: web, agents: agents, external: external).map { schema in
             ["type": "function", "function": schema]
         }
     }
@@ -245,15 +359,15 @@ nonisolated enum ProjectAgentTools {
     ///
     /// Strict mode has to be turned off. Otherwise, the API uses it when it can, which makes
     /// every optional argument required.
-    static func responsesToolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [[String: Any]] {
-        schemas(for: access, images: images, web: web, agents: agents).map { schema in
+    static func responsesToolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> [[String: Any]] {
+        schemas(for: access, images: images, web: web, agents: agents, external: external).map { schema in
             schema.merging(["type": "function", "strict": false]) { _, new in new }
         }
     }
 
     /// Anthropic-style tool schema (flat, `input_schema` instead of `parameters`).
-    static func anthropicToolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [[String: Any]] {
-        schemas(for: access, images: images, web: web, agents: agents).map { schema in
+    static func anthropicToolSchemas(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> [[String: Any]] {
+        schemas(for: access, images: images, web: web, agents: agents, external: external).map { schema in
             var converted = schema
             converted["input_schema"] = schema["parameters"]
             converted.removeValue(forKey: "parameters")
@@ -280,16 +394,17 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(name)' is not available because the current mode is read-only. Do not try it again. Describe the change instead.")
         }
 
+        // Every text result passes through one ceiling — no individual tool can overflow
+        // the conversation, regardless of what it found on disk.
+        let ceiling = max(1_000, maxResultCharacters)
+
         let result = executeUnbounded(
             name: name,
             argumentsJSON: argumentsJSON,
             toolCallID: toolCallID,
-            context: context
+            context: context,
+            characterLimit: ceiling
         )
-
-        // Every text result passes through one ceiling — no individual tool can overflow
-        // the conversation, regardless of what it found on disk.
-        let ceiling = max(1_000, maxResultCharacters)
 
         guard case .text(let text) = result, text.count > ceiling else {
             return result
@@ -318,7 +433,8 @@ nonisolated enum ProjectAgentTools {
         name: String,
         argumentsJSON: String,
         toolCallID: String,
-        context: ProjectAgentContext
+        context: ProjectAgentContext,
+        characterLimit: Int
     ) -> ToolExecutionResult {
         let arguments = (try? JSONSerialization.jsonObject(
             with: Data(argumentsJSON.utf8)
@@ -326,17 +442,23 @@ nonisolated enum ProjectAgentTools {
 
         switch name {
         case "read_file":
-            return .text(readFile(arguments: arguments, context: context))
+            return .text(readFile(arguments: arguments, context: context, characterLimit: characterLimit))
         case "list_directory":
             return .text(listDirectory(arguments: arguments, context: context))
         case "find_files":
             return .text(findFiles(arguments: arguments, context: context))
         case "search_files":
             return .text(searchFiles(arguments: arguments, context: context))
+        case "semantic_search":
+            return .text(semanticSearch(arguments: arguments, context: context))
         case "str_replace":
             return strReplace(arguments: arguments, toolCallID: toolCallID, context: context)
         case "edit_file":
             return editFile(arguments: arguments, toolCallID: toolCallID, context: context)
+        case "delete_file":
+            return deleteFile(arguments: arguments, toolCallID: toolCallID, context: context)
+        case "move_file":
+            return moveFile(arguments: arguments, toolCallID: toolCallID, context: context)
         case "run_terminal_command":
             return runTerminalCommand(arguments: arguments, toolCallID: toolCallID)
         case AgentTodoList.toolName:
@@ -359,8 +481,12 @@ nonisolated enum ProjectAgentTools {
         /// What the model is told happened.
         var message: String {
             switch self {
-            case .applied:
-                return "File written successfully."
+            case .applied(let edit):
+                if edit.movedFrom != nil {
+                    return "File moved."
+                }
+
+                return edit.newContent == nil ? "File deleted. It's in the Trash." : "File written successfully."
             case .permissionDenied:
                 return "Error writing file: Mayu Echo does not have write access to this folder."
             case .conflict(let message), .failure(let message):
@@ -415,6 +541,69 @@ nonisolated enum ProjectAgentTools {
                 return .failure("Error writing file: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Carries out an approved delete or move, as long as the file is still the one that was
+    /// proposed. Deleting moves it to the Trash, so it can still be recovered by hand.
+    static func applyMove(_ proposal: ProjectFileMoveProposal, context: ProjectAgentContext) -> EditWriteResult {
+        let action = proposal.destination == nil ? "deleted" : "moved"
+
+        return withSecurityScope(context: context) {
+            guard case .text(let current) = readCurrentContent(atPath: proposal.path),
+                  current == proposal.content else {
+                return .conflict("Error: the file changed or went away after this was proposed, so it was NOT \(action). Read it again before deciding what to do with it.")
+            }
+
+            let url = URL(fileURLWithPath: proposal.path)
+
+            do {
+                guard let destination = proposal.destination else {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    return .applied(AppliedFileEdit(path: proposal.path, originalContent: current, newContent: nil))
+                }
+
+                guard isFree(destination, for: proposal.path) else {
+                    return .conflict("Error: a file now exists at the new path, so nothing was moved. move_file never overwrites a file.")
+                }
+
+                let destinationURL = URL(fileURLWithPath: destination)
+                try FileManager.default.createDirectory(
+                    at: destinationURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.moveItem(at: url, to: destinationURL)
+
+                return .applied(AppliedFileEdit(
+                    path: destination,
+                    originalContent: current,
+                    newContent: current,
+                    movedFrom: proposal.path
+                ))
+            } catch let error as NSError {
+                if error.domain == NSCocoaErrorDomain && error.code == NSFileWriteNoPermissionError {
+                    return .permissionDenied
+                }
+                return .failure("Error: the file was not \(action). \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Whether a file could go to `path` without replacing anything. Its own name in different
+    /// capitals counts as free: on most Macs that's the same file, so the move is a rename.
+    private static func isFree(_ path: String, for source: String) -> Bool {
+        var destinationInfo = stat()
+
+        // Not following links, so a link that points nowhere still counts as something there.
+        guard lstat(path, &destinationInfo) == 0 else {
+            return true
+        }
+
+        var sourceInfo = stat()
+
+        return path.caseInsensitiveCompare(source) == .orderedSame
+            && lstat(source, &sourceInfo) == 0
+            && sourceInfo.st_dev == destinationInfo.st_dev
+            && sourceInfo.st_ino == destinationInfo.st_ino
     }
 
     nonisolated struct EditConflict: Error, Sendable {
@@ -476,17 +665,25 @@ nonisolated enum ProjectAgentTools {
 
     /// Whether a file is still exactly as the agent left it, and so is safe to restore.
     static func canRestore(_ restoration: FileRestoration, context: ProjectAgentContext) -> Bool {
+        let location = restoration.location
+
         guard !restoration.hasOutsideChanges,
-              resolveSafePath(restoration.path, context: context) == restoration.path else {
+              resolveSafePath(restoration.path, context: context) == restoration.path,
+              resolveSafePath(location, context: context) == location else {
             return false
         }
 
         return withSecurityScope(context: context) {
-            guard case .text(let current) = readCurrentContent(atPath: restoration.path) else {
+            switch (readCurrentContent(atPath: location), restoration.expectedContent) {
+            case (.text(let current), let expected?) where current == expected:
+                // A file that was moved can only go back if nothing has taken its old place.
+                return restoration.movedTo.map { isFree(restoration.path, for: $0) } ?? true
+            case (.missing, nil):
+                // The agent deleted it, and nothing has been put there since.
+                return true
+            default:
                 return false
             }
-
-            return current == restoration.expectedContent
         }
     }
 
@@ -501,8 +698,21 @@ nonisolated enum ProjectAgentTools {
             let url = URL(fileURLWithPath: restoration.path)
 
             do {
+                // A file that was deleted or moved may have left no folder behind.
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+
+                if let movedTo = restoration.movedTo {
+                    try FileManager.default.moveItem(at: URL(fileURLWithPath: movedTo), to: url)
+                }
+
                 if let targetContent = restoration.targetContent {
-                    try Data(targetContent.utf8).write(to: url, options: [])
+                    // A file that was only moved already has the right content.
+                    if targetContent != restoration.expectedContent {
+                        try Data(targetContent.utf8).write(to: url, options: [])
+                    }
                 } else {
                     // The agent created this file. Use the Trash so it can still be recovered.
                     try FileManager.default.trashItem(at: url, resultingItemURL: nil)
@@ -518,7 +728,12 @@ nonisolated enum ProjectAgentTools {
         }
     }
 
-    private static func readFile(arguments: [String: Any], context: ProjectAgentContext) -> String {
+    /// - Parameter characterLimit: The most this call may return. Lines are shown whole up to
+    ///   it, with room left for the note that says where to read on from. Cut off after the
+    ///   fact, that note was lost, along with which lines had been shown.
+    private static func readFile(arguments: [String: Any], context: ProjectAgentContext, characterLimit: Int) -> String {
+        let lineBudget = max(500, min(characterLimit, maxToolResultCharacters) - 150)
+
         guard let relativePath = arguments["path"] as? String else {
             return "Error: missing 'path' argument."
         }
@@ -576,20 +791,33 @@ nonisolated enum ProjectAgentTools {
             let startIndex = requestedOffset - 1
             // Clamped before adding, so a huge requested limit can't overflow.
             let endIndex = startIndex + min(requestedLimit, totalLines - startIndex)
-            let slice = lines[startIndex..<endIndex]
+            // Number the lines so the model can reason about and cite exact locations. Whole
+            // lines only, up to the size limit, so "read on from here" never skips any.
+            var shown: [String] = []
+            var characters = 0
 
-            // Number the lines so the model can reason about and cite exact locations.
-            var rendered = slice.enumerated()
-                .map { offset, line in "\(startIndex + offset + 1)\t\(line)" }
-                .joined(separator: "\n")
+            for index in startIndex..<endIndex {
+                let numbered = "\(index + 1)\t\(lines[index])"
 
-            // Guard against a single pathological long-line file blowing the context.
-            if rendered.count > maxToolResultCharacters {
-                rendered = String(rendered.prefix(maxToolResultCharacters)) + "\n… [truncated]"
+                // The first line is always shown, so reading on can't get stuck.
+                if !shown.isEmpty, characters + numbered.count + 1 > lineBudget {
+                    break
+                }
+
+                shown.append(numbered)
+                characters += numbered.count + 1
             }
 
-            if endIndex < totalLines {
-                rendered += "\n\n… \(totalLines - endIndex) more lines. Read them with offset: \(endIndex + 1)."
+            let shownEnd = startIndex + shown.count
+            var rendered = shown.joined(separator: "\n")
+
+            // One very long line on its own.
+            if rendered.count > lineBudget {
+                rendered = String(rendered.prefix(lineBudget)) + "\n… [line cut short]"
+            }
+
+            if shownEnd < totalLines {
+                rendered += "\n\n… \(totalLines - shownEnd) more lines. Read them with offset: \(shownEnd + 1)."
             }
 
             return rendered
@@ -674,7 +902,8 @@ nonisolated enum ProjectAgentTools {
         }
 
         return withSecurityScope(context: context) {
-            let files = projectFiles(under: rootPath)
+            let (files, sawEveryFile) = projectFiles(under: rootPath)
+            let stoppedEarly = sawEveryFile ? "" : scanLimitNote
             let projectRoot = context.rootPath
 
             let matches = files.compactMap { fullPath -> String? in
@@ -689,7 +918,7 @@ nonisolated enum ProjectAgentTools {
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
 
             guard !matches.isEmpty else {
-                return "No files found\(nameFilter.map { $0.isEmpty ? "" : " matching '\($0)'" } ?? "")."
+                return "No files found\(nameFilter.map { $0.isEmpty ? "" : " matching '\($0)'" } ?? "")." + stoppedEarly
             }
 
             let capped = matches.prefix(500)
@@ -699,7 +928,42 @@ nonisolated enum ProjectAgentTools {
                 output += "\n… and \(matches.count - capped.count) more."
             }
 
-            return output
+            return output + stoppedEarly
+        }
+    }
+
+    /// Builds the project's search index ahead of the agent's first `semantic_search`. Cheap
+    /// once it's built: only files that changed are read again.
+    static func warmUpSemanticIndex(context: ProjectAgentContext) {
+        withSecurityScope(context: context) {
+            CodebaseIndex.shared(for: context.rootPath).warmUp(files: projectFiles(under: context.rootPath).files)
+        }
+    }
+
+    private static func semanticSearch(arguments: [String: Any], context: ProjectAgentContext) -> String {
+        guard let query = (arguments["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty else {
+            return "Error: 'semantic_search' requires a non-empty 'query' argument."
+        }
+
+        let limit = min(max(intArgument(arguments["limit"]) ?? 8, 1), 20)
+        let index = CodebaseIndex.shared(for: context.rootPath)
+
+        return withSecurityScope(context: context) {
+            let (files, sawEveryFile) = projectFiles(under: context.rootPath)
+            let results = index.search(query, in: files, projectRoot: context.rootPath, limit: limit)
+            let size = index.size
+            let method = CodebaseIndex.hasEmbeddings ? "by meaning and words" : "by words (this Mac has no sentence embeddings)"
+            let footer = "\n\n(Searched \(size.sections.formatted()) sections of \(size.files.formatted()) files, \(method).)" + (sawEveryFile ? "" : scanLimitNote)
+
+            guard !results.isEmpty else {
+                return "Nothing matched “\(query)”. Try other words, or search_files for exact text." + footer
+            }
+
+            let body = results.map { result in
+                "\(result.path):\(result.startLine)-\(result.endLine)\n\(result.preview)"
+            }.joined(separator: "\n\n")
+
+            return "\(results.count) sections for “\(query)”, best first:\n\n" + body + footer
         }
     }
 
@@ -733,7 +997,8 @@ nonisolated enum ProjectAgentTools {
 
         return withSecurityScope(context: context) {
             let projectRoot = context.rootPath
-            let files = projectFiles(under: rootPath)
+            let (files, sawEveryFile) = projectFiles(under: rootPath)
+            let stoppedEarly = sawEveryFile ? "" : scanLimitNote
 
             var resultLines: [String] = []
             var matchCount = 0
@@ -832,22 +1097,39 @@ nonisolated enum ProjectAgentTools {
             }
 
             guard !resultLines.isEmpty else {
-                return "No matches for '\(query)'."
+                return "No matches for '\(query)'." + stoppedEarly
             }
 
             let header = "\(matchCount) match\(matchCount == 1 ? "" : "es") in \(filesWithMatches) file\(filesWithMatches == 1 ? "" : "s"):\n"
-            return header + resultLines.joined(separator: "\n")
+            return header + resultLines.joined(separator: "\n") + stoppedEarly
         }
     }
 
+    /// Added to a result when the walk stopped at the limit, so "no matches" isn't taken to
+    /// mean the whole project.
+    private static let scanLimitNote = "\n(Only the first \(maxFilesToScan) files were looked through, so this may be incomplete. Give a `path` to look in one folder.)"
+
     /// Recursively collects readable file paths under `rootPath`, skipping ignored
     /// directories and hidden files. Caller must already hold the security scope.
-    private static func projectFiles(under rootPath: String) -> [String] {
+    ///
+    /// - Returns: The files, and whether that's all of them. False if it stopped at the limit.
+    private static func projectFiles(under rootPath: String) -> (files: [String], sawEveryFile: Bool) {
         let fileManager = FileManager.default
+        var isFolder: ObjCBool = false
+
+        // A path to one file looks through just that file.
+        if fileManager.fileExists(atPath: rootPath, isDirectory: &isFolder), !isFolder.boolValue {
+            return ([rootPath], true)
+        }
+
         var results: [String] = []
         var stack = [rootPath]
 
-        while let current = stack.popLast(), results.count < maxFilesToScan {
+        while let current = stack.popLast() {
+            guard results.count < maxFilesToScan else {
+                return (results, false)
+            }
+
             guard let entries = try? fileManager.contentsOfDirectory(atPath: current) else {
                 continue
             }
@@ -855,7 +1137,7 @@ nonisolated enum ProjectAgentTools {
             for entry in entries where !entry.hasPrefix(".") {
                 // Checked here too: one folder can hold far more files than the limit.
                 guard results.count < maxFilesToScan else {
-                    break
+                    return (results, false)
                 }
 
                 let fullPath = (current as NSString).appendingPathComponent(entry)
@@ -876,7 +1158,7 @@ nonisolated enum ProjectAgentTools {
             }
         }
 
-        return results
+        return (results, true)
     }
 
     private static func relativeDisplayPath(_ fullPath: String, projectRoot: String) -> String {
@@ -901,6 +1183,10 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(relativePath)' is outside the project or invalid.")
         }
 
+        guard !isInsideGitFolder(resolvedPath) else {
+            return .text(gitFolderError)
+        }
+
         let originalContent: String?
 
         switch withSecurityScope(context: context, { readCurrentContent(atPath: resolvedPath) }) {
@@ -917,10 +1203,172 @@ nonisolated enum ProjectAgentTools {
                 id: UUID(),
                 path: resolvedPath,
                 originalContent: originalContent,
-                proposedContent: content,
+                // A file with Windows line endings keeps them.
+                proposedContent: originalContent.map { usesWindowsLineEndings($0) } == true
+                    ? withWindowsLineEndings(content)
+                    : content,
                 toolCallID: toolCallID
             )
         )
+    }
+
+    // MARK: - Deleting and moving
+
+    private static func deleteFile(
+        arguments: [String: Any],
+        toolCallID: String,
+        context: ProjectAgentContext
+    ) -> ToolExecutionResult {
+        guard let relativePath = arguments["path"] as? String else {
+            return .text("Error: 'delete_file' requires a 'path' argument.")
+        }
+
+        switch movableFile(relativePath, tool: "delete_file", context: context) {
+        case .failure(let refusal):
+            return .text(refusal.message)
+        case .success(let file):
+            return .pendingMove(ProjectFileMoveProposal(
+                id: UUID(),
+                path: file.path,
+                destination: nil,
+                content: file.content,
+                toolCallID: toolCallID
+            ))
+        }
+    }
+
+    private static func moveFile(
+        arguments: [String: Any],
+        toolCallID: String,
+        context: ProjectAgentContext
+    ) -> ToolExecutionResult {
+        guard let from = arguments["from"] as? String, let to = arguments["to"] as? String else {
+            return .text("Error: 'move_file' requires 'from' and 'to' arguments.")
+        }
+
+        guard let destination = resolveSafePath(to, context: context) else {
+            return .text("Error: '\(to)' is outside the project or invalid.")
+        }
+
+        guard !isInsideGitFolder(destination) else {
+            return .text(gitFolderError)
+        }
+
+        let file: (path: String, content: String)
+
+        switch movableFile(from, tool: "move_file", context: context) {
+        case .failure(let refusal):
+            return .text(refusal.message)
+        case .success(let found):
+            file = found
+        }
+
+        guard file.path != destination else {
+            return .text("Error: 'from' and 'to' are the same path, so there is nothing to move.")
+        }
+
+        let refusal: String? = withSecurityScope(context: context) {
+            var isDirectory: ObjCBool = false
+            let isFolder = FileManager.default.fileExists(atPath: destination, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+
+            // "Sources/" is how `mv` is told to keep the name, but here 'to' is the whole path.
+            if isFolder || to.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/") {
+                return "Error: '\(to)' is a folder. Give the file's whole new path, including its name."
+            }
+
+            return isFree(destination, for: file.path)
+                ? nil
+                : "Error: '\(to)' already exists, and move_file never overwrites a file. Choose another path, or delete that file first if this one should replace it."
+        }
+
+        if let refusal {
+            return .text(refusal)
+        }
+
+        return .pendingMove(ProjectFileMoveProposal(
+            id: UUID(),
+            path: file.path,
+            destination: destination,
+            content: file.content,
+            toolCallID: toolCallID
+        ))
+    }
+
+    /// The file a delete or move is about: one text file in the project. Text only, because
+    /// its content is what tells whether it changed later, and what puts a deleted file back.
+    private static func movableFile(
+        _ relativePath: String,
+        tool: String,
+        context: ProjectAgentContext
+    ) -> Result<(path: String, content: String), EditConflict> {
+        guard let path = resolveSafePath(relativePath, context: context) else {
+            return .failure(EditConflict(message: "Error: '\(relativePath)' is outside the project or invalid."))
+        }
+
+        guard !isInsideGitFolder(path) else {
+            return .failure(EditConflict(message: gitFolderError))
+        }
+
+        return withSecurityScope(context: context) {
+            var isDirectory: ObjCBool = false
+
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
+                return .failure(EditConflict(message: "Error: '\(relativePath)' does not exist."))
+            }
+
+            guard !isDirectory.boolValue else {
+                return .failure(EditConflict(message: "Error: '\(relativePath)' is a folder. \(tool) works on one file at a time, not on folders."))
+            }
+
+            // Moving a link can break it, and putting one back would write a plain file.
+            guard !ProjectFileAccess.isSymbolicLink(atPath: path) else {
+                return .failure(EditConflict(message: "Error: '\(relativePath)' is a symbolic link, which \(tool) doesn't handle."))
+            }
+
+            guard case .text(let content) = readCurrentContent(atPath: path) else {
+                return .failure(EditConflict(message: "Error: '\(relativePath)' isn't a text file, or is too large (over 8MB). \(tool) only handles text files, so that what it does can always be undone."))
+            }
+
+            return .success((path, content))
+        }
+    }
+
+    // MARK: - Edit safety
+
+    private static let gitFolderError = "Error: files inside .git can't be edited, deleted, or moved, because Git runs what some of them say. Use git commands instead."
+
+    /// Git's own folder holds settings and hooks that run programs, so an edit there could
+    /// run a command without asking.
+    private static func isInsideGitFolder(_ path: String) -> Bool {
+        (path as NSString).pathComponents.contains { $0.caseInsensitiveCompare(".git") == .orderedSame }
+    }
+
+    /// Whether every line of the text ends the Windows way (CR LF).
+    static func usesWindowsLineEndings(_ text: String) -> Bool {
+        var lineFeeds = 0
+        var pairs = 0
+        var previous: UInt8 = 0
+
+        for byte in text.utf8 {
+            if byte == 0x0A {
+                lineFeeds += 1
+
+                if previous == 0x0D {
+                    pairs += 1
+                }
+            }
+
+            previous = byte
+        }
+
+        return pairs > 0 && pairs == lineFeeds
+    }
+
+    /// Models write plain line breaks. This changes them to Windows ones, unless the text
+    /// already has some.
+    static func withWindowsLineEndings(_ text: String) -> String {
+        text.utf8.contains(0x0D) ? text : text.replacingOccurrences(of: "\n", with: "\r\n", options: .literal)
     }
 
     /// Surgical edit: replace one exact, unique snippet inside an existing file. Produces
@@ -942,6 +1390,10 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(relativePath)' is outside the project or invalid.")
         }
 
+        guard !isInsideGitFolder(resolvedPath) else {
+            return .text(gitFolderError)
+        }
+
         guard !oldStr.isEmpty else {
             return .text("Error: 'old_str' must not be empty. Use edit_file to create or fully replace a file.")
         }
@@ -956,7 +1408,17 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(relativePath)' does not exist, is too large (over 8MB), or is not a readable text file. Use edit_file to create it.")
         }
 
-        let occurrences = originalContent.components(separatedBy: oldStr).count - 1
+        var oldText = oldStr
+        var newText = newStr
+        var occurrences = originalContent.components(separatedBy: oldText).count - 1
+
+        // In a file with Windows line endings, text written with plain line breaks is never
+        // found. Matching the file's endings finds it, and keeps them in what's written.
+        if occurrences == 0, usesWindowsLineEndings(originalContent), oldStr.utf8.contains(0x0A), !oldStr.utf8.contains(0x0D) {
+            oldText = withWindowsLineEndings(oldStr)
+            newText = withWindowsLineEndings(newStr)
+            occurrences = originalContent.components(separatedBy: oldText).count - 1
+        }
 
         guard occurrences > 0 else {
             return .text("Error: 'old_str' was not found in '\(relativePath)'. Read the file again and copy the target text exactly, including whitespace and indentation. Do NOT include the line-number prefixes that read_file adds — they are not part of the file.")
@@ -966,7 +1428,7 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: 'old_str' appears \(occurrences) times in '\(relativePath)'. Include more surrounding context so it matches exactly one location.")
         }
 
-        let proposedContent = originalContent.replacingOccurrences(of: oldStr, with: newStr)
+        let proposedContent = originalContent.replacingOccurrences(of: oldText, with: newText)
 
         return .pendingEdit(
             ProjectFileEditProposal(
@@ -975,7 +1437,7 @@ nonisolated enum ProjectAgentTools {
                 originalContent: originalContent,
                 proposedContent: proposedContent,
                 toolCallID: toolCallID,
-                replacement: TextReplacement(oldText: oldStr, newText: newStr)
+                replacement: TextReplacement(oldText: oldText, newText: newText)
             )
         )
     }
@@ -995,7 +1457,8 @@ nonisolated enum ProjectAgentTools {
             command: command,
             toolCallID: toolCallID,
             timeout: min(max(timeout, 1), TerminalCommandRunner.maximumTimeout),
-            riskReason: CommandPolicy.riskReason(for: command)
+            riskReason: CommandPolicy.riskReason(for: command),
+            runsInBackground: arguments["run_in_background"] as? Bool ?? false
         ))
     }
 

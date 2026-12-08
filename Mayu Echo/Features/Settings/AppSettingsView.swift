@@ -4,7 +4,7 @@ import SwiftUI
 enum SettingsPane: String, CaseIterable, Identifiable {
     case appearance, notifications, privacy
     case models, responses
-    case agent, context, instructions
+    case agent, mcp, context, instructions
     case shortcuts
 
     static let storageKey = "mayu.settings.pane.v2"
@@ -19,6 +19,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .models: return "Models"
         case .responses: return "Responses"
         case .agent: return "Agent"
+        case .mcp: return "MCP servers"
         case .context: return "Context"
         case .instructions: return "Instructions"
         case .shortcuts: return "Shortcuts"
@@ -33,6 +34,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .models: return "cpu"
         case .responses: return "slider.horizontal.3"
         case .agent: return "terminal"
+        case .mcp: return "puzzlepiece.extension"
         case .context: return "text.page"
         case .instructions: return "text.document"
         case .shortcuts: return "keyboard"
@@ -44,7 +46,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .appearance, .notifications, .privacy: return 0
         case .models, .responses: return 1
-        case .agent, .context, .instructions: return 2
+        case .agent, .mcp, .context, .instructions: return 2
         case .shortcuts: return 3
         }
     }
@@ -57,9 +59,10 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .privacy: return ["data", "provider", "saved", "logs", "keychain", "api keys", "delete", "finder"]
         case .models: return ["engine", "default model", "load", "memory", "download", "storage", "folder", "mlx", "gguf"]
         case .responses: return ["intelligence", "effort", "reply length", "tokens", "temperature", "top p", "defaults", "pictures", "image quality"]
-        case .agent: return ["build", "terminal", "commands", "approval", "allow", "run without asking", "auto", "web", "search", "internet", "browse", "helper agents", "subagents", "parallel"]
+        case .agent: return ["editor", "tab", "completion", "suggest", "autocomplete", "build", "terminal", "commands", "approval", "allow", "run without asking", "auto", "web", "search", "internet", "browse", "helper agents", "subagents", "parallel"]
+        case .mcp: return ["mcp", "server", "connector", "integration", "tools", "github", "claude", "cursor", "import", "plugin"]
         case .context: return ["context window", "context size", "memory", "project", "overview", "git", "status", "space", "tokens", "long chats", "compact", "summarize", "auto-compact"]
-        case .instructions: return ["rules", "agents.md", "claude.md", "cursor", "commands", "personal"]
+        case .instructions: return ["rules", "agents.md", "mayurules", "commands", "personal"]
         case .shortcuts: return ["keyboard", "keys"]
         }
     }
@@ -123,6 +126,7 @@ struct SettingsOverlay: View {
                         width: min(max(proxy.size.width - 80, 600), 1_000),
                         height: min(max(proxy.size.height - 56, 440), 760)
                     )
+                    .mayuPopIn()
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
@@ -237,6 +241,7 @@ struct SettingsOverlay: View {
         case .models: ModelSettings()
         case .responses: ResponseSettings()
         case .agent: AgentSettings()
+        case .mcp: MCPSettings()
         case .context: ContextSettings()
         case .instructions: InstructionSettings()
         case .shortcuts: ShortcutSettings()
@@ -274,6 +279,7 @@ private struct SettingsSidebarRow: View {
                 in: .rect(cornerRadius: MayuMetrics.smallRadius, style: .continuous)
             )
             .contentShape(.rect)
+            .animation(.mayuQuick, value: isSelected)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -284,7 +290,7 @@ private struct SettingsSidebarRow: View {
 // MARK: - Rows
 
 /// A page's title and its groups of rows.
-private struct SettingsSection<Content: View>: View {
+struct SettingsSection<Content: View>: View {
     let title: String?
     var footer: String?
     @ViewBuilder let content: Content
@@ -327,7 +333,7 @@ private struct SettingsSection<Content: View>: View {
 }
 
 /// A setting's title and what it does on the left, and its control on the right.
-private struct SettingsRow<Control: View>: View {
+struct SettingsRow<Control: View>: View {
     let title: String
     var detail: String?
     var tag: String?
@@ -368,7 +374,7 @@ private struct SettingsRow<Control: View>: View {
     }
 }
 
-private struct SettingsToggleRow: View {
+struct SettingsToggleRow: View {
     let title: String
     let detail: String
     @Binding var isOn: Bool
@@ -389,7 +395,7 @@ private struct SettingsToggleRow: View {
 }
 
 /// A row's value when it can't be changed here.
-private struct SettingsValue: View {
+struct SettingsValue: View {
     let text: String
 
     var body: some View {
@@ -742,7 +748,7 @@ private struct ResponseSettings: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsSection(
                 "Intelligence",
-                footer: "Higher levels think harder, if the model supports it. They also see more of your project, write longer replies, and draw pictures with the best image model, so they’re slower and can cost much more. Changing this resets the options below."
+                footer: "Higher levels think harder, if the model supports it. They also see more of your project and write longer replies, so they’re slower and can cost much more. Changing this resets the options below."
             ) {
                 SettingsRow("Intelligence", detail: "For new chats. Each chat keeps its own, chosen under the message box.") {
                     Picker("Intelligence", selection: Binding(
@@ -850,8 +856,19 @@ private struct AgentSettings: View {
             }
 
             SettingsSection(
+                "Editor",
+                footer: "Uses the chat’s model. Suggestions with a model on this Mac pause while the chat is writing a reply."
+            ) {
+                SettingsToggleRow(
+                    "Suggest code as you type",
+                    detail: "In Files, the editor shows what might come next in gray. Press Tab to accept it.",
+                    isOn: $appSettings.suggestCode
+                )
+            }
+
+            SettingsSection(
                 "Web",
-                footer: "Searches go to Google Search through your Gemini API or Vertex AI connection, so they need one, and Google counts them toward its usage. Pages are opened from your Mac, without your cookies. Addresses on this Mac or your local network are never opened."
+                footer: "Each chat uses only its own connection, never another one's key. Chats with a Google model search Google through their own connection, and Google counts the searches toward its usage. Every other chat, including ones with a model on this Mac, searches DuckDuckGo from your Mac, with no key. Pages are opened from your Mac, without your cookies. Addresses on this Mac or your local network are never opened."
             ) {
                 SettingsToggleRow(
                     "Search the web and open pages",
@@ -1081,11 +1098,11 @@ private struct InstructionSettings: View {
 
             SettingsSection(
                 "From your project",
-                footer: "Only the first instructions file found is used. Each .md file in a commands folder becomes a command, and $ARGUMENTS is replaced with what you type after it."
+                footer: "Only the first instructions file found is used. Each .md file in the commands folder becomes a command, and $ARGUMENTS is replaced with what you type after it. Instructions, rules and commands set up for other coding tools are read too."
             ) {
-                files("Instructions", detail: "Read at the start of every chat.", ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".mayurules"])
-                files("Rules", detail: "Used when they apply to the files involved.", [".mayu/rules", ".cursor/rules"])
-                files("Custom / commands", detail: "Your own commands for the message box.", [".mayu/commands", ".cursor/commands", ".claude/commands"])
+                files("Instructions", detail: "Read at the start of every chat.", ["AGENTS.md", ".mayurules"])
+                files("Rules", detail: "Used when they apply to the files involved.", [".mayu/rules"])
+                files("Custom / commands", detail: "Your own commands for the message box.", [".mayu/commands"])
             }
         }
     }
@@ -1134,6 +1151,15 @@ private struct ShortcutSettings: View {
                 shortcut("Mention a file, folder, or web page", "@")
                 shortcut("Mention certain lines", "@File.swift:10-20")
                 shortcut("Mention uncommitted changes", "@diff")
+            }
+
+            SettingsSection("In the file editor") {
+                shortcut("Save", "⌘S")
+                shortcut("Find in the file", "⌘F")
+                shortcut("Accept a suggestion", "⇥")
+                shortcut("Edit the selected lines, or write code here", "⌘K")
+                shortcut("Keep an edit", "⌘↩")
+                shortcut("Reject an edit, or hide a suggestion", "⎋")
             }
         }
     }

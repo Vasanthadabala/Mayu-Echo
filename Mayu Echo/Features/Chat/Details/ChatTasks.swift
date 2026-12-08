@@ -1,6 +1,6 @@
 import Foundation
 
-/// The work in one chat, for the Tasks section of its details: what's running now, and the
+/// The work in one chat, for the Background tasks section of its details: what's running now, and the
 /// commands and helper agents that have finished, like Claude's background tasks.
 nonisolated struct ChatTasks: Equatable, Sendable {
     struct Running: Identifiable, Equatable, Sendable {
@@ -50,6 +50,9 @@ nonisolated struct ChatTasks: Equatable, Sendable {
     var running: [Running] = []
     /// Newest first.
     var finished: [Finished] = []
+    /// What finished since the message being answered, while the agent is still working.
+    /// Newest first.
+    var finishedThisTurn: [Finished] = []
 
     var failedCount: Int {
         finished.filter { $0.status == .failed }.count
@@ -59,7 +62,19 @@ nonisolated struct ChatTasks: Equatable, Sendable {
         running.isEmpty && finished.isEmpty
     }
 
+    /// Leaves out finished work, such as what the user has cleared.
+    mutating func removeFinished(withIDs ids: Set<String>) {
+        guard !ids.isEmpty else {
+            return
+        }
+
+        finished.removeAll { ids.contains($0.id) }
+        finishedThisTurn.removeAll { ids.contains($0.id) }
+    }
+
     static let commandToolName = "run_terminal_command"
+    /// The start of a background command's task ID, which its own stop button stops.
+    static let backgroundTaskPrefix = "background:"
 
     static func make(
         messages: [LLMMessage],
@@ -68,7 +83,8 @@ nonisolated struct ChatTasks: Equatable, Sendable {
         todos: [AgentTodo],
         liveCommand: LiveCommand?,
         needsApproval: Bool,
-        subAgents: [SubAgentStatus] = []
+        subAgents: [SubAgentStatus] = [],
+        backgroundCommands: [BackgroundCommand.Snapshot] = []
     ) -> ChatTasks {
         var tasks = ChatTasks()
 
@@ -118,7 +134,37 @@ nonisolated struct ChatTasks: Equatable, Sendable {
             }
         }
 
-        tasks.finished = reported + finishedTasks(in: messages)
+        // Commands left running in the background, each with its own stop button. Once one
+        // ends, it's listed with the finished work.
+        for command in backgroundCommands where command.isRunning {
+            tasks.running.append(Running(
+                id: backgroundTaskPrefix + command.id,
+                kind: .command,
+                title: command.command,
+                startedAt: command.startedAt,
+                output: command.outputTail
+            ))
+        }
+
+        let endedInBackground = backgroundCommands.filter { !$0.isRunning }.reversed().map { command in
+            Finished(
+                id: backgroundTaskPrefix + command.id,
+                kind: .command,
+                title: command.command,
+                output: command.outputTail,
+                status: command.wasStopped ? .cancelled : (command.exitCode == 0 ? .succeeded : .failed),
+                duration: duration(of: (command.endedAt ?? Date()).timeIntervalSince(command.startedAt))
+            )
+        }
+
+        tasks.finished = endedInBackground + reported + finishedTasks(in: messages)
+
+        if isWorking {
+            // The results after the message being answered, read the same way so they match.
+            let turnStart = messages.lastIndex { $0.role == .user }.map { $0 + 1 } ?? 0
+            tasks.finishedThisTurn = reported + finishedTasks(in: Array(messages[turnStart...]))
+        }
+
         return tasks
     }
 

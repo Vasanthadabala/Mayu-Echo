@@ -768,8 +768,7 @@ struct VertexAISetupSheet: View {
     }
 
     private var defaultName: String {
-        let model = trimmed.modelID.split(separator: "/").last.map(String.init) ?? ""
-        return model.isEmpty ? "Vertex AI" : "\(model) (Vertex AI)"
+        APIProviderConfig.defaultVertexAIName(modelID: trimmed.modelID)
     }
 
     private func chooseKey(_ result: Result<URL, Error>) {

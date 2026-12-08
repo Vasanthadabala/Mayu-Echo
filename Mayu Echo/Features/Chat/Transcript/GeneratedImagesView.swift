@@ -54,7 +54,7 @@ private struct GeneratedImageView: View {
                     }
                 }
                 .onHover { isHovering = $0 }
-                .animation(.easeOut(duration: 0.12), value: isHovering)
+                .animation(.mayuQuick, value: isHovering)
                 .contentShape(.rect)
                 .onTapGesture { showImage(attachment) }
                 .pointerStyle(.link)

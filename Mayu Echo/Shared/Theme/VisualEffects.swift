@@ -20,7 +20,49 @@ private struct MayuFloatingPanel: ViewModifier {
     }
 }
 
+/// Grows and rises a little as it appears. Fades only, when the system's "Reduce motion"
+/// setting is on.
+private struct MayuPopIn: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isShown = false
+
+    func body(content: Content) -> some View {
+        let isSettled = isShown || reduceMotion
+
+        content
+            .scaleEffect(isSettled ? 1 : 0.97)
+            .offset(y: isSettled ? 0 : 8)
+            .onAppear {
+                withAnimation(.mayuPanel) {
+                    isShown = true
+                }
+            }
+    }
+}
+
+/// Shrinks a little while pressed. Nothing moves when "Reduce motion" is on.
+private struct MayuPressFeedback: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isPressed: Bool
+    let scale: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isPressed && !reduceMotion ? scale : 1)
+            .animation(.mayuQuick, value: isPressed)
+    }
+}
+
 extension View {
+    /// For a panel that opens over the window. Put the fade on whatever shows it.
+    func mayuPopIn() -> some View {
+        modifier(MayuPopIn())
+    }
+
+    func mayuPressFeedback(_ isPressed: Bool, scale: CGFloat = 0.97) -> some View {
+        modifier(MayuPressFeedback(isPressed: isPressed, scale: scale))
+    }
+
     func mayuFloatingPanel(radius: CGFloat = MayuMetrics.cardRadius) -> some View {
         modifier(MayuFloatingPanel(radius: radius))
     }

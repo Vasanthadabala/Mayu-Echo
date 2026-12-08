@@ -7,6 +7,8 @@ import SwiftUI
 /// sizes come from the space that's available, so nothing has to be negotiated with AppKit.
 struct SidePanelLayout<Content: View, Panel: View>: View {
     let isPresented: Bool
+    /// Takes all of the space, covering the content.
+    let isExpanded: Bool
     let sizing: SidePanelSizing
     let content: Content
     let panel: Panel
@@ -15,11 +17,13 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
 
     init(
         isPresented: Bool,
+        isExpanded: Bool = false,
         sizing: SidePanelSizing = .inspector,
         @ViewBuilder content: () -> Content,
         @ViewBuilder panel: () -> Panel
     ) {
         self.isPresented = isPresented
+        self.isExpanded = isExpanded
         self.sizing = sizing
         self.content = content()
         self.panel = panel()
@@ -34,9 +38,9 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
     var body: some View {
         GeometryReader { proxy in
             let available = proxy.size.width
-            let panelWidth = isPresented
-                ? sizing.panelWidth(preferred: liveWidth ?? preferredWidth, available: available)
-                : 0
+            let panelWidth = !isPresented
+                ? 0
+                : (isExpanded ? available : sizing.panelWidth(preferred: liveWidth ?? preferredWidth, available: available))
             let isShown = panelWidth > 0
             let coversContent = isShown && panelWidth >= available
 
@@ -52,7 +56,8 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
                     panel
                         .frame(width: panelWidth)
                         .frame(maxHeight: .infinity, alignment: .top)
-                        .background(Color.mayuSurface)
+                        // A floating panel draws its own card on the canvas.
+                        .background(sizing.isFloating ? Color.clear : Color.mayuSurface)
                         .overlay(alignment: .leading) {
                             if !coversContent {
                                 resizeHandle(currentWidth: panelWidth, available: available)
@@ -63,13 +68,15 @@ struct SidePanelLayout<Content: View, Panel: View>: View {
             }
             .frame(width: available, height: proxy.size.height, alignment: .trailing)
             .clipped()
-            .animation(.easeOut(duration: 0.18), value: isShown)
+            .animation(.mayuSmooth, value: isShown)
+            .animation(.mayuSmooth, value: isExpanded)
         }
     }
 
     private func resizeHandle(currentWidth: CGFloat, available: CGFloat) -> some View {
         Rectangle()
-            .fill(Color.mayuHairline)
+            // A floating panel's card has its own edge, so only the drag area is left.
+            .fill(sizing.isFloating ? Color.clear : Color.mayuHairline)
             .frame(width: 1)
             // Easier to grab than a thin line.
             .padding(.horizontal, 4)
@@ -116,6 +123,8 @@ nonisolated struct SidePanelSizing: Sendable {
     /// Whether the panel takes all of the space when there isn't room for both sides. If not,
     /// it isn't shown until there is.
     let coversWhenCramped: Bool
+    /// A card on the canvas rather than a column with its own background and edge.
+    var isFloating = false
 
     /// Changes, files, and edits.
     static let inspector = SidePanelSizing(
@@ -125,12 +134,14 @@ nonisolated struct SidePanelSizing: Sendable {
         coversWhenCramped: true
     )
 
-    /// A chat's details. Only useful beside the conversation, so it never covers it.
+    /// A chat's details, as a card beside the conversation. Only useful beside it, so it
+    /// never covers it.
     static let details = SidePanelSizing(
         storageKey: "mayu.detailsPanelWidth.v1",
-        defaultWidth: 290,
+        defaultWidth: 300,
         minimumWidth: 250,
-        coversWhenCramped: false
+        coversWhenCramped: false,
+        isFloating: true
     )
 
     /// Zero when the panel shouldn't be shown.

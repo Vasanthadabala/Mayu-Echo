@@ -131,6 +131,11 @@ nonisolated extension APIProviderConfig {
         URL(string: normalizedBaseURL)?.host?.lowercased() == "api.openai.com"
     }
 
+    /// Anthropic's own API, rather than another server that works like it.
+    var isAnthropic: Bool {
+        URL(string: normalizedBaseURL)?.host?.lowercased() == "api.anthropic.com"
+    }
+
     /// Gemini, through the Gemini API or Vertex AI, which needs its tool calls' signatures back.
     var isGoogleGemini: Bool {
         service != nil || URL(string: normalizedBaseURL)?.host?.lowercased().hasSuffix("googleapis.com") == true
@@ -139,6 +144,27 @@ nonisolated extension APIProviderConfig {
     /// Whether the saved secret is a Vertex AI API key, rather than a bearer credential.
     var usesGoogleAPIKey: Bool {
         service == .vertexAI && googleCloudAuth == .apiKey
+    }
+
+    /// The name a Vertex AI connection gets when the user doesn't type one: the model's own
+    /// name, such as "gemini-4-neon". The "Vertex AI" tag already says where it runs.
+    static func defaultVertexAIName(modelID: String) -> String {
+        let model = modelID.split(separator: "/").last.map(String.init) ?? ""
+        return model.isEmpty ? "Vertex AI" : model
+    }
+
+    /// Connections added before that were named "<model> (Vertex AI)". A name the user
+    /// typed is kept.
+    var withoutOldDefaultName: APIProviderConfig {
+        let oldDefault = "\(Self.defaultVertexAIName(modelID: modelID)) (Vertex AI)"
+
+        guard service == .vertexAI, name == oldDefault else {
+            return self
+        }
+
+        var config = self
+        config.name = Self.defaultVertexAIName(modelID: modelID)
+        return config
     }
 
     /// Who runs the server, for a tag beside the connection's name.
@@ -175,7 +201,7 @@ nonisolated enum APIProviderCatalog {
             return []
         }
 
-        return configs
+        return configs.map(\.withoutOldDefaultName)
     }
 
     static var allModels: [LLMModel] {

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftData
 import Testing
@@ -227,51 +228,78 @@ struct ImageViewerTests {
 
 @MainActor
 struct TerminalPanelTests {
-    @Test func onlyAPlainCDChangesTheFolder() {
-        #expect(TerminalSession.isDirectoryChange("cd app"))
-        #expect(TerminalSession.isDirectoryChange("cd"))
-        #expect(!TerminalSession.isDirectoryChange("cd app && make"))
-        #expect(!TerminalSession.isDirectoryChange("cdk deploy"))
-        #expect(!TerminalSession.isDirectoryChange("ls"))
+    @Test func aTerminalHasColorsAndTheDeveloperTools() {
+        let environment = TerminalShell.environment(
+            base: ["PATH": "/usr/bin:/bin", "NO_COLOR": "1", "PAGER": "cat", "TERM": "dumb", "HOME": "/Users/me"],
+            toolPaths: ["/opt/homebrew/bin"],
+            settingsFolder: URL(fileURLWithPath: "/tmp/settings")
+        )
+
+        #expect(environment.contains("TERM=xterm-256color"))
+        #expect(environment.contains("COLORTERM=truecolor"))
+        #expect(environment.contains("PATH=/opt/homebrew/bin:/usr/bin:/bin"))
+        #expect(environment.contains("MAYU_TOOL_PATH=/opt/homebrew/bin"))
+        #expect(environment.contains("ZDOTDIR=/tmp/settings"))
+        #expect(environment.contains("HOME=/Users/me"))
+        #expect(!environment.contains { $0.hasPrefix("NO_COLOR=") || $0.hasPrefix("PAGER=") })
     }
 
-    @Test func runsCommandsAndRemembersTheFolder() async throws {
+    /// Control-C and Control-\\ stand for signals, and nothing else does.
+    @Test func knowsWhichKeysAreSignals() {
+        #expect(TerminalSignals.signal(for: 3, interrupt: 3, quit: 0x1C) == SIGINT)
+        #expect(TerminalSignals.signal(for: 0x1C, interrupt: 3, quit: 0x1C) == SIGQUIT)
+        #expect(TerminalSignals.signal(for: 0x61, interrupt: 3, quit: 0x1C) == nil)
+        // Typing several characters at once, as pasting does, isn't a key press.
+        #expect(TerminalSignals.signal(for: [3, 3], terminal: -1) == nil)
+        #expect(TerminalSignals.signal(for: [3], terminal: -1) == SIGINT)
+    }
+
+    @Test func runsARealShellInTheProject() async throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TerminalPanelTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("app"), withIntermediateDirectories: true)
+            .appendingPathComponent("T-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let path = root.resolvingSymlinksInPath().path
-        let session = TerminalSession(projectPath: path, bookmarkData: nil)
+        let session = TerminalSession(projectPath: root.resolvingSymlinksInPath().path, bookmarkData: nil)
+        session.startIfNeeded()
+        #expect(session.isRunning)
+        #expect(session.shellProcessID > 0)
 
-        session.run("echo hello")
-        try await waitUntilDone(session)
-        #expect(session.entries.last?.output.contains("hello") == true)
-        #expect(session.entries.last?.note == nil)
+        // The shell works out the sum and the folder, so the text only appears if it ran.
+        session.type("echo \"sum=$((40+2)) term=$TERM in=$(basename \"$PWD\")\"\r")
+        try await waitFor("the command's output", screen: session) {
+            session.screenText.contains("sum=42 term=xterm-256color in=\(root.lastPathComponent)")
+        }
 
-        session.run("cd app")
-        try await waitUntilDone(session)
-        #expect(session.directory.hasSuffix("/app"))
-        #expect(session.promptDirectory == "\(root.lastPathComponent)/app")
+        // Control-C stops what's running, so the next command runs at once, not in 30 seconds.
+        session.type("sleep 30\r")
+        try await Task.sleep(for: .milliseconds(500))
+        session.type("\u{3}")
+        session.type("echo \"after=$((6*7))\"\r")
+        try await waitFor("the prompt after Control-C", screen: session, seconds: 5) {
+            session.screenText.contains("after=42")
+        }
 
-        session.run("exit 3")
-        try await waitUntilDone(session)
-        #expect(session.entries.last?.note == "Exited with code 3")
+        session.type("exit\r")
+        try await waitFor("the shell to end", screen: session) { session.hasEnded }
+        #expect(!session.isRunning)
 
-        session.run("clear")
-        #expect(session.entries.isEmpty)
-        #expect(session.history == ["echo hello", "cd app", "exit 3", "clear"])
+        session.restart()
+        #expect(session.isRunning)
+        session.type("exit\r")
+        try await waitFor("the restarted shell to end", screen: session) { session.hasEnded }
     }
 
-    private func waitUntilDone(_ session: TerminalSession) async throws {
-        let deadline = Date().addingTimeInterval(10)
+    private func waitFor(_ what: String, screen session: TerminalSession, seconds: TimeInterval = 15, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
 
-        while session.isRunning {
+        while !condition() {
             guard Date() < deadline else {
-                throw TestFailure("The command didn't finish")
+                let screen = session.screenText.split(separator: "\n").filter { !$0.allSatisfy(\.isWhitespace) }.joined(separator: "\n")
+                throw TestFailure("Timed out waiting for \(what). The screen shows:\n\(screen)")
             }
 
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(50))
         }
     }
 }
@@ -362,13 +390,55 @@ struct WebAccessTests {
         #expect((parts.first?["text"] as? String)?.hasPrefix("Search Google for: swift news") == true)
     }
 
-    @Test func onlyAGoogleConnectionSearches() {
+    /// A Google chat searches through its own connection. Every other chat searches without a
+    /// key, and never borrows the Google connection.
+    @Test func eachChatSearchesWithItsOwnConnectionOrNone() {
         let openRouter = Self.config("https://openrouter.ai/api/v1")
-        let openAI = Self.config(OpenAIModels.baseURL)
+        let ollama = Self.config("http://localhost:11434/v1")
         let gemini = Self.config(GoogleAI.geminiBaseURL, service: .gemini)
+        let all = [openRouter, ollama, gemini]
 
-        #expect(WebAccess.searchConnection(in: [openRouter, openAI, gemini])?.id == gemini.id)
-        #expect(WebAccess.searchConnection(in: [openRouter, openAI]) == nil)
+        func search(_ model: LLMModel, online: Bool = true, web: Bool = true) -> WebAccess.SearchMethod? {
+            ChatFeatures.choose(for: model, connections: all, isOnline: online, allowWebAccess: web).search
+        }
+
+        #expect(search(gemini.asLLMModel) == .google(gemini))
+        #expect(search(openRouter.asLLMModel) == .withoutKey)
+        #expect(search(ollama.asLLMModel) == .withoutKey)
+        #expect(search(LLMModel(id: "m", displayName: "MLX", provider: .mlx, repository: "m")) == .withoutKey)
+        // Offline, or with web access off, nothing searches.
+        #expect(search(gemini.asLLMModel, online: false) == nil)
+        #expect(search(openRouter.asLLMModel, web: false) == nil)
+    }
+
+    @Test func readsDuckDuckGosResults() {
+        let html = """
+        <div class="result results_links_deep result--ad"><a rel="nofollow" class="result__a" href="https://ads.example.com/">Ad</a></div>
+        <div class="result results_links results_links_deep web-result ">
+          <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://www.swift.org/">Official <b>site</b></a></h2>
+          <a class="result__snippet" href="https://www.swift.org/">Swift is a general&#x27;purpose &amp; fast language.</a>
+        </div>
+        <div class="result results_links results_links_deep web-result ">
+          <h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FSwift&amp;rut=abc">Swift - Wikipedia</a></h2>
+        </div>
+        <div class="result results_links results_links_deep web-result ">
+          <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://www.swift.org/">Official site again</a></h2>
+        </div>
+        """
+
+        let results = WebAccess.parseDuckDuckGo(html, limit: 8)
+        #expect(results.map(\.url) == ["https://www.swift.org/", "https://en.wikipedia.org/wiki/Swift"])
+        #expect(results.first?.title == "Official site")
+        #expect(results.first?.snippet == "Swift is a general'purpose & fast language.")
+        #expect(WebAccess.parseDuckDuckGo(html, limit: 1).count == 1)
+
+        let text = WebAccess.resultText(query: "swift", results: results)
+        #expect(text.contains("1. Official site — https://www.swift.org/"))
+
+        // Only the search itself is sent, as a form.
+        let request = WebAccess.duckDuckGoRequest("c++ & swift")
+        #expect(request.httpMethod == "POST")
+        #expect(String(decoding: request.httpBody ?? Data(), as: UTF8.self) == "q=c%2B%2B%20%26%20swift")
     }
 
     @Test func followsOnlyGooglesRedirects() {
@@ -410,21 +480,24 @@ struct WebAccessTests {
     @Test func refusesBadRequestsWithoutTheNetwork() async {
         let local = await WebAccess.run(
             ToolCallRequest(id: "1", name: WebAccess.fetchToolName, argumentsJSON: #"{"url":"http://localhost:3000"}"#),
-            characterLimit: 1_000
+            characterLimit: 1_000,
+            search: .withoutKey
         )
         let empty = await WebAccess.run(
             ToolCallRequest(id: "2", name: WebAccess.searchToolName, argumentsJSON: #"{"query":"  "}"#),
-            characterLimit: 1_000
+            characterLimit: 1_000,
+            search: .withoutKey
         )
 
         let noConnection = await WebAccess.run(
             ToolCallRequest(id: "3", name: WebAccess.searchToolName, argumentsJSON: #"{"query":"swift"}"#),
-            characterLimit: 1_000
+            characterLimit: 1_000,
+            search: nil
         )
 
         #expect(local.hasPrefix("Error") && local.contains("local network"))
         #expect(empty.hasPrefix("Error"))
-        #expect(noConnection.hasPrefix("Error") && noConnection.contains("Google connection"))
+        #expect(noConnection.hasPrefix("Error") && noConnection.contains("can't be searched"))
     }
 
     private static func config(_ baseURL: String, service: APIService? = nil) -> APIProviderConfig {
@@ -800,5 +873,101 @@ struct SubAgentsTests {
         #expect(tasks.finished.map(\.title) == ["CPU"])
         #expect(tasks.finished.first?.duration == "45s")
         #expect(tasks.finished.first?.kind == .agent)
+    }
+}
+
+struct ModelInstructionsTests {
+    @Test func theModelIsToldWhatItCantDo() {
+        // Without an image model, it can still draw illustrations as SVG, which the chat shows.
+        let noImages = PromptInstructions(canGenerateImages: false).promptSection
+        #expect(noImages.contains("You can't create photos or other pictures in this chat"))
+        #expect(noImages.contains("```svg"))
+        #expect(!PromptInstructions(canGenerateImages: true).promptSection.contains("You can't create photos"))
+        #expect(PromptInstructions(isOffline: true).promptSection.contains("no internet connection"))
+    }
+}
+
+@MainActor
+struct SVGDrawingTests {
+    /// While a model writes an SVG, its place shows it's being drawn instead of the code.
+    @Test func knowsAnSVGIsBeingWritten() {
+        #expect(SVGPicture.isBeingWritten("<svg width=\"400\" height=\"350\" xmlns", language: "svg"))
+        #expect(SVGPicture.isBeingWritten("<sv", language: "svg"))
+        #expect(SVGPicture.isBeingWritten("", language: "svg"))
+        #expect(SVGPicture.isBeingWritten("<svg viewBox=\"0 0 10 10\">", language: ""))
+        #expect(SVGPicture.isBeingWritten("<?xml version=\"1.0\"?>\n<svg", language: "xml"))
+        // Other code stays code.
+        #expect(!SVGPicture.isBeingWritten("let x = 1", language: "swift"))
+        #expect(!SVGPicture.isBeingWritten("<div>", language: "html"))
+        #expect(!SVGPicture.isBeingWritten("", language: "html"))
+    }
+
+    @Test func keepsThePicturesShapeWhileItsDrawn() {
+        func isClose(_ ratio: CGFloat?, to expected: Double) -> Bool {
+            ratio.map { abs(Double($0) - expected) < 0.0001 } ?? false
+        }
+
+        #expect(isClose(SVGPicture.aspectRatio(of: "<svg width=\"400\" height=\"350\" xmlns=\"http://www.w3.org/2000/svg\">"), to: 400.0 / 350.0))
+        #expect(isClose(SVGPicture.aspectRatio(of: "<svg viewBox=\"0 0 1600 900\" width=\"100%\">"), to: 1600.0 / 900.0))
+        #expect(SVGPicture.aspectRatio(of: "<svg xmlns=\"http://www.w3.org/2000/svg\">") == nil)
+        #expect(SVGPicture.aspectRatio(of: "<svg width=\"40") == nil)
+    }
+
+    @Test func modelsDontExplainTheirSVG() {
+        let note = PromptInstructions(canGenerateImages: false).promptSection
+        #expect(note.contains("not as code, so don't explain the code"))
+    }
+}
+
+@MainActor
+struct SelectableTextTests {
+    /// Paragraphs, headings, and lists next to each other are one run of text, so they can be
+    /// selected together. Code stands on its own.
+    @Test func groupsTextBlocksIntoOneRun() {
+        let blocks = MarkdownParser.parse("# Title\n\nFirst paragraph.\n\n- one\n- two\n\n```swift\nlet x = 1\n```\n\nAfter the code.")
+        let segments = MarkdownView.segments(of: blocks)
+
+        #expect(segments.count == 3)
+        if case .text(let run) = segments[0] { #expect(run.count == 4) } else { Issue.record("Expected text first") }
+        if case .block(.code) = segments[1] {} else { Issue.record("Expected the code block") }
+        if case .text(let run) = segments[2] { #expect(run.count == 1) } else { Issue.record("Expected text last") }
+    }
+
+    @Test func keepsTheFormatting() throws {
+        let blocks = MarkdownParser.parse("Some **bold** and `code` with a [link](https://example.com).\n\n1. First")
+        let text = MarkdownText.attributedString(for: blocks) { _, _ in 12 }
+
+        #expect(text.string == "Some bold and code with a link.\n1.\tFirst")
+
+        let bold = try #require(text.attribute(.font, at: (text.string as NSString).range(of: "bold").location, effectiveRange: nil) as? NSFont)
+        #expect(bold.fontDescriptor.symbolicTraits.contains(.bold))
+        let code = try #require(text.attribute(.font, at: (text.string as NSString).range(of: "code").location, effectiveRange: nil) as? NSFont)
+        #expect(code.isFixedPitch)
+        #expect(text.attribute(.link, at: (text.string as NSString).range(of: "link").location, effectiveRange: nil) != nil)
+    }
+
+    /// It's measured like the text it shows: narrower means taller, and a bubble hugs its text.
+    @Test func measuresItsText() {
+        let text = MarkdownText.plain(String(repeating: "word ", count: 60))
+        let wide = SelectableText.size(of: text, width: 600)
+        let narrow = SelectableText.size(of: text, width: 200)
+
+        #expect(wide.height > 0)
+        #expect(narrow.height > wide.height)
+        #expect(SelectableText.size(of: MarkdownText.plain("Hi"), width: 600).width < 40)
+    }
+}
+
+struct GoogleSearchModelsTests {
+    /// Not every model can search with Google, so search starts with the one that last worked,
+    /// then the chat's own, then the others the connection offers, quick Flash ones first.
+    @Test func triesTheModelsInOrder() {
+        let offered = ["gemini-3.1-pro", "gemini-3.5-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+
+        #expect(SearchModelLists.order(own: "gemini-4-hydrogen", working: nil, offered: offered)
+            == ["gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro"])
+        #expect(SearchModelLists.order(own: "gemini-4-hydrogen", working: "gemini-3.5-flash", offered: offered).prefix(2)
+            == ["gemini-3.5-flash", "gemini-4-hydrogen"])
+        #expect(SearchModelLists.order(own: "", working: nil, offered: []).isEmpty)
     }
 }

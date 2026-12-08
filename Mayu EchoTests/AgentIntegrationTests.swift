@@ -484,6 +484,39 @@ struct AgentTests {
         #expect(calls.sorted() == results.sorted())
     }
 
+    /// A server the agent starts keeps running while it carries on, and it reads the output.
+    @Test func commandsCanKeepRunningInTheBackground() async throws {
+        let session = try Session(script: [
+            .tools([("run_terminal_command", ["command": "echo ready; while true; do sleep 1; done", "run_in_background": true])]),
+            .tools([(BackgroundCommandTools.readToolName, ["id": "bg1"])]),
+            .text("The server is running.")
+        ])
+        session.viewModel.send("Start the server")
+        try await session.wait("the command") { session.viewModel.pendingProposals.count == 1 }
+
+        guard case .command(let command)? = session.viewModel.pendingProposals.first else {
+            Issue.record("Expected a command")
+            return
+        }
+
+        #expect(command.runsInBackground)
+        session.viewModel.approve(session.viewModel.pendingProposals[0])
+        try await session.finish()
+
+        let results = session.viewModel.messages.filter { $0.role == .tool }.map(\.content)
+        #expect(results.count == 2)
+        #expect(results.first?.hasPrefix("Started in the background as bg1.") == true)
+        #expect(results.last?.hasPrefix("bg1 is still running") == true)
+
+        // It keeps running after the turn, and its output reaches Background tasks.
+        try await session.wait("its output") { session.viewModel.backgroundCommands.first?.outputTail.contains("ready") == true }
+        #expect(session.viewModel.backgroundCommands.first?.isRunning == true)
+
+        session.viewModel.stopBackgroundCommand("bg1")
+        try await session.wait("it to stop") { session.viewModel.backgroundCommands.first?.isRunning == false }
+        #expect(session.viewModel.backgroundCommands.first?.wasStopped == true)
+    }
+
     @Test func stopEndsAnApprovedCommand() async throws {
         let session = try Session(script: [
             .tools([("run_terminal_command", ["command": "sleep 2; touch finished.txt"])])
@@ -578,6 +611,120 @@ struct AgentTests {
         #expect(session.project.read("a.txt") == "one")
     }
 
+    // MARK: Deleting and moving files
+
+    private static let deleteAndMove: [(name: String, arguments: [String: Any])] = [
+        ("delete_file", ["path": "a.txt"]),
+        ("move_file", ["from": "b.txt", "to": "dir/c.txt"])
+    ]
+
+    @Test func deletesAndMovesWaitForApprovalLikeEdits() async throws {
+        let session = try Session(["a.txt": "one", "b.txt": "two"], script: [
+            .tools(Self.deleteAndMove), .text("Done.")
+        ])
+        session.viewModel.send("Tidy up")
+        try await session.wait("both proposals") { session.viewModel.pendingProposals.count == 2 }
+
+        let proposals = session.viewModel.pendingProposals
+        #expect(proposals.allSatisfy { $0.isEdit })
+        #expect(session.project.exists("a.txt") && session.project.exists("b.txt"), "Nothing happens before a decision")
+
+        session.viewModel.reject(proposals[0])
+        session.viewModel.approve(proposals[1])
+        try await session.finish()
+
+        #expect(session.project.read("a.txt") == "one")
+        #expect(!session.project.exists("b.txt"))
+        #expect(session.project.read("dir/c.txt") == "two")
+
+        let results = session.viewModel.messages.filter { $0.role == .tool }
+        #expect(results.first?.content.hasPrefix(ToolOutcome.rejectedPrefix) == true)
+        #expect(results.last?.content == "File moved.")
+        #expect(session.lastReply == "Done.")
+        expectValid(session.viewModel.messages)
+    }
+
+    @Test func checkpointsPutBackDeletedAndMovedFiles() async throws {
+        let session = try Session(["a.txt": "one", "b.txt": "two"], mode: .acceptEdits, script: [
+            .tools(Self.deleteAndMove),
+            .tools([("str_replace", ["path": "dir/c.txt", "old_str": "two", "new_str": "three"])]),
+            .text("Done.")
+        ])
+        session.viewModel.send("Tidy up")
+        try await session.finish()
+        #expect(!session.project.exists("a.txt") && !session.project.exists("b.txt"))
+        #expect(session.project.read("dir/c.txt") == "three")
+
+        // Where the file came from is saved with the chat, so this still works after a restart.
+        let saved = try session.reloadedMessages()
+        #expect(saved.contains { $0.diffMovedFromPath == session.project.path("b.txt") })
+        #expect(saved.contains { $0.toolName == "delete_file" && $0.diffOriginalContent == "one" && $0.diffProposedContent == nil })
+
+        let message = session.viewModel.messages[0]
+        #expect(session.viewModel.hasFileEdits(after: message.id))
+        let preview = try #require(session.viewModel.checkpointPreview(for: message.id))
+        #expect(preview.restorable.map(\.path) == [session.project.path("a.txt"), session.project.path("b.txt")])
+        #expect(preview.conflicts.isEmpty)
+        #expect(!session.project.exists("a.txt"), "A preview must not change anything")
+
+        #expect(session.viewModel.restoreCheckpoint(preview)?.content == "Tidy up", "\(session.viewModel.notice ?? "")")
+        #expect(session.project.read("a.txt") == "one")
+        #expect(session.project.read("b.txt") == "two")
+        #expect(!session.project.exists("dir/c.txt"))
+        #expect(session.viewModel.messages.isEmpty)
+    }
+
+    @Test func whatChangedAfterADeleteOrMoveIsLeftAlone() async throws {
+        let session = try Session(["a.txt": "one", "b.txt": "two"], mode: .acceptEdits, script: [
+            .tools(Self.deleteAndMove), .text("Done.")
+        ])
+        session.viewModel.send("Tidy up")
+        try await session.finish()
+
+        // The user put a new file where the deleted one was, and worked on the moved one.
+        session.project.write("a.txt", "my new file")
+        session.project.write("dir/c.txt", "two, plus my work")
+
+        let changes = session.viewModel.messages.filter { $0.diffPath != nil }
+        #expect(changes.count == 2)
+        #expect(!session.viewModel.undoEdit(changes[0]))
+        #expect(!session.viewModel.undoEdit(changes[1]))
+
+        let preview = try #require(session.viewModel.checkpointPreview(for: session.viewModel.messages[0].id))
+        #expect(preview.restorable.isEmpty)
+        #expect(preview.conflicts.count == 2)
+        _ = session.viewModel.restoreCheckpoint(preview)
+
+        #expect(session.project.read("a.txt") == "my new file")
+        #expect(session.project.read("dir/c.txt") == "two, plus my work")
+        #expect(!session.project.exists("b.txt"))
+        // Named as they are now: the moved file is c.txt, wherever it used to be.
+        #expect(session.viewModel.notice?.contains("a.txt, c.txt") == true)
+    }
+
+    @Test func undoPutsBackADeletedFileAndAMovedOne() async throws {
+        let session = try Session(["a.txt": "one", "b.txt": "two"], mode: .acceptEdits, script: [
+            .tools(Self.deleteAndMove), .text("Done.")
+        ])
+        session.viewModel.send("Tidy up")
+        try await session.finish()
+
+        let changes = session.viewModel.messages.filter { $0.diffPath != nil }
+        #expect(changes.map(\.toolName) == ["delete_file", "move_file"])
+
+        #expect(session.viewModel.undoEdit(changes[1]), "\(session.viewModel.notice ?? "")")
+        #expect(session.project.read("b.txt") == "two")
+        #expect(!session.project.exists("dir/c.txt"))
+
+        #expect(session.viewModel.undoEdit(changes[0]), "\(session.viewModel.notice ?? "")")
+        #expect(session.project.read("a.txt") == "one")
+
+        // Both steps now say they were undone, and a checkpoint has nothing left to do.
+        let results = session.viewModel.messages.filter { $0.role == .tool }
+        #expect(results.allSatisfy { ToolActivityStatus(message: $0) == .undone })
+        #expect(!session.viewModel.hasFileEdits(after: session.viewModel.messages[0].id))
+    }
+
     private static func toolNames(inRequest index: Int) -> [String] {
         let requests = ScriptedProvider.requests
         let tools = requests.indices.contains(index) ? requests[index]["tools"] as? [[String: Any]] ?? [] : []
@@ -623,6 +770,53 @@ struct AgentTests {
         #expect(helpers.map(\.title) == ["Memory", "CPU"])
         #expect(helpers.allSatisfy { $0.kind == .agent && $0.status == .succeeded })
         #expect(session.viewModel.messages.contains { $0.toolCalls?.first.map { ToolCallSummary(call: $0).title } == "Ran 2 helper agents" })
+    }
+
+    @Test func helperAgentsTryAgainWhenTheConnectionDrops() async throws {
+        let session = try Session(["a.txt": "LEAK"], mode: .ask, script: [
+            .tools([("run_agents", ["agents": [["title": "Memory", "task": "Look for leaks"]]])]),
+            .dropConnection([]),
+            .text("Found a leak in a.txt"),
+            .text("Done.")
+        ])
+        session.viewModel.send("Audit")
+        try await session.finish()
+
+        #expect(session.lastReply == "Done.")
+        let result = ScriptedProvider.messages(inRequest: 3).last?["content"] as? String ?? ""
+        #expect(result.contains("## Agent 1: Memory — done"))
+    }
+
+    /// A chat only uses its own connection. The scripted model's can't draw, so the chat doesn't
+    /// draw, even if another connection could; it searches without a key, and is told it can't
+    /// draw.
+    @Test func eachChatUsesOnlyItsOwnConnection() async throws {
+        NetworkWatcher.shared.force(online: true)
+        defer { NetworkWatcher.shared.force(online: nil) }
+
+        let session = try Session(script: [.text("I can't draw here, but here's a description.")])
+        session.viewModel.send("Draw a bowl of oatmeal")
+        try await session.finish()
+
+        let system = ScriptedProvider.messages(inRequest: 0).first?["content"] as? String ?? ""
+        #expect(system.contains("You can't create photos or other pictures in this chat"))
+        #expect(system.contains("as SVG"))
+        let tools = Self.toolNames(inRequest: 0)
+        #expect(!tools.contains(ImageGeneration.toolName))
+        #expect(tools.contains(WebAccess.searchToolName) && tools.contains(WebAccess.fetchToolName))
+    }
+
+    /// Sleep drops every connection, and a long task can outlast the Mac's idle time.
+    @Test func keepsTheMacAwakeWhileWorking() async throws {
+        let session = try Session(script: [.hang])
+        #expect(!session.viewModel.isKeepingMacAwake)
+
+        session.viewModel.send("Think for a long time")
+        try await session.wait("the reply to start") { session.viewModel.isGenerating }
+        #expect(session.viewModel.isKeepingMacAwake)
+
+        session.viewModel.cancel()
+        #expect(!session.viewModel.isKeepingMacAwake)
     }
 
     @Test func helperAgentsCanOnlyRead() async throws {
@@ -730,17 +924,70 @@ struct AgentTests {
         session.viewModel.send("1")
         session.viewModel.send("2")
         try await session.wait("the request") { ScriptedProvider.requests.count == 1 }
+        // Sent while the agent works, it's set to join the work.
+        #expect(session.viewModel.queuedPrompts.map(\.sendsAtNextStep) == [true])
         session.viewModel.cancel()
         try await Task.sleep(for: .milliseconds(200))
 
         #expect(!session.viewModel.isGenerating)
         #expect(session.viewModel.turnError == nil, "Stopping isn't an error")
         #expect(session.viewModel.queuedPrompts.map(\.text) == ["2"])
+        // With the agent stopped, it waits as usual, and won't join some later turn.
+        #expect(session.viewModel.queuedPrompts.map(\.sendsAtNextStep) == [false])
         #expect(session.viewModel.messages.map(\.content) == ["1"], "The empty reply should be removed")
 
         session.viewModel.sendQueuedPromptNow(session.viewModel.queuedPrompts[0])
         try await session.finish()
         #expect(session.lastReply == "Second.")
+    }
+
+    /// A message sent while the agent works doesn't stop it, or wait for it to finish: as in
+    /// Claude Code, it joins the work at the agent's next step, and the agent reads it, told
+    /// when it arrived, before carrying on.
+    @Test func aMessageSentWhileWorkingJoinsTheNextStep() async throws {
+        let session = try Session(["a.txt": "one"], script: [
+            .tools([("read_file", ["path": "a.txt"])]),
+            .text("Read it, and checked b too.")
+        ])
+        session.viewModel.send("Read a.txt")
+        session.viewModel.send("Also check b")
+
+        // It's still working, with the message waiting for the next step.
+        #expect(session.viewModel.isGenerating)
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["Also check b"])
+        #expect(session.viewModel.queuedPrompts.map(\.sendsAtNextStep) == [true])
+
+        try await session.wait("the reply") { session.lastReply == "Read it, and checked b too." && !session.viewModel.isGenerating }
+
+        // The second request has the tool's result, then the message, and nothing was stopped.
+        let second = ScriptedProvider.messages(inRequest: 1)
+        let roles = second.compactMap { $0["role"] as? String }
+        #expect(Array(roles.suffix(2)) == ["tool", "user"])
+        let joined = try #require(second.last?["content"] as? String)
+        #expect(joined.contains("Also check b"))
+        #expect(joined.contains("while you were working"), "The agent should know when it arrived")
+        #expect(session.viewModel.turnError == nil)
+
+        // The chat shows it as written, where it joined: after the step and before the answer.
+        let messages = session.viewModel.messages
+        let index = try #require(messages.firstIndex { $0.content == "Also check b" })
+        #expect(messages[..<index].contains { $0.role == .tool })
+        #expect(messages[(index + 1)...].map(\.content).filter { !$0.isEmpty } == ["Read it, and checked b too."])
+        #expect(session.viewModel.queuedPrompts.isEmpty)
+        #expect(ScriptedProvider.requests.count == 2)
+    }
+
+    /// If the agent finishes before its next step, the message is simply the next one sent.
+    @Test func aMessageSentWhileWorkingGoesNextIfTheAgentFinishesFirst() async throws {
+        let session = try Session(script: [.text("First."), .text("Second."), .text("Third.")])
+        session.viewModel.send("1")
+        session.viewModel.send("2")
+        session.viewModel.send("3")
+        #expect(session.viewModel.queuedPrompts.map(\.sendsAtNextStep) == [true, true])
+
+        try await session.wait("every reply") { session.lastReply == "Third." && !session.viewModel.isGenerating }
+        #expect(session.viewModel.messages.map(\.content) == ["1", "First.", "2", "Second.", "3", "Third."])
+        #expect(session.viewModel.turnError == nil)
     }
 
     @Test func errorsStayOutOfTheChatAndCanBeRetried() async throws {
@@ -750,12 +997,16 @@ struct AgentTests {
             .text("Recovered.")
         ])
         session.viewModel.send("Read it")
+        // A message joins the work at the next step, so it's in the chat before the error. A
+        // command can't join, so it waits for the agent to finish.
         session.viewModel.send("Next")
+        session.viewModel.send("$ ls")
         try await session.finish()
 
         #expect(session.viewModel.turnError == "The server broke")
         #expect(!session.viewModel.messages.contains { $0.content.contains("server broke") })
-        #expect(session.viewModel.queuedPrompts.count == 1, "The queue should wait after an error")
+        #expect(session.viewModel.messages.contains { $0.role == .user && $0.content == "Next" })
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["$ ls"], "The queue should wait after an error")
 
         session.viewModel.removeQueuedPrompt(session.viewModel.queuedPrompts[0])
         session.viewModel.retry()
@@ -902,6 +1153,54 @@ struct AgentTests {
         #expect(try session.reloadedMessages().isEmpty)
     }
 
+    /// The agent asks the user to decide, waits whatever the mode, and gets the answer back.
+    @Test func theAgentCanAskTheUserAndWaitForTheAnswer() async throws {
+        let session = try Session(mode: .auto, script: [
+            .tools([(UserQuestions.toolName, [
+                "question": "Which database should I use?",
+                "options": [["label": "SQLite (Recommended)", "description": "Simple and local"], ["label": "Postgres"]]
+            ])]),
+            .text("Going with SQLite.")
+        ])
+
+        session.viewModel.send("Set up storage")
+        try await session.wait("the question") { !session.viewModel.pendingProposals.isEmpty }
+
+        guard case .question(let question)? = session.viewModel.pendingProposals.first else {
+            Issue.record("Expected a question")
+            return
+        }
+
+        #expect(question.question.text == "Which database should I use?")
+        #expect(question.question.options.map(\.label) == ["SQLite (Recommended)", "Postgres"])
+        #expect(session.viewModel.isGenerating, "The turn waits for the answer, even in Auto")
+
+        session.viewModel.answer(session.viewModel.pendingProposals[0], choices: ["SQLite (Recommended)"], note: "keep it in the app folder")
+        try await session.finish()
+
+        let result = session.viewModel.messages.first { $0.role == .tool && $0.toolName == UserQuestions.toolName }?.content
+        #expect(result == "The user chose: SQLite (Recommended)\nThey added: keep it in the app folder")
+        #expect(session.lastReply == "Going with SQLite.")
+        // The question is offered to the model as a tool.
+        let tools = (ScriptedProvider.requests.first?["tools"] as? [[String: Any]] ?? []).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+        #expect(tools.contains(UserQuestions.toolName))
+    }
+
+    @Test func skippingAQuestionLetsTheAgentCarryOn() async throws {
+        let session = try Session(script: [
+            .tools([(UserQuestions.toolName, ["question": "Tabs or spaces?", "options": ["Tabs", "Spaces"]])]),
+            .text("Spaces, then.")
+        ])
+
+        session.viewModel.send("Format the file")
+        try await session.wait("the question") { !session.viewModel.pendingProposals.isEmpty }
+        session.viewModel.reject(session.viewModel.pendingProposals[0])
+        try await session.finish()
+
+        let result = session.viewModel.messages.first { $0.role == .tool && $0.toolName == UserQuestions.toolName }?.content
+        #expect(result == UserQuestions.skippedText)
+    }
+
     @Test func terminalCommandsCanBeFollowedByAQuestion() async throws {
         let session = try Session(["a.txt": "x"], script: [.text("One file.")])
         session.viewModel.send("$ ls")
@@ -1013,7 +1312,8 @@ struct AgentTests {
             #expect(request["max_tokens"] as? Int == 128_000)
             #expect(request["temperature"] == nil)
             // If these changed partway through, Claude could reject its own thinking.
-            #expect(request["system"] as? String == requests[0]["system"] as? String)
+            #expect(request["system"] != nil)
+            #expect(ScriptedProvider.json(request["system"] ?? "") == ScriptedProvider.json(requests[0]["system"] ?? ""))
             #expect(ScriptedProvider.json(request["tools"] ?? "") .count == ScriptedProvider.json(requests[0]["tools"] ?? "").count)
         }
 
@@ -1056,6 +1356,75 @@ struct AgentTests {
         let retry = try #require(ScriptedProvider.requests.last)
         #expect(!ScriptedProvider.json(retry["messages"] ?? "").contains("sig-one"))
         #expect(retry["thinking"] != nil && retry["output_config"] != nil, "Only the old thinking should be left out")
+    }
+
+    // MARK: Prompt caching
+
+    /// Where a request's cache breakpoints are in its conversation, as "message.block".
+    private static func cacheMarks(_ request: [String: Any]) -> [String] {
+        (request["messages"] as? [[String: Any]] ?? []).enumerated().flatMap { index, message in
+            (message["content"] as? [[String: Any]] ?? []).enumerated()
+                .filter { $0.element["cache_control"] as? [String: String] == ["type": "ephemeral"] }
+                .map { "\(index).\($0.offset)" }
+        }
+    }
+
+    @Test func claudeReadsEachStepFromTheCache() async throws {
+        let usage: [String: Any] = [
+            "input_tokens": 50, "cache_read_input_tokens": 4_000, "cache_creation_input_tokens": 300, "output_tokens": 1
+        ]
+        let session = try Session(
+            ["a.txt": "CONTENT"], mode: .ask, format: .anthropicCompatible, modelInfo: Self.claudeInfo,
+            script: [Self.claudeToolReply("one"), Self.claudeToolReply("two"), .events([
+                ScriptedProvider.json(["type": "message_start", "message": ["usage": usage]]),
+                ScriptedProvider.json(["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": ""]]),
+                ScriptedProvider.json(["type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": "Done."]]),
+                ScriptedProvider.json(["type": "message_delta", "delta": ["stop_reason": "end_turn"], "usage": ["output_tokens": 12]]),
+                ScriptedProvider.json(["type": "message_stop"])
+            ])]
+        )
+        session.viewModel.send("Read a.txt twice")
+        try await session.finish()
+        #expect(session.lastReply == "Done." && session.viewModel.turnError == nil)
+
+        let requests = ScriptedProvider.requests
+        try #require(requests.count == 3)
+
+        for request in requests {
+            #expect(ScriptedProvider.json(request).components(separatedBy: "\"cache_control\"").count - 1 <= 4)
+            #expect((request["tools"] as? [[String: Any]])?.last?["cache_control"] != nil)
+            #expect((request["system"] as? [[String: Any]])?.last?["cache_control"] != nil)
+        }
+
+        // The first request ends at the user's message. Each later one ends at the results of
+        // the step before, and marks where the last request ended, to read up to there.
+        #expect(requests.map(Self.cacheMarks) == [["0.0"], ["0.0", "2.0"], ["2.0", "4.0"]])
+
+        let reply = try #require(session.viewModel.messages.last { $0.role == .assistant })
+        let stats = try #require(session.viewModel.generationStats[reply.id])
+        #expect(stats.inputTokens == 4_350 && stats.outputTokens == 12)
+        #expect(stats.cachedInputTokens == 4_000 && stats.cacheWriteTokens == 300)
+        #expect(stats.details.contains("\(4_000.formatted()) of them read from the provider's cache"))
+    }
+
+    @Test func stopsCachingForAServerThatRejectsIt() async throws {
+        let session = try Session(format: .anthropicCompatible, script: [
+            .error(400, "system.0.cache_control: Extra inputs are not permitted"),
+            Self.claudeText("One."),
+            Self.claudeText("Two.")
+        ])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.lastReply == "One." && session.viewModel.turnError == nil)
+
+        // The next request to this connection doesn't have to fail first.
+        session.viewModel.send("Again")
+        try await session.finish()
+        #expect(session.lastReply == "Two.")
+
+        let requests = ScriptedProvider.requests.map { ScriptedProvider.json($0) }
+        #expect(requests.map { $0.contains("cache_control") } == [true, false, false])
+        #expect(ScriptedProvider.requests.dropFirst().allSatisfy { $0["system"] is String })
     }
 
     @Test func remembersAModelsReplyLimitAndThinkingLevels() async throws {

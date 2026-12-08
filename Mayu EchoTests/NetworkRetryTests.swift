@@ -15,8 +15,20 @@ struct NetworkRetryTests {
         #expect(!NetworkRetry.isTransient(CancellationError()))
     }
 
-    @Test func waitsLongerEachTime() {
-        #expect((1...NetworkRetry.maximumRetries).map(NetworkRetry.delay(beforeRetry:)) == [2, 5, 10])
+    @Test func waitsLongerEachTimeAndNeverGivesUp() {
+        #expect((1...7).map(NetworkRetry.delay(beforeRetry:)) == [2, 4, 8, 15, 30, 30, 30])
+        // After a long while it tries once a minute, for as long as it takes.
+        #expect(NetworkRetry.delay(beforeRetry: 11) == 60)
+        #expect(NetworkRetry.delay(beforeRetry: 500) == 60)
+    }
+
+    /// These mean there's no internet, so the work waits for it instead of failing.
+    @Test func knowsWhenThereIsNoInternet() {
+        #expect(NetworkRetry.isOffline(URLError(.cannotFindHost)))
+        #expect(NetworkRetry.isOffline(URLError(.notConnectedToInternet)))
+        #expect(NetworkRetry.isOffline(URLError(.dnsLookupFailed)))
+        #expect(!NetworkRetry.isOffline(URLError(.networkConnectionLost)))
+        #expect(!NetworkRetry.isOffline(URLError(.timedOut)))
     }
 
     // MARK: - Gemini's thinking
@@ -85,5 +97,29 @@ struct NetworkRetryTests {
         )
         request.effort = effort
         return request.payload(adjustments: adjustments)
+    }
+}
+
+struct ConnectionKeepAliveTests {
+    /// Quiet connections were being closed after about 20 seconds, so while a reply is on its
+    /// way the connection to that server is kept busy, once for all the replies sharing it.
+    @Test func keepsEachServersConnectionBusyWhileRepliesAreOnTheirWay() throws {
+        let keepAlive = ConnectionKeepAlive.shared
+        let vertex = try #require(URL(string: "https://keepalive-test.example.com/v1/projects/p/locations/global/endpoints/openapi"))
+
+        let first = try #require(keepAlive.begin(vertex))
+        #expect(first == "https://keepalive-test.example.com")
+        let second = try #require(keepAlive.begin(vertex))
+        #expect(keepAlive.isKeepingBusy(first))
+
+        keepAlive.end(second)
+        #expect(keepAlive.isKeepingBusy(first))
+        keepAlive.end(first)
+        #expect(!keepAlive.isKeepingBusy(first))
+
+        // Servers on this Mac don't need it.
+        #expect(keepAlive.begin(try #require(URL(string: "http://127.0.0.1:11434/v1"))) == nil)
+        #expect(keepAlive.begin(try #require(URL(string: "https://scripted.localhost/v1"))) == nil)
+        #expect(ConnectionKeepAlive.interval < 20)
     }
 }

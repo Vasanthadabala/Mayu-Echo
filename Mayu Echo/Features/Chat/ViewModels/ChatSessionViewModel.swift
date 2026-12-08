@@ -3,39 +3,70 @@ import Foundation
 import Combine
 import SwiftData
 
-/// A model-proposed action (file edit or shell command) awaiting the user's decision.
+/// A model-proposed action (file edit, delete, move, or shell command) awaiting the user's
+/// decision.
 enum PendingToolProposal: Identifiable {
     case edit(ProjectFileEditProposal)
+    case move(ProjectFileMoveProposal)
     case command(ProjectCommandProposal)
+    /// A tool on one of the user's MCP servers.
+    case external(ExternalToolProposal)
+    /// A question for the user, with choices.
+    case question(QuestionProposal)
 
     var id: UUID {
         switch self {
         case .edit(let proposal): return proposal.id
+        case .move(let proposal): return proposal.id
         case .command(let proposal): return proposal.id
+        case .external(let proposal): return proposal.id
+        case .question(let proposal): return proposal.id
         }
     }
 
     var toolCallID: String {
         switch self {
         case .edit(let proposal): return proposal.toolCallID
+        case .move(let proposal): return proposal.toolCallID
         case .command(let proposal): return proposal.toolCallID
+        case .external(let proposal): return proposal.toolCallID
+        case .question(let proposal): return proposal.toolCallID
         }
     }
 
+    /// A change to a file, which a checkpoint can undo: an edit, a delete, or a move.
     var isEdit: Bool {
-        if case .edit = self {
-            return true
+        switch self {
+        case .edit, .move: return true
+        case .command, .external, .question: return false
         }
-
-        return false
     }
 }
 
-/// A message written while the agent was busy, sent when it finishes.
+/// The agent's question, waiting for the user's answer.
+struct QuestionProposal: Identifiable {
+    let id = UUID()
+    let toolCallID: String
+    let question: UserQuestions.Question
+}
+
+/// A call to a tool on one of the user's MCP servers, waiting for the user's go-ahead.
+struct ExternalToolProposal: Identifiable {
+    let id = UUID()
+    let toolCallID: String
+    let tool: ExternalToolSpec
+    let argumentsJSON: String
+}
+
+/// A message written while the agent was busy. It joins the work at the agent's next step,
+/// or is sent when the agent finishes.
 struct QueuedPrompt: Identifiable, Equatable {
     let id = UUID()
     let text: String
     let attachments: [MessageAttachment]
+    /// It joins the work at the agent's next step, or goes first when the turn ends. Set when
+    /// it's sent while the agent works, unless it's a command (see `send`).
+    var sendsAtNextStep = false
 }
 
 /// Everything one agent turn needs. It's captured when the turn starts, so changing the
@@ -52,11 +83,19 @@ private struct AgentTurn {
     /// The full request so far, including each tool call and its result. It's shortened to
     /// fit the context window only when sent, so nothing is lost for good.
     var requestMessages: [LLMMessage] = []
+    /// Where this turn's first message is in `requestMessages`. Later user messages (a nudge,
+    /// or one sent while the agent worked) are part of the same turn.
+    var turnStart: Int?
+    /// Messages that joined the turn and mention something with @, which is loaded before the
+    /// next reply: where each is in `requestMessages`, and its text.
+    var joinedMentions: [(index: Int, text: String)] = []
     var iteration = 0
     /// What each step asked for, to notice an agent that keeps making the same request.
     var stepSignatures: [String] = []
     /// How many times the agent was asked to carry on after stopping short.
     var nudges = 0
+    /// How the chat searches the web, if it does (see `ChatFeatures`).
+    var searchMethod: WebAccess.SearchMethod?
 }
 
 /// A turn that's paused until the user decides on every proposed action.
@@ -84,7 +123,9 @@ final class ChatSessionViewModel: ObservableObject {
     }
 
     @Published private(set) var messages: [LLMMessage] = []
-    @Published private(set) var isGenerating = false
+    @Published private(set) var isGenerating = false {
+        didSet { updateKeepAwake() }
+    }
     @Published private(set) var isCompacting = false
     @Published private(set) var availableModels: [LLMModel]
     @Published var selectedModel: LLMModel
@@ -101,18 +142,40 @@ final class ChatSessionViewModel: ObservableObject {
 
             // Each chat keeps its own mode, including when the agent changes it, like after
             // a plan.
-            if let activeItem, activeItem.agentMode != agentMode.rawValue {
+            // A project only keeps a mode the user chose for it (see `chooseMode`). Its blank
+            // page shows the mode chosen last, which isn't a choice for the project.
+            if let activeItem, !activeItem.isProject, activeItem.agentMode != agentMode.rawValue {
                 activeItem.agentMode = agentMode.rawValue
             }
         }
     }
-    /// File edits and shell commands proposed by the model that are awaiting approval.
-    @Published private(set) var pendingProposals: [PendingToolProposal] = []
+    /// The part of an edit the user kept, when they didn't keep all of it.
+    private struct PartialEdit {
+        let content: String
+        let note: String
+    }
+
+    /// Edits accepted in part, by proposal, until they're made.
+    private var partialEdits: [UUID: PartialEdit] = [:]
+    /// The user's answers to the agent's questions, by question, until they're sent.
+    private var answers: [UUID: String] = [:]
+    /// Commands the agent left running, like a dev server, by their IDs ("bg1").
+    private var runningInBackground: [String: BackgroundCommand] = [:]
+    private var backgroundCount = 0
+    private var isBackgroundRefreshScheduled = false
+    /// The commands left running in the background, and ones that have ended, oldest first.
+    @Published private(set) var backgroundCommands: [BackgroundCommand.Snapshot] = []
+    /// File changes and shell commands proposed by the model that are awaiting approval.
+    @Published private(set) var pendingProposals: [PendingToolProposal] = [] {
+        didSet { updateKeepAwake() }
+    }
     /// The in-progress edit_file content, updated live as it streams in.
     @Published private(set) var liveEditPreview: LiveEditPreview?
     @Published private(set) var liveCommand: LiveCommand?
     /// The agent's current task list.
     @Published private(set) var todos: [AgentTodo] = []
+    /// The sentence that says what the task list's plan is, if the agent wrote one.
+    @Published private(set) var todoSummary: String?
     /// Messages waiting for the agent to finish.
     @Published private(set) var queuedPrompts: [QueuedPrompt] = []
     /// Speed and token counts for responses generated since the app opened.
@@ -125,11 +188,33 @@ final class ChatSessionViewModel: ObservableObject {
     private var turnOutputCharacters = 0
     /// Why the last turn failed. Kept out of the transcript so the model never reads an error
     /// as something it said.
-    @Published private(set) var turnError: String?
+    @Published private(set) var turnError: String? {
+        didSet {
+            if turnError == nil {
+                failedToSummarize = false
+            }
+        }
+    }
+    /// Whether `turnError` is from summarizing, so Try Again summarizes again. Asking for a
+    /// reply instead would replace the last one.
+    private var failedToSummarize = false
     /// A short status message, such as the result of restoring a checkpoint.
     @Published var notice: String?
     /// Set by `/clear`, so the view can ask before deleting anything.
-    @Published var isConfirmingClear = false
+    @Published var isConfirmingClear = false {
+        didSet {
+            // Once the user has answered, the messages queued behind a `/clear` go on. Just
+            // after, so a confirmed clear has happened by then.
+            if oldValue, !isConfirmingClear, queueWaitsForClear {
+                Task { @MainActor [weak self] in
+                    self?.queueWaitsForClear = false
+                    self?.sendQueuedPrompts()
+                }
+            }
+        }
+    }
+    /// Whether queued messages are waiting for the answer to a queued `/clear`.
+    private var queueWaitsForClear = false
     @Published private(set) var slashCommands = SlashCommandCatalog.builtIns
 
     private let engine: LocalAIEngineRouter
@@ -205,6 +290,34 @@ final class ChatSessionViewModel: ObservableObject {
         activeItemID
     }
 
+    /// Whether this session's chat has been deleted, such as from another window.
+    var isChatDeleted: Bool {
+        activeItem.map { $0.isDeleted || $0.modelContext == nil } ?? false
+    }
+
+    /// Stops, and lets go of a chat that's already been deleted, without writing to it.
+    func detachFromDeletedChat() {
+        // The chat's saved messages went with it.
+        persistedMessages = [:]
+        activeItem = nil
+        cancel()
+        activeItemID = nil
+        messages = []
+        queuedPrompts = []
+        turnError = nil
+        notice = nil
+    }
+
+    /// The settings that say what an agent may do. They reach every chat at once, including
+    /// ones working in the background, so turning something off stops it there too.
+    func applyPermissions(from settings: AppSettings) {
+        allowTerminalCommands = settings.allowTerminalCommands
+        allowWebAccess = settings.allowWebAccess
+        requireTerminalConfirmation = settings.requireTerminalConfirmation
+        commandAllowlist = settings.commandAllowlist
+        allowParallelAgents = settings.allowParallelAgents
+    }
+
     func configure(item: Item?, modelContext: ModelContext) {
         self.modelContext = modelContext
         refreshAvailableModels()
@@ -220,6 +333,10 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         cancel()
+        // They belong to the chat that started them.
+        stopAllBackgroundCommands()
+        runningInBackground = [:]
+        backgroundCommands = []
 
         if let activeItemID {
             savedQueues[activeItemID] = queuedPrompts.isEmpty ? nil : queuedPrompts
@@ -234,11 +351,28 @@ final class ChatSessionViewModel: ObservableObject {
         isConfirmingClear = false
         loadSavedMessages()
         refreshSlashCommands()
+        warmUpSemanticIndex()
+    }
+
+    /// Indexes the project for `semantic_search` in the background, so the agent's first
+    /// search doesn't wait.
+    private func warmUpSemanticIndex() {
+        guard let projectPath = activeProjectPath else {
+            return
+        }
+
+        let context = ProjectAgentContext(rootPath: projectPath, bookmarkData: activeProjectBookmarkData)
+
+        Task.detached(priority: .utility) {
+            ProjectAgentTools.warmUpSemanticIndex(context: context)
+        }
     }
 
     // MARK: - Sending
 
-    /// Sends a message, or queues it if the agent is busy.
+    /// Sends a message. While the agent is busy, it joins the work at the agent's next step,
+    /// as in Claude Code, and the agent decides whether it's about the work at hand or a
+    /// request for after it. Commands like /clear or `$ ls` wait until the agent finishes.
     func send(_ text: String, attachments: [MessageAttachment] = []) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -247,9 +381,32 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         if isGenerating {
-            queuedPrompts.append(QueuedPrompt(text: prompt, attachments: attachments))
+            var queued = QueuedPrompt(text: prompt, attachments: attachments)
+            queued.sendsAtNextStep = canJoinTurn(queued)
+            queuedPrompts.append(queued)
         } else {
             dispatch(prompt, attachments: attachments)
+        }
+    }
+
+    /// Whether sending this adds to the conversation. Some commands only change a setting
+    /// (`/plan` by itself), or have nothing to act on before a chat has started (`/clear`,
+    /// `/compact`), so a blank page doesn't need a chat made for them.
+    func startsConversation(_ text: String, attachments: [MessageAttachment]) -> Bool {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !prompt.hasPrefix("$ "),
+              let invocation = SlashCommandCatalog.invocation(for: prompt, commands: slashCommands) else {
+            return true
+        }
+
+        switch invocation.command.behavior {
+        case .mode:
+            return !(invocation.arguments.isEmpty && attachments.isEmpty)
+        case .clear, .compact:
+            return !messages.isEmpty
+        case .terminal, .prompt:
+            return true
         }
     }
 
@@ -257,19 +414,125 @@ final class ChatSessionViewModel: ObservableObject {
         queuedPrompts.removeAll { $0.id == prompt.id }
     }
 
-    /// Sends a queued message now, stopping whatever the agent is doing.
+    /// Sends a queued message now. The agent isn't stopped, so no work is lost: as in Claude
+    /// Code, the message joins the work at the agent's next step, once the step it's on is
+    /// done, and the agent reads it before carrying on. If the agent finishes first, or the
+    /// message is a command that can't join a turn, it goes first when the turn ends.
     func sendQueuedPromptNow(_ prompt: QueuedPrompt) {
-        guard queuedPrompts.contains(where: { $0.id == prompt.id }) else {
+        guard let index = queuedPrompts.firstIndex(where: { $0.id == prompt.id }) else {
             return
         }
 
-        removeQueuedPrompt(prompt)
-
-        if isGenerating {
-            cancel()
+        guard isGenerating else {
+            removeQueuedPrompt(prompt)
+            dispatch(prompt.text, attachments: prompt.attachments)
+            return
         }
 
-        dispatch(prompt.text, attachments: prompt.attachments)
+        var marked = queuedPrompts.remove(at: index)
+        marked.sendsAtNextStep = true
+
+        // After any already waiting for the next step, ahead of the rest.
+        let position = queuedPrompts.firstIndex { !$0.sendsAtNextStep } ?? queuedPrompts.count
+        queuedPrompts.insert(marked, at: position)
+    }
+
+    /// With nothing running, no message waits for a next step: after Stop, an error, or a
+    /// chat switch, they wait in the queue as usual, and don't join some later turn.
+    private func clearNextStepMarks() {
+        guard queuedPrompts.contains(where: \.sendsAtNextStep) else {
+            return
+        }
+
+        for index in queuedPrompts.indices {
+            queuedPrompts[index].sendsAtNextStep = false
+        }
+    }
+
+    /// Whether a message can join a turn that's under way: plain messages can, but commands
+    /// like /clear or `$ ls` start something of their own.
+    private func canJoinTurn(_ prompt: QueuedPrompt) -> Bool {
+        !prompt.text.hasPrefix("$ ") && SlashCommandCatalog.invocation(for: prompt.text, commands: slashCommands) == nil
+    }
+
+    /// Adds the messages sent for the agent's next step to the chat and to the request, so
+    /// the agent reads them before its next reply.
+    private func deliverMessagesForNextStep(_ turn: inout AgentTurn) {
+        let ready = queuedPrompts.filter { $0.sendsAtNextStep && canJoinTurn($0) }
+
+        guard !ready.isEmpty else {
+            return
+        }
+
+        let readyIDs = Set(ready.map(\.id))
+        queuedPrompts.removeAll { readyIDs.contains($0.id) }
+
+        for prompt in ready {
+            let message = LLMMessage(
+                role: .user,
+                content: prompt.text,
+                attachments: prompt.attachments.isEmpty ? nil : prompt.attachments
+            )
+            appendMessage(message)
+
+            // The chat shows the message as written. The request says when it arrived, so the
+            // agent can tell whether it changes the work or comes after it.
+            var request = message
+            request.content = Self.messageSentDuringWork(prompt.text)
+            turn.requestMessages += ConversationHistory.prepared(from: [request], supportsImages: turn.model.provider == .api)
+
+            if !FileMentionParser.mentions(in: prompt.text).isEmpty,
+               let index = turn.requestMessages.lastIndex(where: { $0.role == .user }) {
+                turn.joinedMentions.append((index, prompt.text))
+            }
+        }
+
+        // The user has given a new direction, so the agent starts afresh on repeats and nudges.
+        turn.stepSignatures = []
+        turn.nudges = 0
+    }
+
+    /// Loads what the messages that joined this turn mention with @ (files, the diff, web
+    /// pages), as a turn's first message has done for it.
+    private func loadJoinedMentions(in turn: inout AgentTurn) async {
+        let pending = turn.joinedMentions
+
+        guard !pending.isEmpty else {
+            return
+        }
+
+        turn.joinedMentions = []
+        let projectPath = turn.projectContext?.rootPath
+        let bookmarkData = turn.projectContext?.bookmarkData
+        let budget = min(100_000, turn.model.workingContextLength)
+
+        for (index, text) in pending {
+            // Off the main actor: this reads files, runs git, and may load web pages.
+            let context = await Task.detached(priority: .userInitiated) {
+                await MentionResolver.attachedContext(
+                    for: text,
+                    projectPath: projectPath,
+                    bookmarkData: bookmarkData,
+                    characterBudget: budget
+                )
+            }.value
+
+            if let context, turn.requestMessages.indices.contains(index) {
+                turn.requestMessages[index].content = context + "\n\n" + turn.requestMessages[index].content
+            }
+        }
+    }
+
+    /// A message that joined the agent's work, as the agent reads it.
+    static func messageSentDuringWork(_ text: String) -> String {
+        """
+        The user sent this while you were working:
+
+        \(text.isEmpty ? "(attachments only)" : text)
+
+        If it's about what you're doing, take it into account and carry on. If it's a separate \
+        request, finish what you're doing first, then handle it before you end your turn.
+        """
     }
 
     /// Leaves Plan mode and has the agent carry out the plan it just wrote.
@@ -428,6 +691,13 @@ final class ChatSessionViewModel: ObservableObject {
     /// Tries again after a failure, keeping the tool calls that already worked.
     func retry() {
         guard turnError != nil, !isGenerating else {
+            return
+        }
+
+        // The last message is a finished reply, not one that was cut off.
+        if failedToSummarize {
+            turnError = nil
+            compactConversation()
             return
         }
 
@@ -646,8 +916,15 @@ final class ChatSessionViewModel: ObservableObject {
             cancel()
         }
 
+        stopAllBackgroundCommands()
+
         removeMessages(from: 0)
-        queuedPrompts = []
+
+        // Messages queued behind a `/clear` are for the cleared chat, so they stay.
+        if !queueWaitsForClear {
+            queuedPrompts = []
+        }
+
         turnError = nil
         notice = nil
         saveContext()
@@ -711,6 +988,27 @@ final class ChatSessionViewModel: ObservableObject {
         return turnID
     }
 
+    /// Whether the Mac is being kept awake for the agent.
+    var isKeepingMacAwake: Bool {
+        workActivity != nil
+    }
+
+    /// Keeps the Mac awake while the agent works, but not while it waits for the user to
+    /// approve something, which could be a long time.
+    private func updateKeepAwake() {
+        let shouldKeepAwake = isGenerating && pendingProposals.isEmpty
+
+        if shouldKeepAwake, workActivity == nil {
+            workActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleSystemSleepDisabled],
+                reason: "The agent is working"
+            )
+        } else if !shouldKeepAwake, let activity = workActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            workActivity = nil
+        }
+    }
+
     /// Adds streamed text to the turn's running total, at the pace the screen updates.
     private func countOutput(_ characters: Int) {
         guard characters > 0, turnProgress != nil else {
@@ -750,18 +1048,13 @@ final class ChatSessionViewModel: ObservableObject {
 
         saveContext()
 
-        // Some queued items (like /clear or /plan with no text) don't start a turn, so keep
-        // going until one does or the queue is empty.
-        var didDispatch = false
-        while turnError == nil, !isGenerating, !queuedPrompts.isEmpty {
-            let next = queuedPrompts.removeFirst()
-            dispatch(next.text, attachments: next.attachments)
-            didDispatch = true
-        }
+        let didDispatch = sendQueuedPrompts()
 
         guard !isGenerating else {
             return
         }
+
+        clearNextStepMarks()
 
         // If the other session is using the model, unloading it would cut off its reply.
         if case LLMEngineError.localModelInUse? = error as? LLMEngineError {
@@ -773,6 +1066,25 @@ final class ChatSessionViewModel: ObservableObject {
         if !didDispatch || turnError != nil {
             requestAttention(turnError == nil ? .finished : .failed)
         }
+    }
+
+    /// Sends queued messages until one starts a turn or the queue is empty. Some (like /plan
+    /// with no text) don't start one. `/clear` asks first, so the messages behind it wait for
+    /// the answer instead of starting in a chat that's about to be cleared.
+    ///
+    /// - Returns: Whether anything was sent.
+    @discardableResult
+    private func sendQueuedPrompts() -> Bool {
+        var didDispatch = false
+
+        while turnError == nil, !isGenerating, !isConfirmingClear, !queuedPrompts.isEmpty {
+            let next = queuedPrompts.removeFirst()
+            dispatch(next.text, attachments: next.attachments)
+            didDispatch = true
+        }
+
+        queueWaitsForClear = isConfirmingClear && !queuedPrompts.isEmpty
+        return didDispatch
     }
 
     private static func isCancellation(_ error: Error) -> Bool {
@@ -826,12 +1138,19 @@ final class ChatSessionViewModel: ObservableObject {
         let projectPath = activeProjectPath
         let bookmarkData = activeProjectBookmarkData
         let connections = APIProviderCatalog.all()
-        let imageConnection = ImageGeneration.connection(in: connections)
+        // The chat only uses its own model's connection, never another one's key: see
+        // `ChatFeatures`. Offline, it neither draws nor searches.
+        let isOnline = NetworkWatcher.shared.isOnline
+        let features = ChatFeatures.choose(
+            for: model,
+            connections: connections,
+            isOnline: isOnline,
+            allowWebAccess: allowWebAccess
+        )
+        let imageConnection = features.imageConnection
         var options = generationOptions
         options.canGenerateImages = imageConnection != nil
-        // Searches go to Google through a Gemini API or Vertex AI connection, so without one
-        // the web isn't offered.
-        options.canBrowseWeb = allowWebAccess && WebAccess.searchConnection(in: connections) != nil
+        options.canBrowseWeb = features.search != nil
         // Helpers need a project to read, and an API model, which can write several replies
         // at once. A model on this Mac writes one at a time, so they'd only take turns.
         options.canRunAgents = allowParallelAgents && model.provider == .api && projectPath != nil
@@ -846,7 +1165,8 @@ final class ChatSessionViewModel: ObservableObject {
             projectContext: projectPath.map {
                 ProjectAgentContext(rootPath: $0, bookmarkData: bookmarkData)
             },
-            imageConnection: imageConnection
+            imageConnection: imageConnection,
+            searchMethod: features.search
         )
         let instructions = PromptInstructions(
             modelName: PromptInstructions.name(of: model),
@@ -856,7 +1176,8 @@ final class ChatSessionViewModel: ObservableObject {
             userRules: userRules,
             canGenerateImages: imageConnection != nil,
             canBrowseWeb: options.canBrowseWeb,
-            canRunAgents: options.canRunAgents
+            canRunAgents: options.canRunAgents,
+            isOffline: !isOnline
         )
         let contextPath = includeProjectContext ? projectPath : nil
         let includeGit = includeGitChanges && includeProjectContext
@@ -873,13 +1194,38 @@ final class ChatSessionViewModel: ObservableObject {
                     throw LLMEngineError.modelNeedsManualLoad(model.displayName)
                 }
 
+                // The chat model chooses the image model for each picture, from the ones the
+                // chat's connection offers now, so nothing about them is fixed in the app.
+                var instructions = instructions
+
+                if let imageConnection {
+                    instructions.imageModels = await ImageGeneration.offeredModels(for: imageConnection)
+                    instructions.imagePreference = ImageGeneration.Preference(intelligence: turn.options.intelligence)
+                }
+
+                // The user's MCP servers. Ask and Plan only get the tools that only read.
+                var readyTurn = turn
+                let serverTools = await MCPRegistry.shared.tools().filter { tool in
+                    instructions.mode.toolAccess == .full || tool.isReadOnly
+                }
+                instructions.connectedServers = Array(Set(serverTools.map(\.serverName))).sorted()
+                // The agent can ask the user to decide something, in a chat with a project.
+                readyTurn.options.externalTools = (turn.toolAccess.allowsTools ? [UserQuestions.spec] : []) + serverTools
+
+                guard self.isCurrent(turnID) else {
+                    return
+                }
+
                 // Off the main actor: this reads files, runs git, and may load web pages.
+                let requestInstructions = instructions
+                let requestOptions = readyTurn.options
+
                 let requestMessages = await Task.detached(priority: .userInitiated) {
                     await Self.makeRequestMessages(
                         chatMessages: chatMessages,
                         model: model,
-                        options: turn.options,
-                        instructions: instructions,
+                        options: requestOptions,
+                        instructions: requestInstructions,
                         projectPath: projectPath,
                         contextPath: contextPath,
                         bookmarkData: bookmarkData,
@@ -892,14 +1238,15 @@ final class ChatSessionViewModel: ObservableObject {
                     return
                 }
 
-                var readyTurn = turn
                 readyTurn.requestMessages = requestMessages
+                readyTurn.turnStart = requestMessages.lastIndex { $0.role == .user }
                 self.requestOverhead = RequestOverhead.of(
                     requestMessages: requestMessages,
                     toolAccess: turn.toolAccess,
                     images: turn.options.canGenerateImages,
                     web: turn.options.canBrowseWeb,
-                    agents: turn.options.canRunAgents
+                    agents: turn.options.canRunAgents,
+                    external: readyTurn.options.externalTools
                 )
                 try await self.runAgentLoop(readyTurn)
             } catch {
@@ -972,6 +1319,12 @@ final class ChatSessionViewModel: ObservableObject {
                 return
             }
 
+            await loadJoinedMentions(in: &turn)
+
+            guard isCurrent(turn.id) else {
+                return
+            }
+
             let (calls, providerReply) = try await streamReplyRetrying(for: turn, into: assistantID)
 
             guard isCurrent(turn.id) else {
@@ -980,7 +1333,8 @@ final class ChatSessionViewModel: ObservableObject {
 
             // Without a project, the only tool is drawing pictures.
             guard !calls.isEmpty,
-                  turn.projectContext != nil || turn.imageConnection != nil || turn.options.canBrowseWeb else {
+                  turn.projectContext != nil || turn.imageConnection != nil || turn.options.canBrowseWeb
+                    || !turn.options.externalTools.isEmpty else {
                 // A reply that stops just before its next step would end the turn with the
                 // job half done, so the agent is asked to carry on.
                 if calls.isEmpty, turn.projectContext != nil, turn.toolAccess.allowsTools,
@@ -1044,7 +1398,8 @@ final class ChatSessionViewModel: ObservableObject {
         }
     }
 
-    /// Adds the next reply, or ends the turn if the agent has reached its step limit.
+    /// Adds the next reply, or ends the turn if the agent has reached its step limit. Messages
+    /// the user sent for this step go in first.
     private func prepareNextIteration(_ turn: inout AgentTurn) -> Bool {
         turn.iteration += 1
 
@@ -1054,6 +1409,7 @@ final class ChatSessionViewModel: ObservableObject {
             return false
         }
 
+        deliverMessagesForNextStep(&turn)
         appendAssistantPlaceholder()
         saveContext()
         return true
@@ -1079,22 +1435,58 @@ final class ChatSessionViewModel: ObservableObject {
 
         while true {
             let attemptStart = Date()
+            lastStreamEventAt = nil
 
             do {
                 let reply = try await streamReply(for: attempt, into: assistantID, tokenBudget: tokenBudget)
 
-                if retries > 0, notice?.hasPrefix(Self.retryNoticePrefix) == true {
+                if retries > 0 || notice?.hasPrefix("Back online") == true, Self.isRetryNotice(notice) {
                     notice = nil
                 }
 
                 return reply
-            } catch where NetworkRetry.isTransient(error) && retries < NetworkRetry.maximumRetries && isCurrent(turn.id) {
+            } catch where NetworkRetry.isTransient(error) && isCurrent(turn.id) {
+                // A network failure never ends the turn, so the steps before this one are kept:
+                // this step is tried again until it works, or the user stops it.
                 retries += 1
+                liveEditPreview = nil
+                updateMessage(assistantID) { message in
+                    message.content = ""
+                    message.reasoning = nil
+                }
+
+                let offline = !NetworkWatcher.shared.isOnline || NetworkRetry.isOffline(error)
+
+                NetworkLog.dropped(
+                    error,
+                    in: "reply from \(attempt.model.repository)\(offline ? ", offline" : "")",
+                    attempt: retries,
+                    after: Date().timeIntervalSince(attemptStart),
+                    silence: lastStreamEventAt.map { Date().timeIntervalSince($0) }
+                )
+
+                // Without internet, it waits for it to come back, however long that takes.
+                if !NetworkWatcher.shared.isOnline {
+                    notice = "No internet connection. Waiting for it to come back…"
+                    try await NetworkWatcher.shared.waitUntilOnline()
+
+                    guard isCurrent(turn.id) else {
+                        throw CancellationError()
+                    }
+
+                    notice = "Back online. Trying again…"
+                    retries = 0
+                    continue
+                }
 
                 // A big request can keep the model quiet until the server gives up, so the
                 // next try sends less of the earlier conversation. The chat keeps all of it.
                 let sent = ConversationHistory.estimatedTokens(
-                    in: ConversationHistory.fitted(turn.requestMessages, tokenBudget: tokenBudget)
+                    in: ConversationHistory.fitted(
+                        turn.requestMessages,
+                        tokenBudget: tokenBudget,
+                        currentTurnStart: turn.turnStart
+                    )
                 )
 
                 // A reply that thought for minutes before it dropped would likely drop again,
@@ -1103,32 +1495,59 @@ final class ChatSessionViewModel: ObservableObject {
                     ? NetworkRetry.reducedIntelligence(attempt.options.intelligence, afterAttemptOf: Date().timeIntervalSince(attemptStart))
                     : nil
 
+                let change: String
+
                 if let smaller = NetworkRetry.reducedBudget(afterSending: sent) {
                     tokenBudget = smaller
                     reducedTokenBudget = (turn.id, smaller)
-                    notice = "\(Self.retryNoticePrefix) Trying again with less of the earlier conversation (\(retries) of \(NetworkRetry.maximumRetries))…"
+                    change = " with less of the earlier conversation"
                 } else if let lowered {
                     attempt.options.applyIntelligencePreset(lowered)
-                    notice = "\(Self.retryNoticePrefix) Trying again with \(lowered.rawValue) Intelligence, so it doesn’t think as long (\(retries) of \(NetworkRetry.maximumRetries))…"
+                    change = " with \(lowered.rawValue) Intelligence, so it doesn’t think as long"
                 } else {
-                    notice = "\(Self.retryNoticePrefix) Trying again (\(retries) of \(NetworkRetry.maximumRetries))…"
-                }
-                liveEditPreview = nil
-                updateMessage(assistantID) { message in
-                    message.content = ""
-                    message.reasoning = nil
+                    change = ""
                 }
 
-                try await Task.sleep(for: .seconds(NetworkRetry.delay(beforeRetry: retries)))
+                // Counts down, like Claude, so it's clear it's still trying.
+                for remaining in stride(from: Int(NetworkRetry.delay(beforeRetry: retries)), to: 0, by: -1) {
+                    guard isCurrent(turn.id) else {
+                        throw CancellationError()
+                    }
+
+                    notice = offline
+                        ? "No internet connection. Trying again in \(remaining)s (attempt \(retries + 1))…"
+                        : "\(Self.retryNoticePrefix) Trying again\(change) in \(remaining)s (attempt \(retries + 1))…"
+                    try await Task.sleep(for: .seconds(1))
+                }
 
                 guard isCurrent(turn.id) else {
                     throw CancellationError()
                 }
+
+                notice = offline
+                    ? "Trying again (attempt \(retries + 1))…"
+                    : "\(Self.retryNoticePrefix) Trying again\(change) (attempt \(retries + 1))…"
             }
         }
     }
 
     private static let retryNoticePrefix = "The connection dropped."
+
+    /// Whether the notice is only about trying again, which goes once the reply arrives.
+    private static func isRetryNotice(_ notice: String?) -> Bool {
+        guard let notice else {
+            return false
+        }
+
+        return notice.hasPrefix(retryNoticePrefix) || notice.hasPrefix("No internet connection")
+            || notice.hasPrefix("Back online") || notice.hasPrefix("Trying again")
+    }
+    /// When the reply being streamed last sent something, to tell how long it was quiet
+    /// before a connection dropped.
+    private var lastStreamEventAt: Date?
+    /// Keeps the Mac from sleeping while the agent works. Sleep drops every connection, and
+    /// a long task can easily outlast the idle time.
+    private var workActivity: NSObjectProtocol?
 
     /// Streams one reply into the transcript. Returns the tools it asked for, along with
     /// anything the model needs back with their results.
@@ -1137,7 +1556,11 @@ final class ChatSessionViewModel: ObservableObject {
         into assistantID: LLMMessage.ID,
         tokenBudget: Int
     ) async throws -> (calls: [ToolCallRequest], providerReply: ProviderReply?) {
-        let request = ConversationHistory.fitted(turn.requestMessages, tokenBudget: tokenBudget)
+        let request = ConversationHistory.fitted(
+            turn.requestMessages,
+            tokenBudget: tokenBudget,
+            currentTurnStart: turn.turnStart
+        )
 
         let startDate = Date()
         var firstOutputDate: Date?
@@ -1186,6 +1609,8 @@ final class ChatSessionViewModel: ObservableObject {
                 guard isCurrent(turn.id) else {
                     return ([], nil)
                 }
+
+                lastStreamEventAt = Date()
 
                 switch event {
                 case .token(let token):
@@ -1252,7 +1677,9 @@ final class ChatSessionViewModel: ObservableObject {
                 isEstimated: reportedTokens == nil,
                 inputTokens: usage?.inputTokens,
                 timeToFirstToken: firstOutputDate.timeIntervalSince(startDate),
-                totalDuration: Date().timeIntervalSince(startDate)
+                totalDuration: Date().timeIntervalSince(startDate),
+                cachedInputTokens: usage?.cachedInputTokens,
+                cacheWriteTokens: usage?.cacheWriteTokens
             )
         }
 
@@ -1324,18 +1751,65 @@ final class ChatSessionViewModel: ObservableObject {
             // The web doesn't touch the project, so it works in any chat and any mode.
             if WebAccess.toolNames.contains(call.name) {
                 let result = turn.options.canBrowseWeb
-                    ? await WebAccess.run(
-                        call,
-                        characterLimit: resultLimit,
-                        searchConnection: WebAccess.searchConnection(in: APIProviderCatalog.all())
-                    )
-                    : "Error: web access is turned off in Settings › Agent."
+                    ? await WebAccess.run(call, characterLimit: resultLimit, search: turn.searchMethod)
+                    : NetworkWatcher.shared.isOnline
+                        ? "Error: web access is turned off in Settings › Agent."
+                        : "Error: there’s no internet connection, so the web can’t be reached. Answer from what you know, and say it may be out of date."
 
                 guard isCurrent(turn.id) else {
                     return nil
                 }
 
                 addToolResult(result, callID: call.id, to: &turn)
+                continue
+            }
+
+            // Background commands belong to the chat, so it answers these.
+            if call.name == BackgroundCommandTools.readToolName || call.name == BackgroundCommandTools.stopToolName {
+                addToolResult(backgroundToolResult(for: call, limit: resultLimit), callID: call.id, to: &turn)
+                continue
+            }
+
+            // A question for the user. The turn waits for the answer, whatever the mode.
+            if call.name == UserQuestions.toolName {
+                if let question = UserQuestions.parse(argumentsJSON: call.argumentsJSON) {
+                    undecided.append(.question(QuestionProposal(toolCallID: call.id, question: question)))
+                } else {
+                    addToolResult(UserQuestions.invalidText, callID: call.id, to: &turn)
+                }
+
+                continue
+            }
+
+            // A tool on one of the user's MCP servers. It works in any chat.
+            if ExternalToolSpec.isExternal(call.name) {
+                guard let tool = turn.options.externalTools.first(where: { $0.name == call.name }) else {
+                    addToolResult("Error: '\(call.name)' isn’t available in this turn.", callID: call.id, to: &turn)
+                    continue
+                }
+
+                // Switching to Ask or Plan partway through takes effect right away.
+                guard agentMode.toolAccess == .full || tool.isReadOnly else {
+                    addToolResult("Error: '\(call.name)' can change things, and the current mode is read-only. Describe what you'd do instead.", callID: call.id, to: &turn)
+                    continue
+                }
+
+                let isAllowed = tool.isReadOnly || agentMode == .auto
+                    || MCPServerStore.all().first { $0.id == tool.serverID }?.alwaysAllowedTools.contains(tool.toolName) == true
+
+                // Like a command, it waits for anything before it that's waiting.
+                guard isAllowed, undecided.isEmpty else {
+                    undecided.append(.external(ExternalToolProposal(toolCallID: call.id, tool: tool, argumentsJSON: call.argumentsJSON)))
+                    continue
+                }
+
+                let result = await MCPRegistry.shared.call(tool, argumentsJSON: call.argumentsJSON)
+
+                guard isCurrent(turn.id) else {
+                    return nil
+                }
+
+                addToolResult(Self.clipped(result, limit: resultLimit), callID: call.id, to: &turn)
                 continue
             }
 
@@ -1378,6 +1852,14 @@ final class ChatSessionViewModel: ObservableObject {
                     undecided.append(.edit(proposal))
                 }
 
+            case .pendingMove(let proposal):
+                // Deleting and moving follow the same rules as editing.
+                if agentMode.autoApplyEdits && undecided.isEmpty {
+                    applyMove(proposal, to: &turn)
+                } else {
+                    undecided.append(.move(proposal))
+                }
+
             case .pendingCommand(let proposal):
                 guard allowTerminalCommands else {
                     addToolResult("Terminal commands are disabled in Settings.", callID: call.id, to: &turn)
@@ -1394,6 +1876,11 @@ final class ChatSessionViewModel: ObservableObject {
                 // Likewise, a command such as a build must wait for the edits before it.
                 guard decision == .run, undecided.isEmpty else {
                     undecided.append(.command(proposal))
+                    continue
+                }
+
+                if proposal.runsInBackground {
+                    addToolResult(startInBackground(proposal, context: projectContext), callID: call.id, to: &turn)
                     continue
                 }
 
@@ -1417,6 +1904,83 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         return undecided
+    }
+
+    // MARK: - Background commands
+
+    /// Starts a command and leaves it running. The agent gets its ID back at once.
+    private func startInBackground(_ proposal: ProjectCommandProposal, context: ProjectAgentContext) -> String {
+        backgroundCount += 1
+        let command = BackgroundCommand(id: "bg\(backgroundCount)", command: proposal.command)
+
+        command.onChange = { [weak self] in
+            Task { @MainActor [weak self] in self?.scheduleBackgroundRefresh() }
+        }
+
+        do {
+            try command.start(workingDirectoryPath: context.rootPath, bookmarkData: context.bookmarkData)
+        } catch {
+            return "Error: couldn't start the command: \(error.localizedDescription)"
+        }
+
+        runningInBackground[command.id] = command
+        refreshBackgroundCommands()
+
+        return "Started in the background as \(command.id). It keeps running while you work. Read its output with \(BackgroundCommandTools.readToolName)(id: \"\(command.id)\"), and stop it with \(BackgroundCommandTools.stopToolName) when it's no longer needed."
+    }
+
+    private func backgroundToolResult(for call: ToolCallRequest, limit: Int) -> String {
+        guard let id = BackgroundCommandTools.id(in: call.argumentsJSON), let command = runningInBackground[id] else {
+            let known = runningInBackground.keys.sorted()
+            return "Error: there's no background command with that ID." + (known.isEmpty ? "" : " These exist: \(known.joined(separator: ", ")).")
+        }
+
+        if call.name == BackgroundCommandTools.stopToolName {
+            command.stop()
+            return "Stopping \(id)."
+        }
+
+        return command.read(onlyNew: !BackgroundCommandTools.readsAll(call.argumentsJSON), limit: limit)
+    }
+
+    /// Stops one command left running, as its stop button in Background tasks does.
+    func stopBackgroundCommand(_ id: String) {
+        runningInBackground[id]?.stop()
+    }
+
+    /// Stops every command left running, as Stop all tasks does, and when the chat closes.
+    func stopAllBackgroundCommands() {
+        runningInBackground.values.forEach { $0.stop() }
+    }
+
+    /// Output arrives many times a second. The panel only needs to keep up about twice a second.
+    private func scheduleBackgroundRefresh() {
+        guard !isBackgroundRefreshScheduled else {
+            return
+        }
+
+        isBackgroundRefreshScheduled = true
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            self?.isBackgroundRefreshScheduled = false
+            self?.refreshBackgroundCommands()
+        }
+    }
+
+    private func refreshBackgroundCommands() {
+        let snapshots = runningInBackground.values
+            .map(\.snapshot)
+            .sorted { $0.startedAt < $1.startedAt }
+
+        if snapshots != backgroundCommands {
+            backgroundCommands = snapshots
+        }
+    }
+
+    /// A tool's result, cut to the limit if it's longer.
+    private static func clipped(_ text: String, limit: Int) -> String {
+        text.count > limit ? String(text.prefix(limit)) + "\n… [result shortened to fit the context window]" : text
     }
 
     // MARK: - Helper agents
@@ -1444,6 +2008,8 @@ final class ChatSessionViewModel: ObservableObject {
         options.canRunAgents = false
         options.canGenerateImages = false
         options.canBrowseWeb = false
+        // Helpers work alone: no questions for the user, and no tools from outside the app.
+        options.externalTools = []
 
         let runner = SubAgentRunner(model: turn.model, options: options, context: projectContext, resultLimit: resultLimit)
         let ids = assignments.indices.map { "\(call.id)-\($0)" }
@@ -1528,6 +2094,7 @@ final class ChatSessionViewModel: ObservableObject {
             diffOriginalContent: edit?.originalContent,
             diffProposedContent: edit?.newContent,
             diffPath: edit?.path,
+            diffMovedFromPath: edit?.movedFrom,
             attachments: images
         )
 
@@ -1540,7 +2107,11 @@ final class ChatSessionViewModel: ObservableObject {
     /// Draws a picture for `generate_image` and adds it to the chat.
     private func generateImage(for call: ToolCallRequest, turn: inout AgentTurn) async {
         guard let connection = turn.imageConnection else {
-            addToolResult("Error: no connection can draw pictures. Add a Google Gemini, Vertex AI, or OpenAI connection in Models.", callID: call.id, to: &turn)
+            addToolResult(
+                "Error: pictures can’t be drawn in this chat. Only a chat with a Google or OpenAI model draws, with its own connection; other connections are never used. Tell the user you can’t draw here, and offer a detailed description of the picture instead.",
+                callID: call.id,
+                to: &turn
+            )
             return
         }
 
@@ -1553,28 +2124,100 @@ final class ChatSessionViewModel: ObservableObject {
             request.sourceImage = latestImage()
         }
 
-        // Follows the chat's Intelligence, like the rest of the reply.
-        let quality = ImageGeneration.Quality(intelligence: turn.options.intelligence)
+        // Low draws small and quick, Medium bigger, and High and Max the biggest and best.
+        request.preference = ImageGeneration.Preference(intelligence: turn.options.intelligence)
 
-        do {
-            let images = try await ImageGeneration.generate(request, with: connection, quality: quality)
+        var busyRetries = 0
+        var networkRetries = 0
 
-            guard isCurrent(turn.id) else {
+        while true {
+            do {
+                let drawing = try await ImageGeneration.generate(request, with: connection)
+
+                guard isCurrent(turn.id) else {
+                    return
+                }
+
+                if Self.isRetryNotice(notice) || notice?.hasPrefix(Self.busyPictureNotice) == true {
+                    notice = nil
+                }
+
+                addToolResult(
+                    ImageGeneration.resultText(for: drawing, request: request),
+                    callID: call.id,
+                    images: drawing.images,
+                    to: &turn
+                )
+                return
+            } catch let busy as ImageGeneration.Busy where busyRetries < Self.busyPictureRetries && isCurrent(turn.id) {
+                // Drawing often hits a limit for the minute, like Vertex AI's "Resource
+                // exhausted". Waiting a little usually fixes it, so the picture is tried again
+                // before it's marked as failed.
+                busyRetries += 1
+                let delay = busy.retryAfter.map { min(max($0, 2), 60) } ?? Self.busyPictureDelays[busyRetries - 1]
+
+                let reason = busy.isLimit
+                    ? "\(connection.isOpenAI ? "OpenAI" : "Google")’s limit on pictures per minute was reached."
+                    : "\(connection.isOpenAI ? "OpenAI" : "Google")’s image service is busy."
+
+                guard (try? await countDown(delay, turnID: turn.id, notice: { "\(Self.busyPictureNotice) \(reason) Trying the picture again in \($0)s (attempt \(busyRetries + 1))…" })) != nil else {
+                    return
+                }
+            } catch where NetworkRetry.isTransient(error) && isCurrent(turn.id) {
+                networkRetries += 1
+
+                // Only chats with online models draw, and they need the internet anyway, so a
+                // picture never fails because of the network.
+
+                if !NetworkWatcher.shared.isOnline {
+                    notice = "No internet connection. Waiting for it to come back…"
+
+                    guard (try? await NetworkWatcher.shared.waitUntilOnline()) != nil, isCurrent(turn.id) else {
+                        return
+                    }
+
+                    notice = "Back online. Trying again…"
+                    continue
+                }
+
+                let delay = NetworkRetry.delay(beforeRetry: networkRetries)
+
+                guard (try? await countDown(delay, turnID: turn.id, notice: { "\(Self.retryNoticePrefix) Trying the picture again in \($0)s (attempt \(networkRetries + 1))…" })) != nil else {
+                    return
+                }
+            } catch {
+                guard isCurrent(turn.id) else {
+                    return
+                }
+
+                if notice?.hasPrefix(Self.busyPictureNotice) == true {
+                    notice = nil
+                }
+
+                addToolResult("Error: the picture couldn’t be drawn. \(error.localizedDescription)", callID: call.id, to: &turn)
                 return
             }
+        }
+    }
 
-            addToolResult(
-                ImageGeneration.resultText(for: images, request: request),
-                callID: call.id,
-                images: images,
-                to: &turn
-            )
-        } catch {
-            guard isCurrent(turn.id) else {
-                return
+    private static let busyPictureNotice = "Waiting to draw."
+    private static let busyPictureRetries = 5
+    /// About two minutes in all, enough for a limit per minute to reset.
+    private static let busyPictureDelays: [TimeInterval] = [5, 10, 20, 30, 45]
+
+    /// Waits, showing how long is left. Throws if the turn is stopped.
+    private func countDown(_ seconds: TimeInterval, turnID: UUID, notice text: (Int) -> String) async throws {
+        for remaining in stride(from: max(Int(seconds.rounded()), 1), to: 0, by: -1) {
+            guard isCurrent(turnID) else {
+                throw CancellationError()
             }
 
-            addToolResult("Error: the picture couldn’t be drawn. \(error.localizedDescription)", callID: call.id, to: &turn)
+            notice = text(remaining)
+            try await Task.sleep(for: .seconds(1))
+        }
+
+        guard isCurrent(turnID) else {
+            throw CancellationError()
         }
     }
 
@@ -1599,21 +2242,37 @@ final class ChatSessionViewModel: ObservableObject {
         return nil
     }
 
-    private func applyEdit(_ proposal: ProjectFileEditProposal, to turn: inout AgentTurn) {
+    private func applyEdit(_ proposal: ProjectFileEditProposal, note: String? = nil, to turn: inout AgentTurn) {
+        applyFileChange(callID: proposal.toolCallID, note: note, to: &turn) {
+            ProjectAgentTools.applyEdit(proposal, context: $0)
+        }
+    }
+
+    private func applyMove(_ proposal: ProjectFileMoveProposal, to turn: inout AgentTurn) {
+        applyFileChange(callID: proposal.toolCallID, to: &turn) {
+            ProjectAgentTools.applyMove(proposal, context: $0)
+        }
+    }
+
+    /// Makes an approved change to a file, and records what really changed with its result.
+    private func applyFileChange(
+        callID: String,
+        note: String? = nil,
+        to turn: inout AgentTurn,
+        _ change: (ProjectAgentContext) -> ProjectAgentTools.EditWriteResult
+    ) {
         guard var context = turn.projectContext else {
             return
         }
 
-        let result = writeWithRecovery(context: &context) {
-            ProjectAgentTools.applyEdit(proposal, context: $0)
-        }
+        let result = writeWithRecovery(context: &context, change)
         // Later steps in this turn need the new folder permission too.
         turn.projectContext = context
 
         if case .applied(let edit) = result {
-            addToolResult(result.message, callID: proposal.toolCallID, edit: edit, to: &turn)
+            addToolResult(note.map { result.message + "\n\n" + $0 } ?? result.message, callID: callID, edit: edit, to: &turn)
         } else {
-            addToolResult(result.message, callID: proposal.toolCallID, to: &turn)
+            addToolResult(result.message, callID: callID, to: &turn)
         }
     }
 
@@ -1630,7 +2289,7 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         guard let freshContext = reauthorize(context) else {
-            return .failure("The edit was not saved: Mayu Echo needs write access to this folder. Re-add the project folder in the sidebar to grant access, then try again.")
+            return .failure("Nothing was changed: Mayu Echo needs write access to this folder. Re-add the project folder in the sidebar to grant access, then try again.")
         }
 
         context = freshContext
@@ -1646,8 +2305,57 @@ final class ChatSessionViewModel: ObservableObject {
         return ProjectAgentContext(rootPath: context.rootPath, bookmarkData: bookmark)
     }
 
-    /// Restores a previously applied edit by writing the captured "before" content back to
-    /// disk. Creating a file has no before-state, so undoing that is refused rather than
+    /// Undoes one part of an edit the agent made, as Cursor lets you, and keeps the rest. The
+    /// model is told which part went back.
+    ///
+    /// - Returns: The edit as it is now, or nil if nothing was undone.
+    @discardableResult
+    func undoPart(_ hunk: LineDiff.Hunk, of hunks: [LineDiff.Hunk], in message: LLMMessage) -> LLMMessage? {
+        guard hunks.count > 1,
+              let path = message.diffPath,
+              let original = message.diffOriginalContent,
+              let current = message.diffProposedContent,
+              message.diffMovedFromPath == nil,
+              let projectPath = activeProjectPath else {
+            return nil
+        }
+
+        let remaining = LineDiff.applying(Set(hunks.map(\.id)).subtracting([hunk.id]), of: hunks, to: original)
+        var context = ProjectAgentContext(rootPath: projectPath, bookmarkData: activeProjectBookmarkData)
+        // Only if the file is still as the agent left it.
+        let proposal = ProjectFileEditProposal(
+            id: UUID(),
+            path: path,
+            originalContent: current,
+            proposedContent: remaining,
+            toolCallID: message.toolCallID ?? UUID().uuidString
+        )
+        let result = writeWithRecovery(context: &context) {
+            ProjectAgentTools.applyEdit(proposal, context: $0)
+        }
+
+        switch result {
+        case .applied:
+            updateMessage(message.id) { message in
+                message.content += "\n\nThe user undid one part of this change (\(hunk.title) in your version), so that part is back as it was. The rest of the change stays."
+                message.diffProposedContent = remaining
+            }
+            saveContext()
+            return messages.first { $0.id == message.id }
+
+        case .conflict:
+            notice = "\((path as NSString).lastPathComponent) has changed since this edit, so that part wasn’t undone. Undo the newer edits first."
+            return nil
+
+        case .permissionDenied, .failure:
+            notice = result.message
+            return nil
+        }
+    }
+
+    /// Undoes a change the agent made to a file: an edit by writing the captured "before"
+    /// content back to disk, a delete by writing the file again, and a move by moving the file
+    /// back. Creating a file has no before-state, so undoing that is refused rather than
     /// silently writing an empty file. Also refused if the file has changed since, because
     /// undoing would discard those newer changes.
     @discardableResult
@@ -1659,31 +2367,63 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         var context = ProjectAgentContext(rootPath: projectPath, bookmarkData: activeProjectBookmarkData)
-        let restoreProposal = ProjectFileEditProposal(
-            id: UUID(),
-            path: path,
-            originalContent: message.diffProposedContent,
-            proposedContent: original,
-            toolCallID: message.toolCallID ?? UUID().uuidString
-        )
-        let result = writeWithRecovery(context: &context) {
-            ProjectAgentTools.applyEdit(restoreProposal, context: $0)
+        let callID = message.toolCallID ?? UUID().uuidString
+        let name = (path as NSString).lastPathComponent
+        let result: ProjectAgentTools.EditWriteResult
+        let outcome: String
+        let conflict: String
+
+        if let movedFrom = message.diffMovedFromPath {
+            // Only if it's still the file that was moved, and nothing has taken its old place.
+            let moveBack = ProjectFileMoveProposal(
+                id: UUID(),
+                path: path,
+                destination: movedFrom,
+                content: original,
+                toolCallID: callID
+            )
+            result = writeWithRecovery(context: &context) {
+                ProjectAgentTools.applyMove(moveBack, context: $0)
+            }
+            outcome = "The file was moved back to where it was."
+            conflict = "\(name) has changed since it was moved, or its old place has been taken, so it wasn't moved back. Undo the newer changes first."
+        } else {
+            // After a delete there's no file, and the edit is only made if that's still so.
+            let restoreProposal = ProjectFileEditProposal(
+                id: UUID(),
+                path: path,
+                originalContent: message.diffProposedContent,
+                proposedContent: original,
+                toolCallID: callID
+            )
+            result = writeWithRecovery(context: &context) {
+                ProjectAgentTools.applyEdit(restoreProposal, context: $0)
+            }
+
+            if message.diffProposedContent == nil {
+                outcome = "The file was put back."
+                conflict = "There's a file named \(name) there again, so the deleted one wasn't put back."
+            } else {
+                outcome = "The file was restored to its previous contents."
+                conflict = "\(name) has changed since this edit, so it wasn't undone. Undo the newer edits first."
+            }
         }
 
         switch result {
         case .applied:
             // Mark the row as reverted so it stops offering undo and reads correctly in history.
             updateMessage(message.id) { message in
-                message.content = "The user undid this change. The file was restored to its previous contents."
+                message.content = "The user undid this change. \(outcome)"
                 message.diffOriginalContent = nil
                 message.diffProposedContent = nil
                 message.diffPath = nil
+                message.diffMovedFromPath = nil
             }
             saveContext()
             return true
 
         case .conflict:
-            notice = "\((path as NSString).lastPathComponent) has changed since this edit, so it wasn't undone. Undo the newer edits first."
+            notice = conflict
             return false
 
         case .permissionDenied, .failure:
@@ -1717,13 +2457,44 @@ final class ChatSessionViewModel: ObservableObject {
         decide([proposal], approved: true)
     }
 
+    /// Accepts only some parts of a proposed edit, as Cursor lets you. The rest of the file is
+    /// left as it was, and the model is told which parts weren't made.
+    func approve(_ proposal: PendingToolProposal, keeping kept: Set<LineDiff.Hunk.ID>, of hunks: [LineDiff.Hunk]) {
+        guard case .edit(let edit) = proposal, kept.count < hunks.count else {
+            approve(proposal)
+            return
+        }
+
+        guard !kept.isEmpty else {
+            reject(proposal)
+            return
+        }
+
+        let skipped = hunks.filter { !kept.contains($0.id) }.map(\.title)
+        partialEdits[edit.id] = PartialEdit(
+            content: LineDiff.applying(kept, of: hunks, to: edit.originalContent),
+            note: "The user kept \(kept.count) of \(hunks.count) parts of this change. These weren't made: \(skipped.joined(separator: ", ")) (line numbers in your proposed version). The file now has only the parts that were kept. Don't make the others again unless the user asks."
+        )
+        decide([proposal], approved: true)
+    }
+
+    /// Answers the agent's question with the choices picked and anything the user wrote.
+    func answer(_ proposal: PendingToolProposal, choices: [String], note: String) {
+        guard case .question(let question) = proposal else {
+            return
+        }
+
+        answers[question.id] = UserQuestions.answerText(choices: choices, note: note)
+        decide([proposal], approved: true)
+    }
+
     /// Rejects a proposed edit or command. Nothing happens, and the model is told so.
     func reject(_ proposal: PendingToolProposal) {
         decide([proposal], approved: false)
     }
 
-    /// Decides every pending edit at once. Commands are left out on purpose: each one should
-    /// be read before it runs.
+    /// Decides every pending file change at once: edits, deletes, and moves. Commands are left
+    /// out on purpose: each one should be read before it runs.
     func decideAllEdits(approved: Bool) {
         decide(pendingProposals.filter(\.isEdit), approved: approved)
     }
@@ -1765,7 +2536,17 @@ final class ChatSessionViewModel: ObservableObject {
 
         switch proposal {
         case .edit(let edit):
-            if approved {
+            if approved, let partial = partialEdits.removeValue(forKey: edit.id) {
+                // Written as it is: the parts left out aren't re-applied from the original request.
+                let kept = ProjectFileEditProposal(
+                    id: edit.id,
+                    path: edit.path,
+                    originalContent: edit.originalContent,
+                    proposedContent: partial.content,
+                    toolCallID: edit.toolCallID
+                )
+                applyEdit(kept, note: partial.note, to: &paused.turn)
+            } else if approved {
                 applyEdit(edit, to: &paused.turn)
             } else {
                 addToolResult(
@@ -1773,6 +2554,47 @@ final class ChatSessionViewModel: ObservableObject {
                     callID: edit.toolCallID,
                     to: &paused.turn
                 )
+            }
+
+        case .move(let move):
+            if approved {
+                applyMove(move, to: &paused.turn)
+            } else {
+                addToolResult(
+                    "\(ToolOutcome.rejectedPrefix) this change. The file was not \(move.destination == nil ? "deleted" : "moved").",
+                    callID: move.toolCallID,
+                    to: &paused.turn
+                )
+            }
+
+        case .question(let proposal):
+            let answer = approved ? answers.removeValue(forKey: proposal.id) : nil
+            addToolResult(answer ?? UserQuestions.skippedText, callID: proposal.toolCallID, to: &paused.turn)
+
+        case .external(let proposal):
+            if approved {
+                let result = await MCPRegistry.shared.call(proposal.tool, argumentsJSON: proposal.argumentsJSON)
+
+                guard isCurrent(turnID) else {
+                    return
+                }
+
+                let limit = min(
+                    ProjectAgentTools.maxToolResultCharacters,
+                    max(2_000, paused.turn.model.workingContextLength)
+                )
+                addToolResult(Self.clipped(result, limit: limit), callID: proposal.toolCallID, to: &paused.turn)
+            } else {
+                addToolResult(
+                    "\(ToolOutcome.rejectedPrefix) using \(proposal.tool.toolName) on \(proposal.tool.serverName).",
+                    callID: proposal.toolCallID,
+                    to: &paused.turn
+                )
+            }
+
+        case .command(let command) where approved && command.runsInBackground:
+            if let context = paused.turn.projectContext {
+                addToolResult(startInBackground(command, context: context), callID: command.toolCallID, to: &paused.turn)
             }
 
         case .command(let command):
@@ -1838,14 +2660,14 @@ final class ChatSessionViewModel: ObservableObject {
 
     // MARK: - Checkpoints
 
-    /// Whether the agent edited files in response to this message. If so, the safe way to
-    /// change or redo it is to restore its checkpoint, which also undoes those edits.
+    /// Whether the agent edited, deleted, or moved files in response to this message. If so,
+    /// the safe way to change or redo it is to restore its checkpoint, which also undoes that.
     func hasFileEdits(after messageID: LLMMessage.ID) -> Bool {
         guard let index = messages.firstIndex(where: { $0.id == messageID }) else {
             return false
         }
 
-        return messages[index...].contains { $0.diffProposedContent != nil }
+        return messages[index...].contains { $0.diffPath != nil }
     }
 
     /// Works out what going back to just before a message would do. Changes nothing.
@@ -1886,7 +2708,7 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         var restoredCount = 0
-        var skipped = preview.conflicts.map(\.path)
+        var skipped = preview.conflicts.map(\.location)
 
         if let projectPath = activeProjectPath {
             var context = ProjectAgentContext(rootPath: projectPath, bookmarkData: activeProjectBookmarkData)
@@ -1899,13 +2721,13 @@ final class ChatSessionViewModel: ObservableObject {
                     result = ProjectAgentTools.restore(restoration, context: context)
                 }
 
-                let name = (restoration.path as NSString).lastPathComponent
+                let name = (restoration.location as NSString).lastPathComponent
 
                 switch result {
                 case .restored:
                     restoredCount += 1
                 case .skipped:
-                    skipped.append(restoration.path)
+                    skipped.append(restoration.location)
                 case .permissionDenied:
                     notice = "Couldn't restore \(name) because Mayu Echo can't write to this folder. The chat was kept."
                     return nil
@@ -1969,7 +2791,12 @@ final class ChatSessionViewModel: ObservableObject {
                 ))
                 self.endTurn(turnID)
             } catch {
-                self?.endTurn(turnID, error: error)
+                guard let self, self.currentTurnID == turnID else {
+                    return
+                }
+
+                self.endTurn(turnID, error: error)
+                self.failedToSummarize = self.turnError != nil
             }
         }
     }
@@ -2032,6 +2859,114 @@ final class ChatSessionViewModel: ObservableObject {
         return Self.cleanedCommitMessage(text)
     }
 
+    // MARK: - Code in the file editor
+
+    /// How the file editor writes code with this chat's model.
+    var codeAssistant: CodeAssistant {
+        CodeAssistant(
+            complete: { [weak self] request in
+                try await self?.suggestCode(for: request) ?? ""
+            },
+            edit: { [weak self] request in
+                guard let self else {
+                    throw CancellationError()
+                }
+
+                return try await self.editCode(for: request)
+            },
+            busyReason: codeAssistBusyReason,
+            owner: ObjectIdentifier(self)
+        )
+    }
+
+    /// Why the editor can't use the model now, or nil if it can. A model on this Mac writes
+    /// one reply at a time, so it waits for the chat's. API models each get their own
+    /// connection, so they can work alongside the agent.
+    var codeAssistBusyReason: String? {
+        selectedModel.provider != .api && isGenerating
+            ? "The model on this Mac is busy with the chat’s reply."
+            : nil
+    }
+
+    /// What comes next at the editor's cursor, or "" for nothing.
+    func suggestCode(for request: CodeAssist.CompletionRequest) async throws -> String {
+        guard codeAssistBusyReason == nil else {
+            return ""
+        }
+
+        var options = generationOptions
+        options.intelligence = .low
+        // Enough for a few lines, and any brief thinking first.
+        options.maxTokens = min(options.maxTokens, 2_048)
+
+        do {
+            let reply = try await generateText(
+                CodeAssist.completionMessages(for: request),
+                model: selectedModel,
+                options: options,
+                engine: codeAssistEngine(.suggestions)
+            )
+
+            return CodeAssist.cleanedCompletion(reply, for: request)
+        } catch LLMEngineError.emptyResponse {
+            return ""
+        }
+    }
+
+    /// New code for the editor's selected lines, or for its cursor (⌘K).
+    func editCode(for request: CodeAssist.EditRequest) async throws -> String {
+        if let reason = codeAssistBusyReason {
+            throw LLMEngineError.providerUnavailable(reason)
+        }
+
+        guard request.selection.count <= CodeAssist.selectionLimit else {
+            throw LLMEngineError.providerUnavailable("That’s too much to rewrite at once. Select fewer lines.")
+        }
+
+        var options = generationOptions
+        options.intelligence = .low
+        options.maxTokens = min(options.maxTokens, LLMGenerationOptions.Intelligence.medium.generationPreset.maxTokens)
+
+        let reply = try await generateText(
+            CodeAssist.editMessages(for: request),
+            model: selectedModel,
+            options: options,
+            engine: codeAssistEngine(.edits)
+        )
+
+        let code = CodeAssist.cleanedEdit(reply, for: request)
+
+        guard !code.isEmpty else {
+            throw LLMEngineError.emptyResponse
+        }
+
+        return code
+    }
+
+    private enum CodeAssistUse {
+        case suggestions
+        case edits
+    }
+
+    /// API models get their own connections, one for suggestions and one for edits, so
+    /// neither cuts off the agent or the other. Models on this Mac go through the chat's own,
+    /// where the chat's next reply takes over from them.
+    private var codeAssistEngines: [CodeAssistUse: LocalAIEngineRouter] = [:]
+
+    private func codeAssistEngine(_ use: CodeAssistUse) -> LocalAIEngineRouter {
+        guard selectedModel.provider == .api else {
+            return engine
+        }
+
+        if let existing = codeAssistEngines[use] {
+            return existing
+        }
+
+        let router = LocalAIEngineRouter.forSession()
+        codeAssistEngines[use] = router
+        return router
+    }
+
     /// Removes the code fence or quotes that models often add anyway.
     nonisolated static func cleanedCommitMessage(_ text: String) -> String {
         var lines = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")
@@ -2057,9 +2992,10 @@ final class ChatSessionViewModel: ObservableObject {
     private func generateText(
         _ messages: [LLMMessage],
         model: LLMModel,
-        options: LLMGenerationOptions
+        options: LLMGenerationOptions,
+        engine: LocalAIEngineRouter? = nil
     ) async throws -> String {
-        let stream = await engine.streamChat(
+        let stream = await (engine ?? self.engine).streamChat(
             messages: messages,
             model: model,
             options: options,
@@ -2101,6 +3037,11 @@ final class ChatSessionViewModel: ObservableObject {
         liveCommand = nil
         isCompacting = false
 
+        // Nothing is being tried again any more.
+        if Self.isRetryNotice(notice) || notice?.hasPrefix(Self.busyPictureNotice) == true {
+            notice = nil
+        }
+
         // Only when there's something to stop. This runs on every chat switch, and would
         // otherwise end a commit message that's still being written.
         if isGenerating {
@@ -2112,6 +3053,7 @@ final class ChatSessionViewModel: ObservableObject {
         cleanupEmptyAssistantPlaceholder()
         resolveInterruptedToolCalls()
         isGenerating = false
+        clearNextStepMarks()
         saveContext()
     }
 
@@ -2312,9 +3254,14 @@ final class ChatSessionViewModel: ObservableObject {
 
     private func refreshTodos() {
         let latest = AgentTodoList.latest(in: messages)
+        let summary = latest.isEmpty ? nil : AgentTodoList.latestSummary(in: messages)
 
         if todos != latest {
             todos = latest
+        }
+
+        if todoSummary != summary {
+            todoSummary = summary
         }
     }
 

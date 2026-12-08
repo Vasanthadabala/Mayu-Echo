@@ -98,7 +98,7 @@ struct ToolAccessTests {
         ] {
             let offered = names(schemas)
             #expect(offered.contains("read_file"))
-            #expect(offered.isDisjoint(with: ["edit_file", "str_replace", "run_terminal_command"]))
+            #expect(offered.isDisjoint(with: ["edit_file", "str_replace", "delete_file", "move_file", "run_terminal_command"]))
         }
 
         #expect(ProjectAgentTools.toolSchemas(for: .none).isEmpty)
@@ -973,7 +973,9 @@ struct RemoteRequestTests {
 
     @Test func anthropicGetsEverySystemMessageAndOnlyOneSamplingOption() {
         let payload = request(.anthropicCompatible).payload(adjustments: [])
-        #expect(payload["system"] as? String == "first\n\nsecond")
+        // One block, which can hold a cache breakpoint. A server that only takes a string gets one.
+        #expect((payload["system"] as? [[String: Any]])?.map { $0["text"] as? String } == ["first\n\nsecond"])
+        #expect(request(.anthropicCompatible).payload(adjustments: [.omitPromptCaching])["system"] as? String == "first\n\nsecond")
         #expect(payload["temperature"] != nil)
         #expect(payload["top_p"] == nil)
     }

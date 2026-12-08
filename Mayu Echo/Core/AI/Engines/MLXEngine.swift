@@ -198,9 +198,9 @@ actor MLXEngine: LLMEngine {
             // MLX has no native tool API, so when tools are enabled we inject a textual
             // tool protocol and parse the reply for a tool call afterward.
             // The project's tools, or just drawing pictures in a chat without a project.
-            let offersTools = toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb
+            let offersTools = toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb || !options.externalTools.isEmpty
             let effectiveMessages = offersTools
-                ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb)
+                ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, external: options.externalTools)
                 : messages
             let request = try makeChatRequest(from: effectiveMessages)
             let template = await TemplateContext.make(for: options.intelligence, in: loadedContainer)

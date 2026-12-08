@@ -17,8 +17,6 @@ nonisolated struct SubAgentRunner: Sendable {
     /// The longest tool result, in characters.
     let resultLimit: Int
 
-    /// Times a dropped connection is tried again in one step.
-    private static let maximumRetries = 2
     /// Times a helper that stops short is asked to carry on (see `UnfinishedReply`).
     private static let maximumNudges = 2
 
@@ -56,7 +54,7 @@ nonisolated struct SubAgentRunner: Sendable {
             while true {
                 try Task.checkCancellation()
 
-                // Out of steps, it's asked for its report, with no tools to call.
+                // Out of steps, it's asked for its report.
                 let isLastStep = progress.steps >= SubAgents.maximumSteps
 
                 if isLastStep {
@@ -69,19 +67,28 @@ nonisolated struct SubAgentRunner: Sendable {
                 var retries = 0
 
                 while true {
+                    let attemptStart = Date()
+                    var lastEvent: Date?
+
                     do {
                         text = ""
                         calls = []
                         providerReply = nil
 
                         let stream = await engine.streamChat(
-                            messages: ConversationHistory.fitted(messages, tokenBudget: budget),
+                            // Everything after the task is one turn, nudges included.
+                            messages: ConversationHistory.fitted(messages, tokenBudget: budget, currentTurnStart: 1),
                             model: model,
                             options: options,
-                            toolAccess: isLastStep ? .none : .readOnly
+                            // The tools stay on offer for the report too. Some providers turn
+                            // down a request that has earlier tool calls but offers no tools.
+                            // A call made now is ignored below.
+                            toolAccess: .readOnly
                         )
 
                         for try await event in stream {
+                            lastEvent = Date()
+
                             switch event {
                             case .token(let token):
                                 text += token
@@ -98,9 +105,38 @@ nonisolated struct SubAgentRunner: Sendable {
                         }
 
                         break
-                    } catch where NetworkRetry.isTransient(error) && retries < Self.maximumRetries {
+                    } catch where NetworkRetry.isTransient(error) {
+                        // A network failure never fails the helper, so what it found isn't
+                        // lost: this step is tried again until it works, or the user stops it.
                         retries += 1
-                        try await Task.sleep(for: .seconds(NetworkRetry.delay(beforeRetry: retries)))
+
+                        NetworkLog.dropped(
+                            error,
+                            in: "helper agent “\(assignment.title)”",
+                            attempt: retries,
+                            after: Date().timeIntervalSince(attemptStart),
+                            silence: lastEvent.map { Date().timeIntervalSince($0) }
+                        )
+
+                        // Without internet, it waits for it to come back.
+                        if !NetworkWatcher.shared.isOnline {
+                            progress.activity = "No internet connection. Waiting for it to come back…"
+                            await onProgress(progress)
+                            try await NetworkWatcher.shared.waitUntilOnline()
+                            retries = 0
+                            progress.activity = "Back online. Trying again…"
+                            await onProgress(progress)
+                            continue
+                        }
+
+                        let delay = NetworkRetry.delay(beforeRetry: retries)
+                        progress.activity = NetworkRetry.isOffline(error)
+                            ? "No internet connection. Trying again in \(Int(delay))s (attempt \(retries + 1))…"
+                            : "Connection lost. Trying again in \(Int(delay))s (attempt \(retries + 1))…"
+                        await onProgress(progress)
+                        try await Task.sleep(for: .seconds(delay))
+                        progress.activity = "Trying again (attempt \(retries + 1))…"
+                        await onProgress(progress)
                     }
                 }
 

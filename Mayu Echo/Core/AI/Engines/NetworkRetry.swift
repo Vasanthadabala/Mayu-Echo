@@ -1,11 +1,25 @@
 import Foundation
+import Network
+import OSLog
 
 /// Network failures that are worth trying again: the connection dropped, timed out, or
 /// couldn't be made. A long silence while a model thinks can be enough for a router or VPN
 /// to close the connection, and the next try usually works.
 nonisolated enum NetworkRetry {
-    /// Tries after the first one fails.
-    static let maximumRetries = 3
+    // A network failure never ends the work, so what's been done isn't lost: it's tried
+    // again, waiting longer each time, and without internet it waits for it to come back.
+    // Only Stop ends it.
+
+    /// Failures that mean there's no internet at all, even if the Mac thinks it's connected,
+    /// like a name that can't be looked up.
+    static func isOffline(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else {
+            return false
+        }
+
+        return [.notConnectedToInternet, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .dataNotAllowed]
+            .contains(code)
+    }
 
     static func isTransient(_ error: Error) -> Bool {
         guard let code = (error as? URLError)?.code else {
@@ -55,8 +69,154 @@ nonisolated enum NetworkRetry {
         }
     }
 
-    /// Longer each time, so a network that's coming back has time to.
+    /// Longer each time, up to half a minute, then a minute once it has failed for a while,
+    /// so a network that's coming back has time to.
     static func delay(beforeRetry retry: Int) -> TimeInterval {
-        [2, 5, 10][min(max(retry, 1), 3) - 1]
+        retry > 10 ? 60 : [2, 4, 8, 15, 30][min(max(retry, 1), 5) - 1]
+    }
+}
+
+/// Whether the Mac is online. When it isn't, work that lost its connection waits for the
+/// network to come back, however long that takes, instead of failing and losing what it did.
+nonisolated final class NetworkWatcher: @unchecked Sendable {
+    static let shared = NetworkWatcher()
+
+    private let monitor = NWPathMonitor()
+    private let lock = NSLock()
+    // Until the first update, it's assumed to be online, so nothing waits for no reason.
+    private var online = true
+    /// Set by tests, which can't turn the network off.
+    private var forced: Bool?
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.lock.withLock { self?.online = path.status == .satisfied }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.piggylabs.Mayu-Echo.network", qos: .utility))
+    }
+
+    var isOnline: Bool {
+        lock.withLock { forced ?? online }
+    }
+
+    /// Makes the app act as if it were online or offline, for tests. Nil goes back to the
+    /// real network.
+    func force(online value: Bool?) {
+        lock.withLock { forced = value }
+    }
+
+    /// Returns once the Mac is online again, after a moment for names to resolve. Throws if
+    /// the work is stopped first.
+    func waitUntilOnline() async throws {
+        while !isOnline {
+            try await Task.sleep(for: .seconds(1))
+        }
+
+        try await Task.sleep(for: .seconds(2))
+    }
+}
+
+/// Keeps the connection to a model's server from going quiet while a reply is on its way.
+///
+/// Something between the Mac and the server (a router, a VPN, or the server's front end) was
+/// closing connections that had carried nothing for about 20 seconds: every reply sharing the
+/// connection dropped at the same moment, however long each had run. A model thinking hard
+/// before it answers is silent for longer than that, which is why a long chat kept dropping
+/// while a new one with a short question worked. A tiny request on the same connection every
+/// few seconds keeps it busy.
+nonisolated final class ConnectionKeepAlive: @unchecked Sendable {
+    static let shared = ConnectionKeepAlive()
+    /// Well under the 20 seconds after which quiet connections were closed.
+    static let interval: TimeInterval = 8
+
+    private let lock = NSLock()
+    /// Replies on their way to each server, and the task that keeps its connection busy.
+    private var servers: [String: (replies: Int, task: Task<Void, Never>)] = [:]
+
+    /// Starts keeping the connection to `url`'s server busy. Returns what to pass to `end`,
+    /// or nil for servers that don't need it, like ones on this Mac.
+    func begin(_ url: URL) -> String? {
+        guard url.scheme == "https", let host = url.host()?.lowercased(),
+              host != "localhost", !host.hasSuffix(".localhost") else {
+            return nil
+        }
+
+        let origin = "https://\(host)\(url.port.map { ":\($0)" } ?? "")"
+
+        lock.withLock {
+            if let server = servers[origin] {
+                servers[origin] = (server.replies + 1, server.task)
+            } else {
+                servers[origin] = (1, Task.detached(priority: .utility) { await Self.keepBusy(origin) })
+            }
+        }
+
+        return origin
+    }
+
+    func end(_ origin: String) {
+        lock.withLock {
+            guard let server = servers[origin] else {
+                return
+            }
+
+            if server.replies <= 1 {
+                server.task.cancel()
+                servers[origin] = nil
+            } else {
+                servers[origin] = (server.replies - 1, server.task)
+            }
+        }
+    }
+
+    /// Whether the connection to this server is being kept busy, for tests.
+    func isKeepingBusy(_ origin: String) -> Bool {
+        lock.withLock { servers[origin] != nil }
+    }
+
+    /// Asks for the headers of the server's front page, which carries no key and changes
+    /// nothing. The app's requests to the same server share one connection, so this keeps it
+    /// from going quiet.
+    private static func keepBusy(_ origin: String) async {
+        guard let url = URL(string: origin + "/") else {
+            return
+        }
+
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(interval))
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+            request.httpMethod = "HEAD"
+            _ = try? await URLSession.shared.data(for: request)
+        }
+    }
+}
+
+/// Notes each dropped connection in the system log, so the cause can be found later:
+/// `log show --predicate 'subsystem == "com.piggylabs.Mayu-Echo"'`. A drop that always
+/// follows the same silence points to something closing quiet connections.
+nonisolated enum NetworkLog {
+    private static let logger = Logger(subsystem: "com.piggylabs.Mayu-Echo", category: "network")
+
+    static func dropped(
+        _ error: Error,
+        in place: String,
+        attempt: Int,
+        after duration: TimeInterval,
+        silence: TimeInterval?
+    ) {
+        let code = (error as? URLError)?.code.rawValue ?? (error as NSError).code
+        let quiet = silence.map { "\(Int($0))s" } ?? "the whole time"
+
+        logger.error("\(place, privacy: .public): connection dropped, code \(code, privacy: .public), attempt \(attempt, privacy: .public), after \(Int(duration), privacy: .public)s, nothing received for \(quiet, privacy: .public)")
+    }
+
+    /// A Google search that a model turned down, and why.
+    static func searchFailed(model: String, status: Int, message: String) {
+        logger.error("search with \(model, privacy: .public) failed, HTTP \(status, privacy: .public): \(message, privacy: .public)")
     }
 }

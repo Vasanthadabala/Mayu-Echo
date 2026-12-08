@@ -38,6 +38,8 @@ nonisolated struct ProjectChangesSnapshot: Equatable, Sendable {
 nonisolated struct ProjectChangedFile: Identifiable, Equatable, Sendable {
     let id: String
     let path: String
+    /// The path a renamed file had in the last commit.
+    let originalPath: String?
     let status: String
     /// Some or all of this file's changes will be in the next commit.
     let isStaged: Bool
@@ -47,8 +49,11 @@ nonisolated struct ProjectChangedFile: Identifiable, Equatable, Sendable {
     let deletions: Int
     let diffLines: [ProjectDiffLine]
 
+    /// - Parameter id: The path, unless git lists the path twice and this is the second row.
     init(
+        id: String? = nil,
         path: String,
+        originalPath: String? = nil,
         status: String,
         isStaged: Bool = false,
         hasUnstagedChanges: Bool = true,
@@ -56,14 +61,30 @@ nonisolated struct ProjectChangedFile: Identifiable, Equatable, Sendable {
         deletions: Int,
         diffLines: [ProjectDiffLine]
     ) {
-        self.id = path
+        self.id = id ?? path
         self.path = path
+        self.originalPath = originalPath
         self.status = status
         self.isStaged = isStaged
         self.hasUnstagedChanges = hasUnstagedChanges
         self.additions = additions
         self.deletions = deletions
         self.diffLines = diffLines
+    }
+
+    /// What discarding this file's changes does, or nil if they can't be discarded on their own.
+    var discard: FileDiscard? {
+        FileDiscard(status: status, originalPath: originalPath)
+    }
+
+    /// A merge left the file for the user to resolve.
+    var hasConflict: Bool {
+        ProjectGitChangeLoader.isConflict(status)
+    }
+
+    /// The deletion is staged, so git isn't tracking anything at this path.
+    var isDeletedInIndex: Bool {
+        isStaged && status.hasPrefix("D")
     }
 }
 
@@ -191,7 +212,13 @@ final class ProjectChangesViewModel: ObservableObject {
     }
 
     func stage(_ file: ProjectChangedFile) {
-        runAction([["add", "-A", "--", file.path]])
+        runAction([Self.stageCommand(file.path)])
+    }
+
+    /// Literal paths, here and in `unstageCommand`: as a pattern, "[id].tsx" also matches
+    /// "i.tsx", and git would stage that file too.
+    nonisolated static func stageCommand(_ path: String) -> [String] {
+        ["--literal-pathspecs", "add", "-A", "--", path]
     }
 
     /// Takes a file out of the next commit. The file itself doesn't change.
@@ -207,20 +234,132 @@ final class ProjectChangesViewModel: ObservableObject {
                 GitClient.hasCommits(projectPath, bookmarkData: bookmark)
             }.value
 
-            // `restore --staged` compares with the last commit, so it fails in a new repository.
-            self?.runAction([
-                hasCommits
-                    ? ["restore", "--staged", "--", file.path]
-                    : ["rm", "--cached", "--quiet", "--", file.path]
-            ])
+            self?.runAction([Self.unstageCommand([file.path], hasCommits: hasCommits)])
         }
+    }
+
+    /// Takes files out of the next commit. The files themselves don't change.
+    nonisolated static func unstageCommand(_ paths: [String], hasCommits: Bool) -> [String] {
+        // `restore --staged` compares with the last commit, so it fails in a new repository.
+        // There, `rm` needs `--force` for a file edited after it was staged. With `--cached`
+        // it still only changes the index.
+        ["--literal-pathspecs"]
+            + (hasCommits ? ["restore", "--staged", "--"] : ["rm", "--cached", "--quiet", "--force", "--"])
+            + paths
     }
 
     /// `git restore .` — DISCARDS all uncommitted edits to tracked files. Untracked files are
     /// deliberately left alone (no `git clean`), so this can't delete work git never saw.
     /// Callers must confirm with the user first.
+    ///
+    /// In two steps: unstage, then restore. In one (`--staged --worktree`), git also deletes
+    /// new files that were staged, because the last commit doesn't have them. Unstaged first,
+    /// they're untracked again, and kept.
     func revertAllTrackedChanges() {
-        runAction([["restore", "--staged", "--worktree", "--", "."]])
+        runDiscard { ProjectChangesViewModel.discardAll(in: $0, bookmarkData: $1) }
+    }
+
+    nonisolated static let discardCommands = [
+        ["restore", "--staged", "--", "."],
+        ["restore", "--worktree", "--", "."]
+    ]
+
+    /// Runs `discardCommands`, except that a file in the folder at a path the index has
+    /// deleted is left as it is. After `git rm --cached`, or where a new file took a renamed
+    /// file's old path, git isn't tracking what's there, and the second command would replace
+    /// content git never saw. The deletion is still unstaged, so the file then shows as
+    /// modified.
+    ///
+    /// - Returns: What went wrong, or nil.
+    nonisolated static func discardAll(in projectPath: String, bookmarkData: Data?) -> String? {
+        // Opened once. Everything inside passes no bookmark.
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            func git(_ arguments: [String]) -> GitResult {
+                GitClient.run(arguments, in: projectPath, bookmarkData: nil, timeout: 900)
+            }
+
+            // Without rename detection, a renamed file's old path counts as deleted too.
+            let deleted = git([
+                "diff", "--cached", "--name-only", "--diff-filter=D", "--no-renames", "-z", "--relative", "--", "."
+            ])
+
+            guard deleted.succeeded else {
+                return deleted.failureMessage
+            }
+
+            let kept = deleted.output
+                .split(separator: "\0")
+                .map(String.init)
+                .filter { FileDiscard.isOnDisk($0, in: projectPath) }
+
+            let unstaged = git(discardCommands[0])
+
+            guard unstaged.succeeded else {
+                return unstaged.failureMessage
+            }
+
+            guard !kept.isEmpty else {
+                let restored = git(discardCommands[1])
+                return restored.succeeded ? nil : restored.failureMessage
+            }
+
+            // The paths to skip go in a file. A whole folder taken out of git can be more of
+            // them than a command line holds.
+            let list = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mayu-discard-\(UUID().uuidString)")
+            let pathspecs = ["."] + kept.map { ":(exclude,literal)\($0)" }
+
+            defer { try? FileManager.default.removeItem(at: list) }
+
+            do {
+                try Data(pathspecs.joined(separator: "\0").utf8).write(to: list)
+            } catch {
+                return error.localizedDescription
+            }
+
+            let restored = git(["restore", "--worktree", "--pathspec-from-file=\(list.path)", "--pathspec-file-nul"])
+            return restored.succeeded ? nil : restored.failureMessage
+        }
+    }
+
+    /// DISCARDS one file's uncommitted changes: see `FileDiscard`. Callers must confirm with
+    /// the user first, with the wording for `file.discard`.
+    func discard(_ file: ProjectChangedFile) {
+        runDiscard { FileDiscard.run(file, in: $0, bookmarkData: $1) }
+    }
+
+    /// Whether `discard` would keep the file that's in the folder: see
+    /// `FileDiscard.keepsFileOnDisk`. For the confirmation's wording.
+    func discardKeepsFileOnDisk(_ file: ProjectChangedFile) -> Bool {
+        guard let projectPath else {
+            return false
+        }
+
+        return FileDiscard.keepsFileOnDisk(file, in: projectPath, bookmarkData: bookmarkData)
+    }
+
+    /// Runs a discard off the main thread, then shows what went wrong, if anything.
+    private func runDiscard(
+        _ discard: @escaping @Sendable (_ projectPath: String, _ bookmarkData: Data?) -> String?
+    ) {
+        guard let projectPath else {
+            return
+        }
+
+        let bookmark = bookmarkData
+
+        Task { [weak self] in
+            let failure = await Task.detached(priority: .userInitiated) {
+                discard(projectPath, bookmark)
+            }.value
+
+            guard let self, self.projectPath == projectPath else {
+                return
+            }
+
+            self.actionMessage = failure
+            self.refresh()
+        }
     }
 
     /// Commits the staged changes. If nothing is staged, stages everything first; the commit
@@ -316,6 +455,155 @@ final class ProjectChangesViewModel: ObservableObject {
     }
 }
 
+/// What discarding one changed file does to it. The confirmation's wording depends on it.
+///
+/// A file with a merge conflict has none: going back to the last commit would quietly drop
+/// the other side's changes from the merge.
+nonisolated enum FileDiscard: Equatable, Sendable {
+    /// The last commit has the file, so it goes back to that. A deleted file comes back.
+    case restore
+    /// The file was renamed, so it also goes back to the path it had in the last commit.
+    case renameBack(to: String)
+    /// A new file. Git has nothing to go back to, so it moves to the Trash.
+    case trash
+    /// A new file that was staged and is already gone from the folder. It only leaves the
+    /// next commit.
+    case unstage
+
+    /// - Parameter status: Git's status letters, as in `ProjectChangedFile.status`.
+    init?(status: String, originalPath: String?) {
+        guard !ProjectGitChangeLoader.isConflict(status) else {
+            return nil
+        }
+
+        if let originalPath {
+            self = .renameBack(to: originalPath)
+        } else if status != "??", !status.contains(where: { "ACR".contains($0) }) {
+            self = .restore
+        } else {
+            // Untracked, added, copied, or renamed from outside the project.
+            self = status.count == 2 && status.hasSuffix("D") ? .unstage : .trash
+        }
+    }
+
+    /// Whether anything is at this path in the project. Unlike `fileExists`, true for a link
+    /// that leads nowhere.
+    static func isOnDisk(_ path: String, in projectPath: String) -> Bool {
+        let fullPath = URL(fileURLWithPath: projectPath).appendingPathComponent(path).path
+        return (try? FileManager.default.attributesOfItem(atPath: fullPath)) != nil
+    }
+
+    /// Whether discarding `file` would leave what's in the folder alone: git has the file as
+    /// deleted, but something is at its path (see `restore` in `run`). The confirmation has to
+    /// say so, or it would promise a file from the last commit that the user doesn't get.
+    static func keepsFileOnDisk(_ file: ProjectChangedFile, in projectPath: String, bookmarkData: Data?) -> Bool {
+        // Only then is the folder opened, which is slow.
+        file.isDeletedInIndex && ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            isOnDisk(file.path, in: projectPath)
+        }
+    }
+
+    /// Discards `file`'s uncommitted changes, staged or not.
+    ///
+    /// Like `discardCommands`, this unstages first and restores second, so git never deletes
+    /// a file. Anything the last commit doesn't have moves to the Trash instead.
+    ///
+    /// - Parameter moveToTrash: Replaced in tests, which would otherwise fill the real Trash.
+    /// - Returns: What went wrong, or nil.
+    static func run(
+        _ file: ProjectChangedFile,
+        in projectPath: String,
+        bookmarkData: Data?,
+        moveToTrash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) -> String? {
+        // Opened once, for git and for the Trash. Everything inside passes no bookmark.
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
+
+            // Literal paths: as a pattern, "[id].tsx" also matches "i.tsx", and git would
+            // discard that file's changes as well.
+            func git(_ arguments: [String]) -> GitResult {
+                GitClient.run(["--literal-pathspecs"] + arguments, in: projectPath, bookmarkData: nil)
+            }
+
+            func trash(_ path: String) -> String? {
+                guard isOnDisk(path, in: projectPath) else {
+                    return nil
+                }
+
+                do {
+                    try moveToTrash(URL(fileURLWithPath: projectPath).appendingPathComponent(path))
+                    return nil
+                } catch {
+                    return "Couldn’t move \(path) to the Trash. \(error.localizedDescription)"
+                }
+            }
+
+            /// - Parameter keepingFileOnDisk: For a path the index had no file at. A file
+            ///   there now is one git wasn't tracking, so git couldn't bring it back. It's
+            ///   left as it is, and shows up as a change to the restored file.
+            func restore(_ path: String, keepingFileOnDisk: Bool) -> String? {
+                if keepingFileOnDisk, isOnDisk(path, in: projectPath) {
+                    return nil
+                }
+
+                let result = git(["restore", "--worktree", "--", path])
+                return result.succeeded ? nil : result.failureMessage
+            }
+
+            // Check the file again: an agent may be at work here, and the file may have changed
+            // while the confirmation was open. A new file the user was told goes to the Trash
+            // could since have been committed and edited, and those edits would be lost.
+            let prefix = (GitClient.output(["rev-parse", "--show-prefix"], in: projectPath, bookmarkData: nil) ?? "")
+                .trimmingCharacters(in: .newlines)
+            let status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--"] + paths)
+
+            guard status.succeeded else {
+                return status.failureMessage
+            }
+
+            let entries = ProjectGitChangeLoader.parseStatus(status.output, removingPrefix: prefix)
+
+            guard let discard = file.discard,
+                  let entry = entries.first(where: { $0.path == file.path && $0.discard == discard }) else {
+                return "\(file.path) has changed since, so nothing was discarded."
+            }
+
+            if entry.status != "??" {
+                let result = GitClient.run(
+                    ProjectChangesViewModel.unstageCommand(
+                        paths,
+                        hasCommits: GitClient.hasCommits(projectPath, bookmarkData: nil)
+                    ),
+                    in: projectPath,
+                    bookmarkData: nil
+                )
+
+                guard result.succeeded else {
+                    return result.failureMessage
+                }
+            }
+
+            switch discard {
+            case .unstage:
+                return nil
+            case .trash:
+                return trash(file.path)
+            case .renameBack(let originalPath):
+                // The new name goes first. On a disk that ignores case, "README" and "Readme"
+                // are one file, which would look like a file in the old name's place.
+                if let failure = trash(file.path) {
+                    return failure
+                }
+
+                return restore(originalPath, keepingFileOnDisk: true)
+            case .restore:
+                return restore(file.path, keepingFileOnDisk: entry.isDeletedInIndex)
+            }
+        }
+    }
+}
+
 /// Reads a project's uncommitted changes. Always runs the same few git commands however many
 /// files have changed, because this repeats every few seconds.
 nonisolated enum ProjectGitChangeLoader {
@@ -324,6 +612,17 @@ nonisolated enum ProjectGitChangeLoader {
         let status: String
         let isStaged: Bool
         let hasUnstagedChanges: Bool
+        /// The path a renamed file had in the last commit.
+        var originalPath: String?
+
+        var discard: FileDiscard? {
+            FileDiscard(status: status, originalPath: originalPath)
+        }
+
+        /// The deletion is staged, so git isn't tracking anything at this path.
+        var isDeletedInIndex: Bool {
+            isStaged && status.hasPrefix("D")
+        }
     }
 
     /// One file's diff lines, cut off at `maximumLinesPerFile`, with counts for the whole diff.
@@ -389,6 +688,7 @@ nonisolated enum ProjectGitChangeLoader {
                 maximumLinesPerFile: maximumLinesPerFile
             )
         var untrackedCount = 0
+        var listedPaths: Set<String> = []
 
         let files = entries.map { entry -> ProjectChangedFile in
             let diff: FileDiff
@@ -403,7 +703,11 @@ nonisolated enum ProjectGitChangeLoader {
             }
 
             return ProjectChangedFile(
+                // After `git rm --cached`, a file still in the folder is listed twice: as
+                // deleted, and as new. Sharing an ID, the two rows would expand as one.
+                id: listedPaths.insert(entry.path).inserted ? nil : "\(entry.path)\0\(entry.status)",
                 path: entry.path,
+                originalPath: entry.originalPath,
                 status: entry.status,
                 isStaged: entry.isStaged,
                 hasUnstagedChanges: entry.hasUnstagedChanges,
@@ -422,6 +726,12 @@ nonisolated enum ProjectGitChangeLoader {
         )
     }
 
+    /// Whether status letters, as in `StatusEntry.status`, mean a merge conflict. Most have a
+    /// "U", but a file added on both sides is "AA", and one deleted on both is "DD".
+    static func isConflict(_ status: String) -> Bool {
+        status.contains("U") || status == "AA" || status == "DD"
+    }
+
     /// Parses `git status --porcelain=v1 -z`. Entries end with a NUL character, so any file
     /// name works, even one with spaces, quotes, or " -> ".
     static func parseStatus(_ output: String, removingPrefix prefix: String = "") -> [StatusEntry] {
@@ -436,14 +746,26 @@ nonisolated enum ProjectGitChangeLoader {
             let index = field[field.startIndex]
             let worktree = field[field.index(after: field.startIndex)]
             var path = String(field.dropFirst(3))
+            var originalPath: String?
 
             // A rename or copy has a second field holding the old path.
             if index == "R" || index == "C" || worktree == "R" || worktree == "C" {
-                _ = fields.popFirst()
+                let source = fields.popFirst().map(String.init)
+
+                // What a file was copied from is still there, so only a rename can go back.
+                if index == "R" {
+                    originalPath = source
+                }
             }
 
-            if !prefix.isEmpty, path.hasPrefix(prefix) {
-                path.removeFirst(prefix.count)
+            if !prefix.isEmpty {
+                if path.hasPrefix(prefix) {
+                    path.removeFirst(prefix.count)
+                }
+
+                // A file renamed into the project from elsewhere in the repository is a new
+                // file as far as the project goes.
+                originalPath = originalPath.flatMap { $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil }
             }
 
             let isUntracked = index == "?"
@@ -452,7 +774,8 @@ nonisolated enum ProjectGitChangeLoader {
                 path: path,
                 status: String([index, worktree]).trimmingCharacters(in: .whitespaces),
                 isStaged: !isUntracked && index != " ",
-                hasUnstagedChanges: isUntracked || worktree != " "
+                hasUnstagedChanges: isUntracked || worktree != " ",
+                originalPath: originalPath
             ))
         }
 

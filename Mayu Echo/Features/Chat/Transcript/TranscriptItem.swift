@@ -8,8 +8,9 @@ nonisolated struct ActivityStep: Identifiable, Equatable, Sendable {
 
     var id: String { call.id }
 
+    /// Whether this step changed a file: an edit, a delete, or a move.
     var isEdit: Bool {
-        result?.diffProposedContent != nil
+        result?.diffPath != nil
     }
 
     /// Always worth seeing, even when the other steps are hidden: file changes, and anything
@@ -30,6 +31,8 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
         var readCalls = 0
         var searches = 0
         var edited = Set<String>()
+        var deleted = 0
+        var moved = 0
         var commands = 0
         var pictures = 0
         var webSearches = 0
@@ -44,7 +47,7 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
                 if let path = Self.path(of: step.call) {
                     reads.insert(path)
                 }
-            case "search_files", "find_files", "list_directory":
+            case "search_files", "find_files", "list_directory", "semantic_search":
                 searches += 1
             case "edit_file", "str_replace":
                 if step.isEdit {
@@ -52,6 +55,10 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
                 } else {
                     others += 1
                 }
+            case "delete_file" where step.isEdit:
+                deleted += 1
+            case "move_file" where step.isEdit:
+                moved += 1
             case "run_terminal_command":
                 commands += 1
             case ImageGeneration.toolName:
@@ -89,6 +96,14 @@ nonisolated struct ActivityGroup: Identifiable, Equatable, Sendable {
 
         if !edited.isEmpty {
             parts.append("edited \(count(edited.count, "file"))")
+        }
+
+        if deleted > 0 {
+            parts.append("deleted \(count(deleted, "file"))")
+        }
+
+        if moved > 0 {
+            parts.append("moved \(count(moved, "file"))")
         }
 
         if commands > 0 {

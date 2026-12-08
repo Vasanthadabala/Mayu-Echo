@@ -71,6 +71,7 @@ struct ImageViewerOverlay: View {
                     .frame(width: size.width, height: size.height)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .shadow(color: .black.opacity(0.4), radius: 30, y: 10)
+                    .mayuPopIn()
                     // Clicking the picture itself doesn't close it.
                     .onTapGesture {}
                     .accessibilityLabel("Picture: \(item.name)")

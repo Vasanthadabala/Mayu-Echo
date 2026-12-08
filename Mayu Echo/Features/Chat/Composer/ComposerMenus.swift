@@ -59,7 +59,7 @@ private struct ComposerChipStyle: ButtonStyle {
                 }
                 .contentShape(.rect(cornerRadius: MayuMetrics.smallRadius))
                 .onHover { isHovered = $0 }
-                .animation(.easeOut(duration: 0.12), value: isHighlighted)
+                .animation(.mayuQuick, value: isHighlighted)
         }
     }
 }
@@ -413,9 +413,7 @@ extension LLMModel {
     /// Also shortens very long names. Setting a maximum width instead would make the menu that
     /// wide even for short names.
     var compactDisplayName: String {
-        let name = [" Instruct 4-bit", " Instruct GGUF", " Instruct", " 4-bit", " GGUF"].reduce(displayName) {
-            $0.replacingOccurrences(of: $1, with: "")
-        }
+        let name = shortDisplayName
 
         return name.count > 30 ? "\(name.prefix(18))…\(name.suffix(10))" : name
     }

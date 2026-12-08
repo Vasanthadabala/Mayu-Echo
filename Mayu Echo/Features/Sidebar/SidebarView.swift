@@ -270,7 +270,7 @@ struct SidebarView: View {
     }
 
     private func toggle(_ key: String, in keys: Binding<Set<String>>) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             keys.wrappedValue = keys.wrappedValue.symmetricDifference([key])
         }
     }

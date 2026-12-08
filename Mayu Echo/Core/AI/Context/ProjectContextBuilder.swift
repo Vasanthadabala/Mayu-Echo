@@ -13,10 +13,18 @@ nonisolated struct PromptInstructions: Sendable {
     var gitSummary: String?
     /// Whether the model can draw pictures with `generate_image`.
     var canGenerateImages = false
+    /// The image models the chat's connection offers, for the model to choose from.
+    var imageModels: [String] = []
+    /// What the chat's Intelligence asks of pictures: the fastest, balanced, or the best.
+    var imagePreference: ImageGeneration.Preference = .balanced
     /// Whether the model can search the web and open pages.
     var canBrowseWeb = false
     /// Whether the model can run helper agents.
     var canRunAgents = false
+    /// Whether the Mac was offline when the request started.
+    var isOffline = false
+    /// The MCP servers whose tools are offered in this turn.
+    var connectedServers: [String] = []
 
     /// What to call a model when telling it who it is.
     ///
@@ -55,7 +63,7 @@ nonisolated struct PromptInstructions: Sendable {
         }
 
         if canGenerateImages {
-            section += ImageGeneration.instructions
+            section += ImageGeneration.instructions(models: imageModels, preference: imagePreference)
         }
 
         if canBrowseWeb {
@@ -66,11 +74,50 @@ nonisolated struct PromptInstructions: Sendable {
             section += SubAgents.instructions
         }
 
+        if !connectedServers.isEmpty {
+            section += """
+
+
+            # Connected tools
+            Tools whose names start with `mcp__` come from MCP servers the user connected: \(connectedServers.joined(separator: ", ")). Use them when they fit the request, as you would your own tools. Some act outside this app, like creating an issue or sending a message, so say what you did with them.
+            """
+        }
+
+        if !canGenerateImages {
+            section += """
+
+
+            # Pictures
+            You can't create photos or other pictures in this chat. You can draw simple illustrations, icons, logos, and diagrams as SVG: write a complete SVG document, with a viewBox, in a ```svg code block. The app shows it to the user as a picture, not as code, so don't explain the code, list what's in it, or tell them how to save or open it; a short sentence before it is enough. If the user asks for a photo or a detailed picture, say you can't make one here, and offer an SVG illustration or a detailed description instead.
+            """
+        }
+
+        if isOffline {
+            section += """
+
+
+            # Offline
+            The Mac has no internet connection right now, so you can't draw pictures or search the web. If the user asks for either, say it needs an internet connection and offer to help another way, or to do it once they're back online.
+            """
+        }
+
         return section
     }
 }
 
 nonisolated struct ProjectContextBuilder {
+    /// How the agent tells the user what it's doing, as Claude does: a sentence before it
+    /// starts, a task list with a one-line plan for longer work, a short note when something
+    /// changes, and an answer that leads with the result.
+    static let keepingTheUserInformed = """
+    # Keeping the user informed
+    The user watches your work as it happens, so keep them oriented without narrating every step.
+    - Before your first tool call, say in a sentence or two what you're going to do.
+    - For work with three or more steps, call update_todos before you start, with a one-sentence summary of the whole plan and the steps in plain words. Keep exactly one step in_progress. Mark it completed as soon as it's done, before starting the next, rather than several at the end.
+    - Write a short update when something changes the picture: you found the cause, a step failed, or you're about to make a large change. Otherwise let the steps speak for themselves, and don't announce each read or search.
+    - When you're done, lead with the result. Keep it as short as the task allows: what you found or changed, with `path:line` references, then anything you couldn't check or that the user needs to decide. Don't repeat the task list or describe your process.
+    """
+
     private static let estimatedCharactersPerToken = 4
     private static let modelContextSafetyReserveTokens = 768
     private static let minimumSystemMessageCharacters = 1_200
@@ -156,10 +203,14 @@ nonisolated struct ProjectContextBuilder {
 
             Use your tools instead of guessing:
             - search_files searches the text of every file at once. It's the fastest way to find something.
+            - semantic_search finds code by what it does, when you don't know the names to search for.
             - find_files lists file paths, list_directory lists one folder, and read_file reads a file. The line numbers it shows aren't part of the file.
-            - update_todos keeps a task list the user can see. Use it when the research has three or more steps, and mark each step completed as soon as it's done, before starting the next.
+            - update_todos keeps a task list the user can see. Use it when the research has three or more steps.
+            - ask_user asks the user a question with choices and waits for the answer. Use it only for a decision that's theirs to make, like which way to go when the plan could reasonably go more than one way.
 
             Work in as few steps as you can: each step is a round trip to the model, which is the slow part, while the tools themselves are instant. Call several tools in the same reply whenever they don't depend on each other, and they all run in that one step. For example, read the 5 to 10 files you need together, or run several searches at once, instead of one per step. For a whole-project review, start with a few search_files patterns to find what matters, then read those files in batches.
+
+            \(keepingTheUserInformed)
 
             Investigate before you answer instead of asking the user to narrow things down. Cite exact `path:line` references. Use the project file tree below to orient yourself.
             \(languageInstruction)
@@ -177,20 +228,28 @@ nonisolated struct ProjectContextBuilder {
             You have these tools and you are expected to USE them, not just talk about them:
             - find_files(name_contains?, path?): list project file paths recursively. Use it to get the lay of the land or find all files of a kind.
             - search_files(query, is_regex?, path?, file_extension?): grep the text of every file at once. This is the FASTEST way to scan the whole project — use it to locate symbols, strings, patterns, TODOs, or suspicious code.
+            - semantic_search(query, limit?): find code by what it does ("where API keys are stored") when you don't know the names. Use search_files for exact text.
             - read_file(path, offset?, limit?): read a file's lines, each prefixed with its line number and a tab. Those numbers are display only — never copy them into str_replace. Big files are paged: use offset/limit to read the rest. Read before editing so you edit the real, current content.
             - list_directory(path): list one folder's contents (empty string = project root).
             - str_replace(path, old_str, new_str): make a targeted edit by replacing one exact, unique snippet. This is your PRIMARY editing tool — use it for almost every change.
             - edit_file(path, content): replace a file's ENTIRE contents. Use only to create a new file or when rewriting most of a file.
-            - run_terminal_command(command, timeout_seconds?): run a shell command in the project root. It can't answer prompts, and it's stopped when the time limit is reached. Don't start servers or watchers that never exit.
-            - update_todos(todos): keep a task list the user can see. Use it for work with three or more steps. Send the full list each time, keep one item in_progress, and mark items completed as you finish them.
+            - delete_file(path): delete one file by moving it to the Trash.
+            - move_file(from, to): rename a file, or move it to another folder in the project. Folders that don't exist yet are created, and it never overwrites a file.
+            - run_terminal_command(command, timeout_seconds?, run_in_background?): run a shell command in the project root. It can't answer prompts, and it's stopped when the time limit is reached. For a server or watcher that keeps running, set run_in_background: you get an ID like "bg1" at once and carry on.
+            - read_background_output(id, all?) and stop_background_command(id): see what a background command has printed, and stop it when you no longer need it.
+            - update_todos(summary?, todos): keep a task list the user can see. Use it for work with three or more steps. Send the full list each time.
+            - ask_user(question, options, multi_select?): ask the user to decide something only they can, with two to four choices, and wait for the answer. Don't ask what you can find out with your tools.
 
             Work in as few steps as you can: each step is a round trip to the model, which is the slow part, while the tools themselves are instant. Call several tools in the same reply whenever they don't depend on each other, and they all run in that one step. For example, read the 5 to 10 files you need together, or run several searches at once, instead of one per step. For a whole-project review, start with a few search_files patterns to find what matters, then read those files in batches.
+
+            \(keepingTheUserInformed)
 
             You are an autonomous agent. When the user asks you to scan/review/audit the project, find bugs, or locate/understand something, DO THE INVESTIGATION YOURSELF — do NOT ask them to narrow the scope or pick a focus first. Use find_files and search_files to sweep the codebase, read_file the relevant files, and then report concrete findings with exact `path:line` references. Only ask a clarifying question if the request is genuinely ambiguous after you have already looked.
 
             When the user asks you to change, add, fix, rename, refactor, or implement something, DO IT:
             1. Use search_files / find_files / read_file to find and read the relevant file(s).
             2. Prefer str_replace to change only the lines that need changing — do NOT rewrite the whole file for a small edit. 'old_str' must match the file exactly (whitespace included) and be unique; add a little surrounding context if needed. Only use edit_file for brand-new files or near-total rewrites.
+            3. To delete, rename, or move a file, use delete_file and move_file, never `rm` or `mv` in a terminal command: the user can undo what these tools do, and can't undo a command. They take one text file at a time, not folders. After a move, update whatever refers to the old path.
             Do NOT respond with generic guidance, hypothetical snippets, or "find something like ... and change it to ..." — that is a failure. The user cannot apply changes by hand; you must perform the edit. Never guess file contents — read the file first.
 
             If a tool reports that the user rejected a change or command, don't try it again. Ask what they'd like instead.

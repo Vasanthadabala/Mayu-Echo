@@ -81,6 +81,14 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
 }
 
 nonisolated extension LLMModel {
+    /// The name without the parts that are the same for nearly every model ("4-bit",
+    /// "GGUF", "Instruct"). The row already says whether it's MLX or llama.cpp.
+    var shortDisplayName: String {
+        [" Instruct 4-bit", " Instruct GGUF", " Instruct", " 4-bit", " GGUF"].reduce(displayName) {
+            $0.replacingOccurrences(of: $1, with: "")
+        }
+    }
+
     /// Runs `body` with access to a model file the user added from elsewhere on disk, which the
     /// sandbox blocks after a relaunch. Other models need no access, so it just runs `body`.
     func withLocalFileAccess<T>(_ body: () throws -> T) rethrows -> T {

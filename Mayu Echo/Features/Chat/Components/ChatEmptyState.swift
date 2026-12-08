@@ -170,9 +170,9 @@ private struct SetUpModelPill: View {
             .background(isHovered ? Color.mayuFillStrong : Color.mayuFill, in: .capsule)
             .contentShape(.capsule)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MayuPressStyle())
         .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: 0.15), value: isHovered)
+        .animation(.mayuSmooth, value: isHovered)
         .help("Download a model to run on this Mac, or connect to an API")
     }
 }
@@ -256,9 +256,10 @@ private struct SuggestionChipStyle: ButtonStyle {
                 .frame(height: 32)
                 .background(isHighlighted ? Color.mayuFill : .clear, in: .capsule)
                 .overlay { Capsule().strokeBorder(Color.mayuOutline) }
+                .mayuPressFeedback(configuration.isPressed)
                 .contentShape(.capsule)
                 .onHover { isHovered = $0 }
-                .animation(.easeOut(duration: 0.12), value: isHighlighted)
+                .animation(.mayuQuick, value: isHighlighted)
         }
     }
 

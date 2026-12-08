@@ -25,7 +25,6 @@ nonisolated enum GoogleAI {
     /// Vertex AI's routes that take an API key without naming a project.
     private static let vertexKeyModelsURL = "https://aiplatform.googleapis.com/v1/publishers/google/models"
     /// Tried when OpenRouter's list can't be fetched.
-    private static let fallbackGeminiModels = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-pro-preview", "gemini-3-flash-preview"]
 
     /// Vertex AI's OpenAI-compatible endpoint for a project and location.
     static func vertexBaseURL(project: String, location: String) -> String {
@@ -162,6 +161,99 @@ nonisolated enum GoogleAI {
         }
     }
 
+    // MARK: - Image models
+
+    /// Google's image models a connection can use, by their names. Empty if it couldn't say,
+    /// and then the app's own list is used.
+    static func imageModels(for config: APIProviderConfig, credential: String) async -> [String] {
+        switch config.service {
+        case .vertexAI where config.usesGoogleAPIKey:
+            return await availableVertexImageModels(apiKey: credential)
+
+        case .vertexAI:
+            let location = config.googleCloudLocation ?? defaultVertexLocation
+
+            guard let project = config.googleCloudProject,
+                  let url = URL(string: "https://\(vertexHost(location: location))/v1beta1/publishers/google/models?pageSize=500") else {
+                return []
+            }
+
+            var request = URLRequest(url: url, timeoutInterval: 15)
+            request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            request.setValue(project, forHTTPHeaderField: "x-goog-user-project")
+            return (try? parseVertexImageModels(await APIModelLists.send(request))) ?? []
+
+        default:
+            guard let url = URL(string: "\(geminiNativeURL)/models?pageSize=1000") else {
+                return []
+            }
+
+            var request = URLRequest(url: url, timeoutInterval: 15)
+            request.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
+            return (try? parseGeminiImageModels(await APIModelLists.send(request))) ?? []
+        }
+    }
+
+    /// Whether a model draws with `generateContent`, like Gemini's image models. Imagen draws
+    /// another way, and isn't used.
+    static func isGeminiImageModel(_ id: String) -> Bool {
+        let lowered = id.lowercased()
+        return lowered.hasPrefix("gemini") && lowered.contains("image")
+    }
+
+    static func parseGeminiImageModels(_ data: Data) throws -> [String] {
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+
+        return (json?["models"] as? [[String: Any]] ?? []).compactMap { model in
+            guard let name = model["name"] as? String else {
+                return nil
+            }
+
+            let methods = (model["supportedGenerationMethods"] ?? model["supportedActions"]) as? [String] ?? []
+            let id = name.hasPrefix("models/") ? String(name.dropFirst("models/".count)) : name
+            return methods.contains("generateContent") && isGeminiImageModel(id) ? id : nil
+        }
+    }
+
+    static func parseVertexImageModels(_ data: Data) throws -> [String] {
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        var seen = Set<String>()
+
+        return (json?["publisherModels"] as? [[String: Any]] ?? []).compactMap { model in
+            guard let slug = (model["name"] as? String)?.split(separator: "/").last.map(String.init),
+                  isGeminiImageModel(slug), seen.insert(slug).inserted else {
+                return nil
+            }
+
+            return slug
+        }
+    }
+
+    /// The image models a Vertex AI API key can use. Nothing lists them for a key, so, like
+    /// the chat models, each of Google's current ones (from OpenRouter's public list) is asked
+    /// about by counting the tokens in "Hi", which is free.
+    static func availableVertexImageModels(apiKey: String) async -> [String] {
+        let candidates = Array(Set(await OpenRouterCatalog.publisherModels("google").map(\.id).filter(isGeminiImageModel)))
+
+        let available = await withTaskGroup(of: (String, Bool).self) { group in
+            for candidate in candidates {
+                group.addTask {
+                    let request = countTokensRequest(model: candidate, apiKey: apiKey)
+                    let status = try? await URLSession.shared.data(for: request).1 as? HTTPURLResponse
+                    return (candidate, status?.statusCode == 200)
+                }
+            }
+
+            var found = Set<String>()
+            for await (candidate, isAvailable) in group where isAvailable {
+                found.insert(candidate)
+            }
+            return found
+        }
+
+        return candidates.filter(available.contains)
+    }
+
     // MARK: - Vertex AI API keys
 
     /// The project a Vertex AI API key belongs to. Nothing lists it for a key, but Vertex AI
@@ -197,12 +289,9 @@ nonisolated enum GoogleAI {
     /// asks about each Gemini model in OpenRouter's public list by counting the tokens in
     /// "Hi", which is free. Newest first.
     static func availableVertexModels(apiKey: String) async -> [APIModelOption] {
-        var candidates = await OpenRouterCatalog.publisherModels("google")
+        // Without that list, nothing is offered, and the model's ID can be typed instead.
+        let candidates = await OpenRouterCatalog.publisherModels("google")
             .filter { $0.id.hasPrefix("gemini") && isChatModel($0.id) }
-
-        if candidates.isEmpty {
-            candidates = fallbackGeminiModels.map { OpenRouterCatalog.PublicModel(id: $0, contextLength: nil) }
-        }
 
         let available = await withTaskGroup(of: (Int, Bool).self) { group in
             for (index, candidate) in candidates.enumerated() {
@@ -293,6 +382,11 @@ nonisolated enum APICredentials {
             return try await GoogleAccessTokens.shared.token(forServiceAccountKey: secret)
         } catch let error as LLMEngineError {
             throw error
+        } catch let error as URLError {
+            // Left as it is, so a dropped connection is tried again like any other.
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw LLMEngineError.apiError("Couldn’t sign in to Google Cloud: \(error.localizedDescription)")
         }

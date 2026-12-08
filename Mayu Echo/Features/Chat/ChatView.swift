@@ -33,6 +33,7 @@ final class AgentSession {
     /// or stop it. Only idle sessions are dropped while the window is open.
     isolated deinit {
         viewModel.cancel()
+        viewModel.stopAllBackgroundCommands()
     }
 }
 
@@ -106,6 +107,23 @@ final class WindowSessions: ObservableObject {
         }
     }
 
+    /// Stops and drops the sessions of chats deleted somewhere else, such as in another
+    /// window. Their agents would otherwise keep working with nothing to show or stop them.
+    func endDeletedChats() {
+        for (key, session) in sessions where session.viewModel.isChatDeleted {
+            session.viewModel.detachFromDeletedChat()
+            remove(key)
+        }
+    }
+
+    /// Passes on the settings that say what agents may do to every session, not only the
+    /// one on screen.
+    func applyPermissions(from settings: AppSettings) {
+        for session in sessions.values {
+            session.viewModel.applyPermissions(from: settings)
+        }
+    }
+
     /// Sending on a blank page makes a chat. Its session carries on as that chat's.
     private func followChatsStartedOnBlankPages() {
         for (key, session) in sessions {
@@ -160,11 +178,35 @@ final class WindowSessions: ObservableObject {
     }
 }
 
+/// Watches the settings that say what agents may do, and passes changes on to every session
+/// in the window. Its own view, so the rest of the window isn't redrawn for other settings.
+private struct PermissionSettingsObserver: View {
+    @EnvironmentObject private var appSettings: AppSettings
+    let sessions: WindowSessions
+
+    private var permissions: [String] {
+        [
+            "\(appSettings.allowTerminalCommands)",
+            "\(appSettings.allowWebAccess)",
+            "\(appSettings.requireTerminalConfirmation)",
+            "\(appSettings.allowParallelAgents)"
+        ] + appSettings.commandAllowlist
+    }
+
+    var body: some View {
+        Color.clear
+            .onChange(of: permissions) { sessions.applyPermissions(from: appSettings) }
+            .accessibilityHidden(true)
+    }
+}
+
 /// A window: the sidebar, and whatever is selected in it.
 struct ChatView: View {
     @Environment(\.modelContext) private var modelContext
     @StateObject private var windowCommands = WindowCommandCenter()
     @StateObject private var sessions = WindowSessions()
+    /// The window's terminals, which keep running while their panel is hidden.
+    @StateObject private var terminals = TerminalSessions()
     @Query(sort: \Item.timestamp, order: .reverse) private var items: [Item]
     @Query private var folders: [ChatFolder]
     @State private var navigation = SidebarNavigation()
@@ -255,12 +297,13 @@ struct ChatView: View {
                 SearchPaletteOverlay(
                     items: items,
                     isPresented: $isSearchPresented,
-                    selectItem: open
+                    selectItem: open,
+                    findInChat: windowCommands.find
                 )
                 .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: isSearchPresented)
+        .animation(.mayuQuick, value: isSearchPresented)
         .overlay {
             if isSettingsPresented {
                 SettingsOverlay(
@@ -272,14 +315,14 @@ struct ChatView: View {
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.15), value: isSettingsPresented)
+        .animation(.mayuSmooth, value: isSettingsPresented)
         .overlay {
             if let viewedImage {
                 ImageViewerOverlay(item: viewedImage) { self.viewedImage = nil }
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.15), value: viewedImage?.id)
+        .animation(.mayuSmooth, value: viewedImage?.id)
         .environment(\.showImage, ShowImageAction { viewedImage = $0 })
         .environment(\.showSettings, ShowSettingsAction { pane in
             if let pane {
@@ -298,6 +341,10 @@ struct ChatView: View {
             }
         }
         .onChange(of: mode) { savedMode = mode }
+        // A chat may have been deleted in another window.
+        .onChange(of: items.count) { sessions.endDeletedChats() }
+        .background { PermissionSettingsObserver(sessions: sessions) }
+        .environmentObject(terminals)
         .onChange(of: currentProject?.projectPath) { _, path in
             if mode == .code, let path {
                 lastProjectPath = path
@@ -390,12 +437,18 @@ struct ChatView: View {
     }
 
     private func toggleSidebar() {
-        withAnimation(.easeOut(duration: 0.2)) {
+        withAnimation(.mayuSmooth) {
             columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
         }
     }
 
     private func handle(_ command: WindowCommand) {
+        // Settings covers the window, so anything else a shortcut does would happen unseen
+        // behind it. It closes first.
+        if isSettingsPresented, command != .showSettings, command != .stop {
+            isSettingsPresented = false
+        }
+
         switch command {
         case .newChat:
             isSearchPresented = false
@@ -425,7 +478,8 @@ struct ChatView: View {
             openChat(offsetBy: -1)
         case .nextChat:
             openChat(offsetBy: 1)
-        case .stop:
+        case .stop, .find, .copyLastReply:
+            // The chat on screen handles these.
             break
         }
     }
@@ -662,7 +716,7 @@ struct ChatView: View {
     }
 
     private func togglePin(_ chat: Item) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             chat.isPinned.toggle()
         }
 
@@ -693,7 +747,7 @@ struct ChatView: View {
             return
         }
 
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             chat.folder = folder
 
             // Pinned chats aren't listed in their folder, so it would look as if nothing
@@ -718,7 +772,7 @@ struct ChatView: View {
     }
 
     private func togglePin(_ folder: ChatFolder) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             folder.isPinned.toggle()
             collapsed.wrappedValue.remove((folder.isPinned ? SidebarSection.pinned : .folders).key)
         }
@@ -753,7 +807,7 @@ struct ChatView: View {
             navigation.replaceCurrent(with: .newChat(projectPath: nil))
         }
 
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             collapsed.wrappedValue.remove(folder.sidebarKey)
             modelContext.delete(folder)
             saveContext()
@@ -795,6 +849,10 @@ struct ChatView: View {
         // Stop first, so no agent can keep writing to a chat that's being deleted. It may be
         // working in the background, or on the other side of the sidebar.
         sessions.end(chats: deletedIDs, modelContext: modelContext)
+
+        if item.isProject, let path = item.projectPath {
+            terminals.end(projectPath: path)
+        }
 
         if navigation.current.selection != .models,
            let selectedItem, deletedIDs.contains(selectedItem.persistentModelID) {

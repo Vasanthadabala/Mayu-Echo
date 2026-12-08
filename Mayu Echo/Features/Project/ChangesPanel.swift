@@ -7,6 +7,11 @@ struct ChangesPanel: View {
     let generateCommitMessage: ((String) async throws -> String)?
     @State private var expandedFileIDs: Set<String> = []
     @State private var isConfirmingDiscard = false
+    /// Kept after the confirmation closes, so its wording doesn't change on the way out.
+    @State private var fileToDiscard: ProjectChangedFile?
+    /// Git has `fileToDiscard` as deleted, but a file is in the folder, and it will be kept.
+    @State private var discardKeepsFileOnDisk = false
+    @State private var isConfirmingFileDiscard = false
     @State private var commitMessage = ""
     @State private var isWritingMessage = false
 
@@ -118,11 +123,29 @@ struct ChangesPanel: View {
                                 } else {
                                     changes.stage(file)
                                 }
+                            },
+                            discard: {
+                                fileToDiscard = file
+                                discardKeepsFileOnDisk = changes.discardKeepsFileOnDisk(file)
+                                isConfirmingFileDiscard = true
                             }
                         )
                     }
                 }
             }
+        }
+        .confirmationDialog(
+            fileToDiscard?.discardTitle ?? "",
+            isPresented: $isConfirmingFileDiscard,
+            titleVisibility: .visible,
+            presenting: fileToDiscard
+        ) { file in
+            Button(file.discard == .trash ? "Move to Trash" : "Discard Changes", role: .destructive) {
+                changes.discard(file)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { file in
+            Text(file.discardMessage(keepingFileOnDisk: discardKeepsFileOnDisk))
         }
     }
 
@@ -240,19 +263,16 @@ struct ChangesPanel: View {
     }
 }
 
-private extension ProjectChangedFile {
-    var isFullyStaged: Bool {
-        isStaged && !hasUnstagedChanges
-    }
-
+nonisolated extension ProjectChangedFile {
     /// A word for Git's status letters.
     var statusTitle: String {
-        if status == "??" || status.contains("A") {
-            return "New"
+        // Checked first: a conflict's letters can be "AA" or "DD", which look new or deleted.
+        if hasConflict {
+            return "Conflict"
         }
 
-        if status.contains("U") {
-            return "Conflict"
+        if status == "??" || status.contains("A") {
+            return "New"
         }
 
         if status.contains("D") {
@@ -263,11 +283,46 @@ private extension ProjectChangedFile {
     }
 }
 
+private extension ProjectChangedFile {
+    var isFullyStaged: Bool {
+        isStaged && !hasUnstagedChanges
+    }
+
+    // MARK: Confirming a discard
+
+    var discardTitle: String {
+        let name = (path as NSString).lastPathComponent
+
+        return discard == .trash
+            ? "Move “\(name)” to the Trash?"
+            : "Discard the changes to “\(name)”?"
+    }
+
+    /// - Parameter keepingFileOnDisk: Git has the file as deleted, but one is in the folder,
+    ///   and discarding leaves that one alone.
+    func discardMessage(keepingFileOnDisk: Bool) -> String {
+        switch discard {
+        case .trash:
+            "Git has no earlier version of \(path) to go back to, so discarding it removes the file. You can put it back from the Trash."
+        case .renameBack(let originalPath):
+            "This renames \(path) back to \(originalPath) and returns it to the last commit. You can’t undo this."
+        case .unstage:
+            "This takes \(path) out of the next commit. The file itself is already deleted. You can’t undo this."
+        case .restore where keepingFileOnDisk:
+            "This undoes the deletion of \(path). The file that’s in the folder now is kept as it is, so it may then show as modified."
+        case .restore, nil:
+            "This returns \(path) to the last commit. You can’t undo this."
+        }
+    }
+}
+
 private struct ChangedFileRow: View {
     let file: ProjectChangedFile
     let isExpanded: Bool
     let toggle: () -> Void
     let toggleStaged: () -> Void
+    /// Asks the user first.
+    let discard: () -> Void
     @State private var isHovered = false
 
     var body: some View {
@@ -322,6 +377,16 @@ private struct ChangedFileRow: View {
         .background { Color.mayuSurface }
         .overlay(alignment: .bottom) { Hairline() }
         .onHover { isHovered = $0 }
+        .contextMenu {
+            Button(
+                file.discard == .trash ? "Move to Trash…" : "Discard Changes…",
+                systemImage: file.discard == .trash ? "trash" : "arrow.uturn.backward",
+                role: .destructive,
+                action: discard
+            )
+            // A conflict has to be resolved first.
+            .disabled(file.discard == nil)
+        }
     }
 
     /// Empty when nothing is staged, a check when everything is, and a dash for a mix.

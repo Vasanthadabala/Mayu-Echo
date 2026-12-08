@@ -52,6 +52,7 @@ final class AppSettings: ObservableObject {
         static let localContextSize = LocalContextSize.key
         static let autoCompact = "mayu.settings.autoCompact.v1"
         static let allowParallelAgents = "mayu.settings.allowParallelAgents.v1"
+        static let suggestCode = "mayu.settings.suggestCode.v1"
     }
 
     private let defaults: UserDefaults
@@ -121,6 +122,13 @@ final class AppSettings: ObservableObject {
     @Published var allowParallelAgents: Bool {
         didSet {
             defaults.set(allowParallelAgents, forKey: Key.allowParallelAgents)
+        }
+    }
+
+    /// Whether the file editor suggests what to type next, accepted with Tab.
+    @Published var suggestCode: Bool {
+        didSet {
+            defaults.set(suggestCode, forKey: Key.suggestCode)
         }
     }
 
@@ -311,6 +319,7 @@ final class AppSettings: ObservableObject {
         localContextSize = LocalContextSize.chosen(in: defaults)
         autoCompact = defaults.object(forKey: Key.autoCompact) as? Bool ?? true
         allowParallelAgents = defaults.object(forKey: Key.allowParallelAgents) as? Bool ?? true
+        suggestCode = defaults.object(forKey: Key.suggestCode) as? Bool ?? true
         includeGitChanges = defaults.object(forKey: Key.includeGitChanges) as? Bool ?? true
         allowTerminalCommands = defaults.object(forKey: Key.allowTerminalCommands) as? Bool ?? true
         allowWebAccess = defaults.object(forKey: Key.allowWebAccess) as? Bool ?? true

@@ -9,9 +9,12 @@ struct CodeBlockView: View {
     var isComplete = true
 
     var body: some View {
-        // Only once it's finished: half an SVG can't be drawn, so it shows as code until then.
         if isComplete, SVGPicture.isSVG(code, language: language), let picture = SVGPicture.image(for: code) {
             SVGPictureView(image: picture, code: code)
+        } else if !isComplete, SVGPicture.isBeingWritten(code, language: language) {
+            // Half an SVG can't be drawn, and its code is no use to look at, so while it's
+            // written the picture's place says it's being drawn.
+            SVGDrawingPlaceholder(aspectRatio: SVGPicture.aspectRatio(of: code) ?? 4 / 3)
         } else {
             codeCard
         }
@@ -73,7 +76,7 @@ private struct SVGPictureView: View {
                 }
             }
             .onHover { isHovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: isHovering)
+            .animation(.mayuQuick, value: isHovering)
             .contentShape(.rect)
             .onTapGesture(perform: open)
             .pointerStyle(.link)
@@ -94,8 +97,103 @@ private struct SVGPictureView: View {
     }
 }
 
+/// Where an SVG picture will be, while the model is still writing it.
+private struct SVGDrawingPlaceholder: View {
+    let aspectRatio: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: CGFloat = -1
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(Color.mayuFill)
+            .overlay {
+                // A soft light passes over it, like a picture coming into view.
+                if !reduceMotion {
+                    GeometryReader { proxy in
+                        LinearGradient(
+                            colors: [.clear, Color.mayuFillStrong, .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: proxy.size.width * 0.6)
+                        .offset(x: phase * proxy.size.width * 1.3)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+            .overlay {
+                HStack(spacing: 8) {
+                    InlineSpinner()
+                    Text("Drawing an illustration…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.mayuSecondary)
+                }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.mayuHairline)
+            }
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: 480, alignment: .leading)
+            .onAppear {
+                withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
+                    phase = 1
+                }
+            }
+            .accessibilityElement()
+            .accessibilityLabel("Drawing an illustration")
+    }
+}
+
 /// SVG a model writes, shown as the picture it draws rather than as code.
 enum SVGPicture {
+    /// Whether a code block that's still being written is going to be an SVG picture. A block
+    /// labelled svg counts from its first line; others once they start with an svg tag.
+    static func isBeingWritten(_ code: String, language: String) -> Bool {
+        let label = language.lowercased()
+
+        guard ["svg", "xml", "html", "image/svg+xml", ""].contains(label) else {
+            return false
+        }
+
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.hasPrefix("<svg") || (trimmed.hasPrefix("<?xml") && trimmed.contains("<svg")) {
+            return true
+        }
+
+        let isLabelledSVG = label == "svg" || label == "image/svg+xml"
+        return isLabelledSVG && (trimmed.isEmpty || "<svg".hasPrefix(trimmed) || trimmed.hasPrefix("<?xml") || trimmed.hasPrefix("<!--"))
+    }
+
+    /// The picture's shape, from its viewBox or its width and height, so the space it'll take
+    /// is kept while it's drawn. Nil if it doesn't say yet.
+    static func aspectRatio(of code: String) -> CGFloat? {
+        guard let tag = code.firstMatch(of: #/<svg\b[^>]*>/#).map({ String($0.0) }) else {
+            return nil
+        }
+
+        func number(_ text: Substring) -> CGFloat? {
+            Double(text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "px", with: "")).map { CGFloat($0) }
+        }
+
+        if let viewBox = tag.firstMatch(of: #/viewBox\s*=\s*"([^"]+)"/#) {
+            let values = viewBox.1.split(whereSeparator: { $0 == " " || $0 == "," }).compactMap(number)
+
+            if values.count == 4, values[2] > 0, values[3] > 0 {
+                return values[2] / values[3]
+            }
+        }
+
+        if let width = tag.firstMatch(of: #/\bwidth\s*=\s*"([0-9.]+)(px)?"/#).flatMap({ number($0.1) }),
+           let height = tag.firstMatch(of: #/\bheight\s*=\s*"([0-9.]+)(px)?"/#).flatMap({ number($0.1) }),
+           width > 0, height > 0 {
+            return width / height
+        }
+
+        return nil
+    }
+
     private static let images: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 16

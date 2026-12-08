@@ -54,7 +54,7 @@ nonisolated enum GitClient {
 
             process.executableURL = executable
             // quotePath=false keeps non-English file names readable instead of "\303\251".
-            process.arguments = ["-C", projectPath, "-c", "core.quotePath=false", "-c", "color.ui=false"] + arguments
+            process.arguments = ["-C", projectPath, "-c", "core.quotePath=false", "-c", "color.ui=false", "-c", "core.fsmonitor=false"] + arguments
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = outputPipe
             process.standardError = errorPipe

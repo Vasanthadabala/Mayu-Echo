@@ -26,14 +26,25 @@ struct ChatDetailView: View {
     /// The panels open as tabs.
     @State private var openPanels: [ProjectPanel] = []
     @State private var isPanelShown = false
-    /// The chat's details on the right. Shared by every window.
+    /// Whether the project panel covers the conversation.
+    @State private var isPanelExpanded = false
+    /// Finished tasks cleared from this chat's Tasks. Forgotten when another chat is shown.
+    @State private var clearedTaskIDs: Set<String> = []
+    /// The chat's details on the right, unless the project panel is open. Shared by every
+    /// window.
     @AppStorage("mayu.detailsShown.v1") private var isDetailsShown = true
     @AppStorage(AppearancePreferences.showSuggestionsKey, store: AppEnvironment.defaults) private var showsSuggestions = true
     /// An edit opened from the conversation. Shown in place of the panel's tabs.
     @State private var reviewedEdit: LLMMessage?
     @State private var focusRequest = 0
+    /// Finding text in this conversation (⌘F).
+    @State private var find = ConversationFind()
+    @State private var findFocusRequest = 0
     @State private var checkpointPreview: CheckpointPreview?
     @State private var height: CGFloat = 800
+    /// Set as a chat's first message is sent, so the message box glides down to make room
+    /// for the conversation. Showing another chat doesn't glide.
+    @State private var glidesToConversation = false
 
     // Split into steps because the compiler can't type-check one long chain of modifiers.
     var body: some View {
@@ -41,27 +52,39 @@ struct ChatDetailView: View {
     }
 
     private var screen: some View {
-        SidePanelLayout(isPresented: isDetailsShown, sizing: .details) {
-            SidePanelLayout(isPresented: isPanelShown && activeProjectPath != nil) {
+        // The details card and the project panel take turns on the right, so the
+        // conversation keeps its room.
+        SidePanelLayout(isPresented: isDetailsShown && !isInspectorShown, sizing: .details) {
+            SidePanelLayout(isPresented: isInspectorShown, isExpanded: isPanelExpanded) {
                 conversation
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } panel: {
-                if let activeProjectPath {
-                    ProjectInspector(
-                        panel: $panel,
-                        openPanels: $openPanels,
-                        reviewedEdit: $reviewedEdit,
-                        projectPath: activeProjectPath,
-                        bookmarkData: item?.projectBookmarkData,
-                        changes: projectChanges,
-                        generateCommitMessage: viewModel.isGenerating
-                            ? nil
-                            : { try await viewModel.generateCommitMessage(for: $0) },
-                        close: { isPanelShown = false }
-                    )
-                    // Don't carry a half-written commit message into another project.
-                    .id(activeProjectPath)
-                }
+                let tasks = taskList
+
+                ProjectInspector(
+                    panel: $panel,
+                    openPanels: $openPanels,
+                    reviewedEdit: $reviewedEdit,
+                    isExpanded: $isPanelExpanded,
+                    projectPath: activeProjectPath,
+                    bookmarkData: item?.projectBookmarkData,
+                    changes: projectChanges,
+                    taskList: tasks,
+                    clearFinishedTasks: { clearedTaskIDs.formUnion(tasks.tasks.finished.map(\.id)) },
+                    undoPart: { hunk, hunks, edit in
+                        if let updated = viewModel.undoPart(hunk, of: hunks, in: edit) {
+                            reviewedEdit = updated
+                            projectChanges.refresh()
+                        }
+                    },
+                    generateCommitMessage: viewModel.isGenerating
+                        ? nil
+                        : { try await viewModel.generateCommitMessage(for: $0) },
+                    codeAssistant: viewModel.codeAssistant,
+                    close: { isPanelShown = false }
+                )
+                // Don't carry a half-written commit message into another project.
+                .id(activeProjectPath)
             }
         } panel: {
             details
@@ -92,14 +115,26 @@ struct ChatDetailView: View {
             } else {
                 TranscriptView(
                     viewModel: viewModel,
+                    findTarget: find.current,
+                    showsFindBar: find.isPresented,
                     restore: { confirmRestore(of: $0.id) },
                     openReview: review
                 )
                 // Skips redrawing the conversation when only this screen changed, such as on
                 // each keystroke in the message box. It still follows the view model.
                 .equatable()
+                .environment(\.findHighlight, find.highlight)
                 // Each chat opens at its newest message.
                 .id(viewModel.activeChatID)
+                .overlay(alignment: .topTrailing) {
+                    if find.isPresented {
+                        FindBar(find: $find, focusRequest: findFocusRequest, close: closeFind)
+                            .padding(.top, 10)
+                            .padding(.trailing, 18)
+                            .transition(.opacity.combined(with: .offset(y: -6)))
+                    }
+                }
+                .animation(.mayuSmooth, value: find.isPresented)
             }
 
             dock
@@ -116,6 +151,7 @@ struct ChatDetailView: View {
                 Spacer(minLength: 20)
             }
         }
+        .animation(glidesToConversation ? .mayuPanel : nil, value: isEmpty)
     }
 
     private var dock: some View {
@@ -136,8 +172,6 @@ struct ChatDetailView: View {
             VStack(spacing: 0) {
                 StatusTray(
                     viewModel: viewModel,
-                    changes: projectChanges.snapshot,
-                    reviewChanges: { show(.changes) },
                     editQueuedPrompt: editQueuedPrompt
                 )
 
@@ -159,7 +193,8 @@ struct ChatDetailView: View {
                     slashCommands: viewModel.slashCommands,
                     refreshSlashCommands: viewModel.refreshSlashCommands,
                     focusRequest: focusRequest,
-                    showNotice: { viewModel.notice = $0 }
+                    showNotice: { viewModel.notice = $0 },
+                    sentMessages: sentMessages
                 )
             }
         }
@@ -172,34 +207,52 @@ struct ChatDetailView: View {
         ChatDetailsPanel(
             projectName: projectName,
             projectPath: activeProjectPath,
-            branch: projectChanges.snapshot.branch,
             hasInstructions: !appSettings.userRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             allowsCommands: $appSettings.allowTerminalCommands,
             context: contextBreakdown,
             canSummarize: !viewModel.isGenerating && !viewModel.messages.isEmpty,
             outputs: ChatOutput.outputs(in: viewModel.messages),
             changes: activeProjectPath == nil ? nil : projectChanges.snapshot,
-            taskList: ChatTaskList(
-                tasks: ChatTasks.make(
-                    messages: viewModel.messages,
-                    isWorking: viewModel.isGenerating,
-                    progress: viewModel.turnProgress,
-                    todos: viewModel.todos,
-                    liveCommand: viewModel.liveCommand.map {
-                        ChatTasks.LiveCommand(id: $0.id.uuidString, command: $0.command, output: $0.output, startedAt: $0.startedAt)
-                    },
-                    needsApproval: !viewModel.pendingProposals.isEmpty,
-                    subAgents: viewModel.subAgents
-                ),
-                queuedCount: viewModel.queuedPrompts.count,
-                stop: viewModel.cancel
-            ),
+            taskList: taskList,
             actions: ChatDetailsPanel.Actions(
                 openInstructions: { showSettings(.instructions) },
                 summarize: viewModel.compactConversation,
                 openOutput: openOutput,
-                reviewChanges: { show(.changes) }
+                openPanel: show
             )
+        )
+    }
+
+    /// What this chat's agent is doing and has done, less what was cleared.
+    private var taskList: ChatTaskList {
+        var tasks = ChatTasks.make(
+            messages: viewModel.messages,
+            isWorking: viewModel.isGenerating,
+            progress: viewModel.turnProgress,
+            todos: viewModel.todos,
+            liveCommand: viewModel.liveCommand.map {
+                ChatTasks.LiveCommand(id: $0.id.uuidString, command: $0.command, output: $0.output, startedAt: $0.startedAt)
+            },
+            needsApproval: !viewModel.pendingProposals.isEmpty,
+            subAgents: viewModel.subAgents,
+            backgroundCommands: viewModel.backgroundCommands
+        )
+        tasks.removeFinished(withIDs: clearedTaskIDs)
+
+        return ChatTaskList(
+            tasks: tasks,
+            queuedCount: viewModel.queuedPrompts.count,
+            stop: {
+                viewModel.cancel()
+                viewModel.stopAllBackgroundCommands()
+            },
+            stopTask: { task in
+                if task.id.hasPrefix(ChatTasks.backgroundTaskPrefix) {
+                    viewModel.stopBackgroundCommand(String(task.id.dropFirst(ChatTasks.backgroundTaskPrefix.count)))
+                } else {
+                    viewModel.cancel()
+                }
+            }
         )
     }
 
@@ -231,14 +284,15 @@ struct ChatDetailView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
-            Toggle(isOn: $isDetailsShown) {
+            Toggle(isOn: isDetailsToggled) {
                 Label("Details", systemImage: "list.bullet")
             }
             // Otherwise macOS uses its own accent colour, which is usually blue.
             .tint(Color.mayuInk)
             .help("Show this chat’s details (⌥⌘I)")
 
-            if activeProjectPath != nil {
+            // A chat without a project only has Tasks, opened from its details.
+            if activeProjectPath != nil || isPanelShown {
                 Toggle(isOn: isPanelToggled) {
                     Label("Panel", systemImage: "sidebar.right")
                 }
@@ -271,6 +325,9 @@ struct ChatDetailView: View {
             .onChange(of: item?.persistentModelID) {
                 configure()
                 reviewedEdit = nil
+                clearedTaskIDs = []
+                glidesToConversation = false
+                find = ConversationFind()
                 focusRequest += 1
 
                 if activeProjectPath == nil {
@@ -280,12 +337,21 @@ struct ChatDetailView: View {
             .onChange(of: item?.projectBookmarkData) {
                 configureProjectChanges()
             }
+            .onChange(of: isInspectorShown) {
+                if !isInspectorShown {
+                    isPanelExpanded = false
+                }
+            }
             .onChange(of: viewModel.isGenerating) {
                 // Show what the agent just changed without waiting for the next check.
                 if !viewModel.isGenerating {
                     projectChanges.refresh()
                 }
+
+                updateFind()
             }
+            .onChange(of: find.query) { updateFind() }
+            .onChange(of: viewModel.messages.count) { updateFind() }
     }
 
     private func settingsObservers(on content: some View) -> some View {
@@ -390,12 +456,28 @@ struct ChatDetailView: View {
             if viewModel.isGenerating {
                 viewModel.cancel()
             }
+        case .find:
+            // From a search, it opens on what the search found.
+            let searched = windowCommands.takeFindQuery()
+
+            // There's nothing to look through in a chat that hasn't started.
+            if !viewModel.messages.isEmpty {
+                if let searched {
+                    find.query = searched
+                }
+
+                find.isPresented = true
+                findFocusRequest += 1
+                updateFind()
+            }
+        case .copyLastReply:
+            copyLastReply()
         case .toggleChanges:
             isShowing(.changes).wrappedValue.toggle()
         case .toggleFiles:
             isShowing(.files).wrappedValue.toggle()
         case .toggleDetails:
-            isDetailsShown.toggle()
+            isDetailsToggled.wrappedValue.toggle()
         case .toggleTerminal:
             isShowing(.terminal).wrappedValue.toggle()
         case .search, .previousChat, .nextChat, .showChat, .showCode, .goBack, .goForward, .showSettings:
@@ -403,10 +485,70 @@ struct ChatDetailView: View {
         }
     }
 
+    // MARK: - Finding and copying
+
+    /// Looks again when the text or the conversation changes. A reply that's still being
+    /// written is looked through once it's finished.
+    private func updateFind() {
+        if find.isPresented {
+            find.update(messages: viewModel.messages)
+        }
+    }
+
+    private func closeFind() {
+        find.isPresented = false
+        focusRequest += 1
+    }
+
+    /// Copies the newest reply's text, without the model's thinking.
+    private func copyLastReply() {
+        let reply = viewModel.messages.lazy.reversed()
+            .filter { $0.role == .assistant }
+            .map { ReasoningText.split($0.content).answer.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+
+        guard let reply else {
+            viewModel.notice = "There’s no reply to copy yet."
+            return
+        }
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(reply, forType: .string)
+
+        // Says so for a moment, since nothing else on screen changes.
+        let confirmation = "Copied the last reply."
+        viewModel.notice = confirmation
+
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+
+            if viewModel.notice == confirmation {
+                viewModel.notice = nil
+            }
+        }
+    }
+
     // MARK: - Project
 
     private var activeProjectPath: String? {
         item?.isProject == true ? item?.projectPath : item?.parentProjectPath
+    }
+
+    private var isInspectorShown: Bool {
+        isPanelShown
+    }
+
+    /// The details card shows when the project panel doesn't. Showing it closes the panel.
+    private var isDetailsToggled: Binding<Bool> {
+        Binding {
+            isDetailsShown && !isInspectorShown
+        } set: { isOn in
+            isDetailsShown = isOn
+
+            if isOn {
+                isPanelShown = false
+            }
+        }
     }
 
     private var projectName: String? {
@@ -457,7 +599,7 @@ struct ChatDetailView: View {
     }
 
     private func show(_ target: ProjectPanel) {
-        guard activeProjectPath != nil else {
+        guard ProjectPanel.available(hasProject: activeProjectPath != nil).contains(target) else {
             return
         }
 
@@ -498,6 +640,12 @@ struct ChatDetailView: View {
     private func chooseMode(_ mode: AgentMode) {
         viewModel.agentMode = mode
 
+        // A project's new chats start with the mode chosen on its blank page.
+        if let item, item.isProject, item.agentMode != mode.rawValue {
+            item.agentMode = mode.rawValue
+            try? modelContext.save()
+        }
+
         if appSettings.agentMode != mode {
             appSettings.agentMode = mode
         }
@@ -536,16 +684,32 @@ struct ChatDetailView: View {
     private func sendMessage() {
         let text = draft.text
         let attachments = draft.attachments
+        let wasEmpty = viewModel.messages.isEmpty
         draft.text = ""
         draft.attachments = []
 
-        if let chat = ensureChat() {
+        // A command that only changes a setting doesn't need a chat of its own.
+        if viewModel.startsConversation(text, attachments: attachments), let chat = ensureChat() {
             // A new chat keeps the model, Intelligence and mode it started with.
             keepChoices(in: chat)
             viewModel.configure(item: chat, modelContext: modelContext)
         }
 
         viewModel.send(text, attachments: attachments)
+        glidesToConversation = wasEmpty && !viewModel.messages.isEmpty
+    }
+
+    /// What the user typed in this chat, oldest first, without repeats in a row.
+    private var sentMessages: [String] {
+        var sent: [String] = []
+
+        for message in viewModel.messages where message.role == .user && !message.content.isEmpty {
+            if sent.last != message.content {
+                sent.append(message.content)
+            }
+        }
+
+        return sent
     }
 
     private func editQueuedPrompt(_ prompt: QueuedPrompt) {
@@ -587,18 +751,28 @@ struct ChatDetailView: View {
 
     private func checkpointDescription(_ preview: CheckpointPreview) -> String {
         func names(_ restorations: [FileRestoration]) -> String {
-            let names = restorations.map { ($0.path as NSString).lastPathComponent }
+            let names = restorations.map { ($0.location as NSString).lastPathComponent }
             return names.count > 4
                 ? names.prefix(4).joined(separator: ", ") + ", and \(names.count - 4) more"
                 : names.joined(separator: ", ")
         }
 
         let created = preview.restorable.filter { $0.targetContent == nil }
-        let edited = preview.restorable.filter { $0.targetContent != nil }
+        let deleted = preview.restorable.filter { $0.targetContent != nil && $0.expectedContent == nil }
+        let moved = preview.restorable.filter { $0.movedTo != nil }
+        let edited = preview.restorable.filter { $0.targetContent != nil && $0.expectedContent != nil && $0.movedTo == nil }
         var parts = ["This message and everything after it will be removed from the chat."]
 
         if !edited.isEmpty {
             parts.append("Files that will go back to how they were: \(names(edited)).")
+        }
+
+        if !deleted.isEmpty {
+            parts.append("Files the agent deleted that will be put back: \(names(deleted)).")
+        }
+
+        if !moved.isEmpty {
+            parts.append("Files the agent moved that will go back to where they were: \(names(moved)).")
         }
 
         if !created.isEmpty {

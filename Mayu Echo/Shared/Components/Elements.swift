@@ -26,6 +26,7 @@ struct ChangeCounts: View {
     let deletions: Int
     /// Shortens big numbers, like 130K, where there isn't much room.
     var isCompact = false
+    var fontSize: CGFloat = 11.5
 
     var body: some View {
         HStack(spacing: 6) {
@@ -37,7 +38,7 @@ struct ChangeCounts: View {
                 Text("−" + Self.format(deletions, isCompact: isCompact)).foregroundStyle(Color.mayuRemoved)
             }
         }
-        .font(.system(size: 11.5, weight: .medium))
+        .font(.system(size: fontSize, weight: .medium))
         .monospacedDigit()
         .fixedSize()
         .accessibilityElement()

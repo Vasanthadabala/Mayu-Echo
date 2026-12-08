@@ -16,18 +16,24 @@ nonisolated enum LocalToolProtocol {
     private static let toolDescriptions: [(name: String, description: String)] = [
         ("search_files", #"{"query": "<text>", "is_regex": false, "path": "<optional dir>", "file_extension": "<optional, e.g. swift>"} — greps EVERY file at once. Best way to scan the project."#),
         ("find_files", #"{"name_contains": "<optional substring>", "path": "<optional dir>"} — lists file paths recursively."#),
+        ("semantic_search", #"{"query": "<what you're looking for, in plain words>", "limit": <optional>} — finds code by what it does when you don't know the names."#),
         ("read_file", #"{"path": "<file>", "offset": <optional 1-based start line>, "limit": <optional line count>, "char_offset": <optional, for files with very long lines>} — returns lines prefixed with "<number><tab>". Those numbers are display only and are NOT part of the file. Minified JSON gets an outline instead."#),
         ("list_directory", #"{"path": "<dir, empty string for root>"}"#),
-        (AgentTodoList.toolName, #"{"todos": [{"content": "<step>", "status": "pending|in_progress|completed"}]} — your task list for work with 3+ steps. Always send the full list."#),
+        (AgentTodoList.toolName, #"{"summary": "<one sentence: what you'll do overall>", "todos": [{"content": "<step>", "status": "pending|in_progress|completed"}]} — your task list for work with 3+ steps, which the user sees. Always send the full list; the summary only with the first one."#),
         ("str_replace", #"{"path": "<file>", "old_str": "<exact snippet>", "new_str": "<replacement>"} — your PRIMARY edit tool. 'old_str' must match the file byte-for-byte and appear exactly once. NEVER include the line numbers from read_file in it."#),
         ("edit_file", #"{"path": "<file>", "content": "<full new file contents>"} — only for new files or full rewrites."#),
-        ("run_terminal_command", #"{"command": "<shell command>", "timeout_seconds": <optional>}"#)
+        ("delete_file", #"{"path": "<file>"} — deletes one file by moving it to the Trash. Use it instead of `rm`: the user can undo it."#),
+        ("move_file", #"{"from": "<file>", "to": "<new path, with the file name>"} — renames or moves one file. Creates missing folders and never overwrites. Use it instead of `mv`: the user can undo it."#),
+        ("run_terminal_command", #"{"command": "<shell command>", "timeout_seconds": <optional>, "run_in_background": <optional, true for servers and watchers>}"#),
+        (BackgroundCommandTools.readToolName, #"{"id": "<like bg1>", "all": <optional>} — what a background command printed since you last read it, and whether it's still running."#),
+        (BackgroundCommandTools.stopToolName, #"{"id": "<like bg1>"} — stops a background command."#)
     ]
 
     /// Instructions appended to the system prompt so the model knows which tools exist and
     /// exactly how to call them.
-    static func systemInstructions(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> String {
+    static func systemInstructions(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> String {
         var descriptions = toolDescriptions.filter { ProjectAgentTools.isPermitted($0.name, access: access) }
+        descriptions += external.map { ($0.name, $0.textDescription) }
 
         if agents && access.allowsTools {
             descriptions.append((SubAgents.toolName, SubAgents.textDescription))
@@ -87,8 +93,8 @@ nonisolated enum LocalToolProtocol {
     /// tool exchange: the tool list is added to the system prompt, an assistant message that
     /// carried a tool call is rendered back as its `tool_call` block, and a tool result is
     /// rendered as a user message the model can read.
-    static func prepare(_ messages: [LLMMessage], access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false) -> [LLMMessage] {
-        let instructions = systemInstructions(for: access, images: images, web: web, agents: agents)
+    static func prepare(_ messages: [LLMMessage], access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> [LLMMessage] {
+        let instructions = systemInstructions(for: access, images: images, web: web, agents: agents, external: external)
         var result: [LLMMessage] = []
         var injectedSchema = false
 
@@ -279,7 +285,8 @@ nonisolated enum LocalToolProtocol {
         guard let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
               let name = firstValue(in: object, keys: ["name", "tool", "function", "action"]) as? String,
               !requireKnownTool || ProjectAgentTools.isKnownTool(name) || name == ImageGeneration.toolName
-                || WebAccess.toolNames.contains(name) || name == SubAgents.toolName else {
+                || WebAccess.toolNames.contains(name) || name == SubAgents.toolName
+                || ExternalToolSpec.isExternal(name) || name == UserQuestions.toolName else {
             return nil
         }
 

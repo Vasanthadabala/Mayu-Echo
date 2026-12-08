@@ -15,6 +15,9 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
     /// Whether the chat model may run helper agents with `run_agents` in this turn. Set
     /// when the turn starts, so it isn't saved.
     var canRunAgents = false
+    /// Tools from the user's MCP servers, offered in this turn. Read when the turn starts, so
+    /// they aren't saved.
+    var externalTools: [ExternalToolSpec] = []
 
     private enum CodingKeys: String, CodingKey {
         case temperature, topP, maxTokens, repetitionPenalty, intelligence

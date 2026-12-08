@@ -2,12 +2,12 @@ import AppKit
 import SwiftData
 import SwiftUI
 
-/// The chat's details beside the conversation: the project it works in, how
-/// full the context window is, what the agent made, and the project's uncommitted changes.
+/// The chat's details, as a card beside the conversation: the project and its uncommitted
+/// changes, what the agent may use, how full the context window is, what the agent made, and
+/// what it's doing.
 struct ChatDetailsPanel: View {
     let projectName: String?
     let projectPath: String?
-    let branch: String?
     let hasInstructions: Bool
     @Binding var allowsCommands: Bool
     let context: ContextBreakdown
@@ -23,76 +23,198 @@ struct ChatDetailsPanel: View {
         let openInstructions: () -> Void
         let summarize: () -> Void
         let openOutput: (ChatOutput) -> Void
-        let reviewChanges: () -> Void
+        /// Opens one of the project's panels, such as Changes to review and commit.
+        let openPanel: (ProjectPanel) -> Void
     }
 
     @AppStorage("mayu.details.contextExpanded.v1") private var isContextExpanded = false
     @AppStorage("mayu.details.outputsExpanded.v1") private var isOutputsExpanded = true
+    @State private var showsAllOutputs = false
+    @State private var projectMenu = PopUpMenuAnchor()
+    /// Keeps the project row highlighted while its menu is open.
+    @State private var isProjectMenuOpen = false
+
+    /// Outputs listed before "Show all".
+    private static let outputsShown = 6
+    private static let topInset: CGFloat = 8
+    private static let edgeInset: CGFloat = 10
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                // A chat without a project has no environment to show.
-                if let projectName, let projectPath {
-                    environment(projectName: projectName, projectPath: projectPath)
-                    DetailsDivider()
-                }
-
-                contextSection
-
-                DetailsDivider()
-                outputsSection
-
-                if let changes {
-                    DetailsDivider()
-                    changesSection(changes)
-                }
-
-                if let taskList {
-                    DetailsDivider()
-                    TasksSection(list: taskList)
-                }
+        // The card is only as tall as what's in it, and scrolls once it reaches the bottom.
+        GeometryReader { proxy in
+            FittingScrollView(maxHeight: proxy.size.height - Self.topInset - Self.edgeInset) {
+                sections
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 20)
+            .scrollIndicators(.automatic)
+            .detailsCard()
+            .padding(.top, Self.topInset)
+            .padding(.trailing, Self.edgeInset)
+            .padding(.leading, 2)
         }
-        .scrollIndicators(.automatic)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    // MARK: - Environment
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // A chat without a project has no project to show.
+            if let projectName, let projectPath, let changes {
+                projectSection(name: projectName, path: projectPath, changes: changes)
+                CardDivider()
+            }
 
-    /// The model is already under the message box, so it isn't repeated here.
-    private func environment(projectName: String, projectPath: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            DetailsHeading(title: "Environment")
+            agentSection
+
+            CardDivider()
+            contextSection
+
+            // Nothing to list until the agent has made something.
+            if !outputs.isEmpty {
+                CardDivider()
+                outputsSection
+            }
+
+            // Only while something runs. Once it's done, the conversation has the results.
+            if let taskList, taskList.isActive {
+                CardDivider()
+                TasksSection(list: taskList) {
+                    actions.openPanel(.tasks)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - Project
+
+    /// The project, its branch, and how much has changed since the last commit. Clicking it
+    /// lists what can be done with the project.
+    private func projectSection(name: String, path: String, changes: ProjectChangesSnapshot) -> some View {
+        let isRepository = changes.errorMessage == nil
+
+        return VStack(alignment: .leading, spacing: 2) {
+            DetailsHeading(title: isRepository ? "Changes" : "Project")
 
             Button {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: projectPath)])
+                showProjectMenu(path: path, changes: changes)
             } label: {
-                DetailsRow(systemImage: "folder") {
-                    Text(projectName)
+                DetailsRow(systemImage: isRepository ? "arrow.triangle.branch" : "folder") {
+                    Text(name)
                         .layoutPriority(1)
-                    Text(" · \(Self.displayPath(projectPath))")
+
+                    if let branch = changes.branch, !branch.isEmpty {
+                        Text(" · ")
+                            .foregroundStyle(Color.mayuTertiary)
+                        Text(branch)
+                    }
+                } trailing: {
+                    if changes.hasChanges {
+                        ChangeCounts(
+                            additions: changes.additions,
+                            deletions: changes.deletions,
+                            isCompact: true,
+                            fontSize: 12.5
+                        )
+                        .layoutPriority(2)
+                    } else if isRepository, changes.projectPath != nil {
+                        Text("No changes")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.mayuTertiary)
+                            .fixedSize()
+                    }
+                }
+            }
+            .buttonStyle(DetailsRowButtonStyle(isActive: isProjectMenuOpen))
+            .background(PopUpMenuAnchorView(anchor: projectMenu))
+            .help(projectHelp(path: path, changes: changes))
+            .accessibilityLabel(name)
+            .accessibilityValue(projectAccessibilityValue(changes))
+        }
+    }
+
+    /// What can be done with the project, beside the card like a menu from the row.
+    private func showProjectMenu(path: String, changes: ProjectChangesSnapshot) {
+        let items: [PopUpMenuItem] = [
+            .action("Review and Commit", systemImage: "plus.forwardslash.minus", isEnabled: changes.hasChanges) {
+                actions.openPanel(.changes)
+            },
+            .separator,
+            .action("Browse Files", systemImage: "folder") {
+                actions.openPanel(.files)
+            },
+            .action("Open Terminal", systemImage: "apple.terminal") {
+                actions.openPanel(.terminal)
+            },
+            .separator,
+            .action("Show in Finder", systemImage: "arrow.up.forward.app") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            },
+            .action("Copy Path", systemImage: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(path, forType: .string)
+            }
+        ]
+
+        isProjectMenuOpen = true
+
+        // On the next turn of the run loop, so the row is drawn highlighted before the menu
+        // takes over until it closes.
+        Task { @MainActor in
+            // Out past the card's edge: the row is inset 14 points, plus a gap.
+            projectMenu.show(items, placement: .leading(gap: 14 + 8))
+            isProjectMenuOpen = false
+        }
+    }
+
+    private func projectHelp(path: String, changes: ProjectChangesSnapshot) -> String {
+        let place = Self.displayPath(path)
+
+        guard changes.errorMessage == nil else {
+            return "\(place) isn’t a Git repository"
+        }
+
+        return changes.hasChanges
+            ? "\(place) · \(changes.fileCountDescription) changed. Click to review and commit (⇧⌘G)."
+            : place
+    }
+
+    private func projectAccessibilityValue(_ changes: ProjectChangesSnapshot) -> String {
+        let branch = changes.branch.map { "Branch \($0)" }
+        let counts = changes.hasChanges
+            ? "\(changes.additions) lines added, \(changes.deletions) removed"
+            : nil
+        return [branch, counts].compactMap(\.self).joined(separator: ", ")
+    }
+
+    /// The path with the home folder shortened to ~. The sandbox's home is the app's
+    /// container, so the real one comes from the user database.
+    static func displayPath(_ path: String) -> String {
+        guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else {
+            return path
+        }
+
+        let home = String(cString: directory)
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
+    // MARK: - Agent
+
+    /// What the agent works from and what it may do. The model is already under the message
+    /// box, so it isn't repeated here.
+    private var agentSection: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            DetailsHeading(title: "Agent")
+
+            Button(action: actions.openInstructions) {
+                DetailsRow(systemImage: "text.document") {
+                    Text("Instructions")
+                } trailing: {
+                    Text(hasInstructions ? "Edit" : "Add")
+                        .font(.system(size: 12.5))
                         .foregroundStyle(Color.mayuSecondary)
                 }
             }
             .buttonStyle(DetailsRowButtonStyle())
-            .help("Show \(projectName) in Finder")
-
-            if let branch {
-                DetailsRow(systemImage: "arrow.triangle.branch") {
-                    Text(branch)
-                }
-                .help("The project’s Git branch")
-            }
-
-            DetailsRow(systemImage: "text.document") {
-                Text("Instructions")
-            } trailing: {
-                DetailsLink(title: hasInstructions ? "Edit" : "Add", action: actions.openInstructions)
-            }
             .help("Your instructions for every chat. A project can also have an AGENTS.md file.")
 
             DetailsRow(systemImage: "terminal") {
@@ -105,17 +227,6 @@ struct ChatDetailsPanel: View {
             }
             .help("Let the agent suggest terminal commands. Each one still asks first unless Settings allow it.")
         }
-    }
-
-    /// The path with the home folder shortened to ~. The sandbox's home is the app's
-    /// container, so the real one comes from the user database.
-    static func displayPath(_ path: String) -> String {
-        guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else {
-            return path
-        }
-
-        let home = String(cString: directory)
-        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
     // MARK: - Context
@@ -201,49 +312,58 @@ struct ChatDetailsPanel: View {
     // MARK: - Outputs
 
     private var outputsSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        // Newest first.
+        let newest = Array(outputs.reversed())
+        let shown = showsAllOutputs ? newest : Array(newest.prefix(Self.outputsShown))
+
+        return VStack(alignment: .leading, spacing: 2) {
             DetailsDisclosure(title: "Outputs", isExpanded: $isOutputsExpanded) {
-                if !isOutputsExpanded, !outputs.isEmpty {
-                    Text("\(outputs.count)")
-                        .monospacedDigit()
-                        .foregroundStyle(Color.mayuSecondary)
-                }
+                Text("\(outputs.count)")
+                    .monospacedDigit()
+                    .foregroundStyle(Color.mayuTertiary)
             }
 
             if isOutputsExpanded {
-                if outputs.isEmpty {
-                    Text("Files the agent writes and pictures it draws show up here.")
-                        .font(.mayuCaption)
-                        .foregroundStyle(Color.mayuSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.vertical, 4)
-                }
-
-                ForEach(outputs) { output in
+                ForEach(shown) { output in
                     Button {
                         actions.openOutput(output)
                     } label: {
-                        DetailsRow(systemImage: icon(for: output)) {
+                        HStack(spacing: 10) {
+                            OutputThumbnail(output: output, size: 18)
+
                             Text(output.name)
-                        } trailing: {
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Spacer(minLength: 8)
+
                             if case .file(_, _, true) = output.kind {
                                 Text("New")
                                     .font(.mayuCaption)
-                                    .foregroundStyle(Color.mayuSecondary)
+                                    .foregroundStyle(Color.mayuTertiary)
                             }
                         }
+                        .font(.system(size: 13.5))
+                        .frame(minHeight: 30)
+                        .contentShape(.rect)
                     }
                     .buttonStyle(DetailsRowButtonStyle())
                     .help(help(for: output))
                 }
-            }
-        }
-    }
 
-    private func icon(for output: ChatOutput) -> String {
-        switch output.kind {
-        case .file: return "text.document"
-        case .picture: return "photo"
+                if outputs.count > Self.outputsShown {
+                    Button(showsAllOutputs ? "Show fewer" : "Show all \(outputs.count)") {
+                        withAnimation(.mayuSmooth) {
+                            showsAllOutputs.toggle()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Color.mayuSecondary)
+                    .padding(.leading, 28)
+                    .frame(height: 26)
+                }
+            }
         }
     }
 
@@ -256,43 +376,28 @@ struct ChatDetailsPanel: View {
             return "Open in Preview"
         }
     }
-
-    // MARK: - Changes
-
-    private func changesSection(_ changes: ProjectChangesSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            DetailsHeading(title: "Changes")
-
-            if changes.hasChanges {
-                Button(action: actions.reviewChanges) {
-                    DetailsRow(systemImage: "plus.forwardslash.minus") {
-                        ChangeCounts(additions: changes.additions, deletions: changes.deletions, isCompact: true)
-                            .fixedSize()
-                            .layoutPriority(1)
-                        Text(" · \(changes.changeCount) \(changes.changeCount == 1 ? "file" : "files")")
-                            .foregroundStyle(Color.mayuSecondary)
-                            .fixedSize()
-                    } trailing: {
-                        Text("Review")
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 9)
-                            .frame(height: 24)
-                            .background(Color.mayuFill, in: .rect(cornerRadius: MayuMetrics.smallRadius))
-                    }
-                }
-                .buttonStyle(DetailsRowButtonStyle())
-                .help("Review and commit the uncommitted changes (⇧⌘G)")
-            } else {
-                DetailsRow(systemImage: "checkmark.circle") {
-                    Text(changes.errorMessage == nil ? "No uncommitted changes" : "Not a Git repository")
-                        .foregroundStyle(Color.mayuSecondary)
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Pieces
+
+private extension View {
+    /// A raised card on the canvas, like the message box.
+    func detailsCard() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
+        return background(Color.mayuRaised, in: shape)
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(Color.mayuHairline) }
+            .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+    }
+}
+
+private struct CardDivider: View {
+    var body: some View {
+        Hairline()
+            .padding(.vertical, 10)
+    }
+}
 
 private struct DetailsHeading: View {
     let title: String
@@ -314,7 +419,7 @@ private struct DetailsDisclosure<Summary: View>: View {
 
     var body: some View {
         Button {
-            withAnimation(.easeOut(duration: 0.15)) {
+            withAnimation(.mayuSmooth) {
                 isExpanded.toggle()
             }
         } label: {
@@ -378,47 +483,34 @@ extension DetailsRow where Trailing == EmptyView {
 
 /// A row that does something when clicked, with a light background under the pointer.
 private struct DetailsRowButtonStyle: ButtonStyle {
+    /// Highlighted whatever the pointer does, such as while its menu is open.
+    var isActive = false
+
     func makeBody(configuration: Configuration) -> some View {
-        HoverRow(configuration: configuration)
+        HoverRow(configuration: configuration, isActive: isActive)
     }
 
     private struct HoverRow: View {
         let configuration: Configuration
+        let isActive: Bool
         @State private var isHovered = false
 
         var body: some View {
             configuration.label
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 8)
                 .background {
-                    RoundedRectangle(cornerRadius: MayuMetrics.smallRadius, style: .continuous)
-                        .fill(isHovered || configuration.isPressed ? Color.mayuFill : .clear)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            isActive
+                                ? Color.mayuFillStrong
+                                : (isHovered || configuration.isPressed ? Color.mayuFill : .clear)
+                        )
                 }
-                .padding(.horizontal, -6)
+                .padding(.horizontal, -8)
+                .contentShape(.rect)
                 .onHover { isHovered = $0 }
+                .animation(.mayuQuick, value: isHovered)
         }
-    }
-}
-
-/// An action at the end of a row, underlined, such as "Save" and "Add".
-private struct DetailsLink: View {
-    let title: String
-    let action: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(title, action: action)
-            .buttonStyle(.plain)
-            .font(.system(size: 13))
-            .foregroundStyle(isHovered ? Color.primary : Color.mayuSecondary)
-            .underline(isHovered)
-            .onHover { isHovered = $0 }
-    }
-}
-
-private struct DetailsDivider: View {
-    var body: some View {
-        Hairline()
-            .padding(.vertical, 12)
     }
 }
 
@@ -448,7 +540,8 @@ private struct ContextBar: View {
         case .messages: return Color(nsColor: .systemBlue)
         case .instructions: return Color(nsColor: .systemOrange)
         case .tools: return Color(nsColor: .systemTeal)
-        case .reply: return Color(nsColor: .systemPurple)
+        // Set aside, not used, so it's gray like the free space but darker.
+        case .reply: return Color.mayuTertiary.opacity(0.5)
         case .free: return Color.mayuFillStrong
         }
     }
@@ -473,39 +566,41 @@ private struct ContextBar: View {
     }
 }
 
-// MARK: - Pane picker
+// MARK: - Output thumbnail
 
-/// What the side panel offers before one is chosen: a list of panes.
-struct PanePicker: View {
-    let changes: ProjectChangesSnapshot
-    let open: (ProjectPanel) -> Void
+/// A picture the agent drew, small, or the icon of a file it wrote.
+struct OutputThumbnail: View {
+    let output: ChatOutput
+    var size: CGFloat = 18
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(ProjectPanel.allCases) { panel in
-                Button {
-                    open(panel)
-                } label: {
-                    DetailsRow(systemImage: panel.systemImage) {
-                        Text(panel.rawValue)
-                            .fixedSize()
-                            .layoutPriority(1)
-
-                        if panel == .changes, changes.hasChanges {
-                            ChangeCounts(additions: changes.additions, deletions: changes.deletions, isCompact: true)
-                                .padding(.leading, 8)
+        Group {
+            switch output.kind {
+            case .picture(let attachment):
+                if let image = PictureFiles.image(for: attachment) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipShape(.rect(cornerRadius: size * 0.24, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                                .strokeBorder(Color.mayuHairline)
                         }
-                    } trailing: {
-                        Text(panel.keys)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.mayuTertiary)
-                    }
-                    .padding(.horizontal, 10)
+                } else {
+                    symbol("photo")
                 }
-                .buttonStyle(DetailsRowButtonStyle())
+            case .file(let path, _, _):
+                symbol(FileIcon.symbol(forFileNamed: (path as NSString).lastPathComponent))
             }
         }
-        .frame(width: 280)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private func symbol(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 13))
+            .foregroundStyle(Color.mayuSecondary)
     }
 }

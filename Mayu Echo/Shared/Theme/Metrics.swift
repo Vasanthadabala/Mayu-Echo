@@ -15,6 +15,16 @@ nonisolated enum MayuMetrics {
     static let panelRadius: CGFloat = 20
 }
 
+/// Shared timing, so everything moves the same way.
+extension Animation {
+    /// Hover and press feedback.
+    static let mayuQuick = Animation.easeOut(duration: 0.12)
+    /// Things that open, close, or move a short way.
+    static let mayuSmooth = Animation.smooth(duration: 0.22)
+    /// Panels, overlays, and anything that moves across the window.
+    static let mayuPanel = Animation.smooth(duration: 0.3)
+}
+
 /// Shared text styles.
 extension Font {
     static let mayuDisplay = Font.system(size: 26, weight: .semibold)

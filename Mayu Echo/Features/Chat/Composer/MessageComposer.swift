@@ -38,6 +38,11 @@ struct MessageComposer: View {
     var focusRequest = 0
     /// Reports a file that couldn't be attached.
     var showNotice: (String) -> Void = { _ in }
+    /// What the user has sent in this chat, oldest first. ↑ in an empty message box brings
+    /// them back, as in a terminal.
+    var sentMessages: [String] = []
+    /// Where ↑ and ↓ are in `sentMessages`, while the message box shows one of them.
+    @State private var recalledIndex: Int?
     @State private var inputHeight = ChatInputTextView.minimumHeight
     @State private var mentionCandidates: [MentionCandidate] = []
     @State private var mentionRanking = MentionRankingCache()
@@ -128,7 +133,7 @@ struct MessageComposer: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.1), value: suggestions.isEmpty)
+        .animation(.mayuQuick, value: suggestions.isEmpty)
     }
 
     private var attachmentArea: some View {
@@ -269,9 +274,9 @@ struct MessageComposer: View {
                 .contentTransition(.symbolEffect(.replace))
                 .contentShape(.circle)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MayuPressStyle(scale: 0.9))
         .disabled(!isSendEnabled)
-        .animation(.easeOut(duration: 0.12), value: isSendEnabled)
+        .animation(.mayuQuick, value: isSendEnabled)
         .help(showsStop ? "Stop (⌘.)" : (isGenerating ? "Send when the agent finishes" : "Send"))
         .accessibilityLabel(showsStop ? "Stop" : (isGenerating ? "Queue message" : "Send"))
     }
@@ -344,7 +349,7 @@ struct MessageComposer: View {
         let suggestions = currentSuggestions
 
         guard !suggestions.isEmpty else {
-            return false
+            return recall(key)
         }
 
         let index = min(highlightedIndex, suggestions.count - 1)
@@ -370,6 +375,41 @@ struct MessageComposer: View {
             break
         }
 
+        return true
+    }
+
+    /// ↑ in an empty message box shows the last message sent, and ↑ again the one before. ↓
+    /// comes back, ending with the empty box. Once the text is changed, the arrows move the
+    /// cursor as usual.
+    ///
+    /// - Returns: Whether the key was used here.
+    private func recall(_ key: ComposerKey) -> Bool {
+        guard key == .up || key == .down, !sentMessages.isEmpty else {
+            return false
+        }
+
+        // Still showing a recalled message, unchanged?
+        let shown = recalledIndex.flatMap { sentMessages.indices.contains($0) && sentMessages[$0] == message ? $0 : nil }
+
+        switch (key, shown) {
+        case (.up, nil):
+            guard message.isEmpty else {
+                return false
+            }
+
+            recalledIndex = sentMessages.count - 1
+        case (.up, let index?):
+            recalledIndex = max(index - 1, 0)
+        case (.down, let index?):
+            recalledIndex = index + 1 < sentMessages.count ? index + 1 : nil
+        default:
+            return false
+        }
+
+        let text = recalledIndex.map { sentMessages[$0] } ?? ""
+        message = text
+        // The text is one of the user's own, so don't open the command or file list for it.
+        dismissedText = text.isEmpty ? nil : text
         return true
     }
 

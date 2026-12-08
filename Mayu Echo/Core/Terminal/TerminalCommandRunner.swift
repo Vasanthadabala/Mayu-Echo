@@ -381,7 +381,7 @@ private nonisolated final class TerminalExecution: @unchecked Sendable {
     }
 }
 
-private nonisolated func resolvedWorkingDirectory(
+nonisolated func resolvedWorkingDirectory(
     workingDirectoryPath: String?,
     bookmarkData: Data?
 ) -> URL {
