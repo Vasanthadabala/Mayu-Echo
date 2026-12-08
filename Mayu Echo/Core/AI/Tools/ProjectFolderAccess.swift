@@ -19,13 +19,22 @@ enum ProjectFolderAccess {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        // Open the parent so the project folder itself is visible and selectable.
-        panel.directoryURL = folderURL.deletingLastPathComponent()
+        // Opens in the project folder, so Grant Access without selecting anything chooses it.
+        panel.directoryURL = folderURL
         panel.title = "Grant Write Access"
         panel.message = "Select the \"\(folderURL.lastPathComponent)\" folder to let Mayu Echo save edits to it."
         panel.prompt = "Grant Access"
 
         guard panel.runModal() == .OK, let url = panel.url else {
+            return nil
+        }
+
+        // Another folder's bookmark would become where the agent works and runs commands.
+        guard realPath(of: url) == realPath(of: folderURL) else {
+            let alert = NSAlert()
+            alert.messageText = "That isn’t the project’s folder"
+            alert.informativeText = "Choose “\(folderURL.lastPathComponent)” itself to let Mayu Echo save edits to it."
+            alert.runModal()
             return nil
         }
 
@@ -41,5 +50,9 @@ enum ProjectFolderAccess {
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
+    }
+
+    private static func realPath(of url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 }

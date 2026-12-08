@@ -1,10 +1,19 @@
 import AppKit
 import SwiftUI
 
-/// Browses the project's files and previews them.
+/// Browses the project's files and edits them.
 struct FilesPanel: View {
     let projectPath: String
     let bookmarkData: Data?
+    /// The project's uncommitted files. When they change, a file was probably made, moved or
+    /// deleted (often by the agent), so the list and the files to find are read again.
+    var changedPaths: [String] = []
+    /// Writes code in the editor with the chat's model. Nil without one.
+    var codeAssistant: CodeAssistant?
+    @StateObject private var editor = CodeEditorController()
+    @ObservedObject private var drafts = EditorDrafts.shared
+    /// Whether the open file takes the whole panel, hiding the list.
+    @State private var isEditorExpanded = false
     @Environment(\.isEnabled) private var isEnabled
     @State private var filter = ""
     @State private var allFiles: [MentionCandidate] = []
@@ -27,49 +36,55 @@ struct FilesPanel: View {
         // Not a `VSplitView`, which can put its content off screen when the window is resized.
         GeometryReader { proxy in
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.mayuSecondary)
-
-                    TextField("Find a file", text: $filter)
-                        .textFieldStyle(.plain)
-                        .font(.mayuLabel)
-
-                    if !filter.isEmpty {
-                        IconButton("Clear", systemImage: "xmark", size: 20) { filter = "" }
-                    }
+                if !(isEditorExpanded && selectedPath != nil) {
+                    findField
+                    Hairline()
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 38)
 
-                Hairline()
-
-                fileList
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                if !(isEditorExpanded && selectedPath != nil) {
+                    fileList
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }
 
                 if let selectedPath {
                     Hairline()
 
-                    FilePreview(
+                    FileEditor(
+                        editor: editor,
                         path: selectedPath,
                         projectPath: projectPath,
                         bookmarkData: bookmarkData,
-                        close: { self.selectedPath = nil }
+                        assistant: codeAssistant,
+                        isExpanded: $isEditorExpanded,
+                        close: {
+                            editor.close()
+                            self.selectedPath = nil
+                        }
                     )
-                    .frame(height: proxy.size.height * 0.56)
+                    .frame(height: isEditorExpanded ? nil : proxy.size.height * 0.62)
+                    .frame(maxHeight: isEditorExpanded ? .infinity : nil)
                 }
+            }
+        }
+        // A file from another project can't stay open.
+        .onChange(of: projectPath) {
+            if let selectedPath, !selectedPath.hasPrefix(projectPath + "/") {
+                editor.close()
+                self.selectedPath = nil
             }
         }
         .task(id: projectPath) {
             reloadTree()
+            await reloadFilesToFind()
+        }
+        .task(id: changedPaths) {
+            // Not when it first appears: the task above has just done it.
+            guard !allFiles.isEmpty else {
+                return
+            }
 
-            let path = projectPath
-            let bookmark = bookmarkData
-
-            allFiles = await Task.detached(priority: .utility) {
-                MentionCandidate.all(projectPath: path, bookmarkData: bookmark)
-            }.value
+            reloadTree()
+            await reloadFilesToFind()
         }
         // The inspector hides this panel by disabling it rather than removing it, so this is
         // when it's shown again. Files made meanwhile (often by the agent) should be there.
@@ -81,6 +96,38 @@ struct FilesPanel: View {
         // Opening a folder lists it fresh, along with the others that are open.
         .onChange(of: expandedPaths) {
             reloadTree()
+        }
+    }
+
+    private var findField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.mayuSecondary)
+
+            TextField("Find a file", text: $filter)
+                .textFieldStyle(.plain)
+                .font(.mayuLabel)
+
+            if !filter.isEmpty {
+                IconButton("Clear", systemImage: "xmark", size: 20) { filter = "" }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+    }
+
+    /// Every file in the project, for "Find a file".
+    private func reloadFilesToFind() async {
+        let path = projectPath
+        let bookmark = bookmarkData
+
+        let files = await Task.detached(priority: .utility) {
+            MentionCandidate.all(projectPath: path, bookmarkData: bookmark)
+        }.value
+
+        if !Task.isCancelled, path == projectPath {
+            allFiles = files
         }
     }
 
@@ -125,6 +172,7 @@ struct FilesPanel: View {
                             FileRow(
                                 node: ProjectFileNode(id: path, name: match.name, path: path, isDirectory: false),
                                 detail: (match.path as NSString).deletingLastPathComponent,
+                                isEdited: drafts.drafts[path] != nil,
                                 isSelected: path == selectedPath,
                                 select: { selectedPath = path }
                             )
@@ -140,6 +188,7 @@ struct FilesPanel: View {
                         directoryPath: projectPath,
                         depth: 0,
                         childrenByPath: childrenByPath,
+                        editedPaths: Set(drafts.drafts.keys),
                         expandedPaths: $expandedPaths,
                         selectedPath: $selectedPath
                     )
@@ -156,6 +205,8 @@ private struct FileTreeLevel: View {
     let directoryPath: String
     let depth: Int
     let childrenByPath: [String: [ProjectFileNode]]
+    /// Files with unsaved changes in the editor.
+    let editedPaths: Set<String>
     @Binding var expandedPaths: Set<String>
     @Binding var selectedPath: String?
 
@@ -167,6 +218,7 @@ private struct FileTreeLevel: View {
                 node: node,
                 depth: depth,
                 isExpanded: isExpanded,
+                isEdited: editedPaths.contains(node.path),
                 isSelected: node.path == selectedPath
             ) {
                 if !node.isDirectory {
@@ -181,6 +233,7 @@ private struct FileTreeLevel: View {
                     directoryPath: node.path,
                     depth: depth + 1,
                     childrenByPath: childrenByPath,
+                    editedPaths: editedPaths,
                     expandedPaths: $expandedPaths,
                     selectedPath: $selectedPath
                 )
@@ -194,6 +247,8 @@ private struct FileRow: View {
     var depth = 0
     var detail: String?
     var isExpanded = false
+    /// It has unsaved changes in the editor.
+    var isEdited = false
     let isSelected: Bool
     let select: () -> Void
     @State private var isHovered = false
@@ -225,6 +280,14 @@ private struct FileRow: View {
                 }
 
                 Spacer(minLength: 0)
+
+                if isEdited {
+                    Circle()
+                        .fill(Color.mayuSecondary)
+                        .frame(width: 6, height: 6)
+                        .help("Unsaved changes")
+                        .accessibilityLabel("Unsaved changes")
+                }
             }
             .padding(.leading, CGFloat(depth) * 16 + 6)
             .padding(.trailing, 8)
@@ -256,13 +319,13 @@ private struct FileRow: View {
     }
 }
 
-private enum FileIcon {
+enum FileIcon {
     static func symbol(for node: ProjectFileNode) -> String {
-        guard !node.isDirectory else {
-            return "folder"
-        }
+        node.isDirectory ? "folder" : symbol(forFileNamed: node.name)
+    }
 
-        switch (node.name as NSString).pathExtension.lowercased() {
+    static func symbol(forFileNamed name: String) -> String {
+        switch (name as NSString).pathExtension.lowercased() {
         case "swift":
             return "swift"
         case "js", "ts", "tsx", "jsx", "py", "rb", "go", "rs", "c", "cpp", "h", "hpp", "java", "kt", "sh":
@@ -276,112 +339,5 @@ private enum FileIcon {
         default:
             return "doc"
         }
-    }
-}
-
-private struct FilePreview: View {
-    let path: String
-    let projectPath: String
-    let bookmarkData: Data?
-    let close: () -> Void
-    @State private var content: Content = .loading
-
-    /// The whole preview is one `Text` that isn't wrapped, so anything bigger is slow to lay out.
-    private nonisolated static let maximumBytes = 256_000
-    /// A minified file can be one enormous line, which would make one enormously wide row.
-    private nonisolated static let maximumLineLength = 2_000
-
-    private enum Content: Equatable {
-        case loading
-        /// The file's text, and the same with very long lines cut short to show.
-        case text(String, shown: String)
-        case unavailable
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            Hairline()
-
-            switch content {
-            case .loading:
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            case .text(_, let shown):
-                ScrollView([.vertical, .horizontal]) {
-                    HighlightedCode(code: shown, language: (path as NSString).pathExtension)
-                        .padding(14)
-                }
-                .defaultScrollAnchor(.topLeading)
-                // Start each file at the top.
-                .id(path)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
-            case .unavailable:
-                ContentUnavailableView(
-                    "No preview",
-                    systemImage: "eye.slash",
-                    description: Text("This file is too large or isn’t text.")
-                )
-            }
-        }
-        .background { Color.mayuCode }
-        .task(id: path) { await load() }
-    }
-
-    private var header: some View {
-        HStack(spacing: 2) {
-            Text(ProjectFileAccess.relativePath(path, projectRoot: projectPath))
-                .font(.mayuCodeSmall)
-                .foregroundStyle(Color.mayuSecondary)
-                .lineLimit(1)
-                .truncationMode(.head)
-                .help(path)
-
-            Spacer(minLength: 8)
-
-            if case .text(let text, _) = content {
-                CopyButton(title: "Copy contents", size: 24) { text }
-            }
-
-            IconButton("Open in its default app", systemImage: "arrow.up.forward.app", size: 24) {
-                NSWorkspace.shared.open(URL(fileURLWithPath: path))
-            }
-
-            IconButton("Close preview", systemImage: "xmark", size: 24, action: close)
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .frame(height: 36)
-    }
-
-    private func load() async {
-        let path = path
-        let bookmark = bookmarkData
-        content = .loading
-
-        let loaded = await Task.detached(priority: .userInitiated) {
-            ProjectFileAccess.readTextContent(atPath: path, bookmarkData: bookmark, maxBytes: Self.maximumBytes)
-                .map { (text: $0, shown: Self.clippingLongLines($0)) }
-        }.value
-
-        // The user may have chosen another file in the meantime.
-        if !Task.isCancelled {
-            content = loaded.map { Content.text($0.text, shown: $0.shown) } ?? .unavailable
-        }
-    }
-
-    private nonisolated static func clippingLongLines(_ text: String) -> String {
-        let lines = text.components(separatedBy: "\n")
-
-        guard lines.contains(where: { $0.count > maximumLineLength }) else {
-            return text
-        }
-
-        return lines
-            .map { $0.count > maximumLineLength ? String($0.prefix(maximumLineLength)) + "…" : $0 }
-            .joined(separator: "\n")
     }
 }

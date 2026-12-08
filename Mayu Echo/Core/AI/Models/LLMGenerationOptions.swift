@@ -6,6 +6,22 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
     var maxTokens: Int
     var repetitionPenalty: Double
     var intelligence: Intelligence
+    /// Whether the chat model may call `generate_image` in this turn. It depends on the
+    /// connections and settings when the turn starts, so it isn't saved.
+    var canGenerateImages = false
+    /// Whether the chat model may search the web and open pages in this turn. Set from
+    /// Settings when the turn starts, so it isn't saved either.
+    var canBrowseWeb = false
+    /// Whether the chat model may run helper agents with `run_agents` in this turn. Set
+    /// when the turn starts, so it isn't saved.
+    var canRunAgents = false
+    /// Tools from the user's MCP servers, offered in this turn. Read when the turn starts, so
+    /// they aren't saved.
+    var externalTools: [ExternalToolSpec] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case temperature, topP, maxTokens, repetitionPenalty, intelligence
+    }
 
     init(
         temperature: Double = 0.2,
@@ -25,7 +41,14 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
         case low = "Low"
         case medium = "Medium"
         case high = "High"
-        case extraHigh = "Max"
+        case max = "Max"
+
+        /// "Extra", a level between High and Max that older versions had, opens as High, so
+        /// it never costs more than the user chose. Anything else unknown opens as Medium.
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Intelligence(rawValue: value) ?? (value == "Extra" ? .high : .medium)
+        }
 
         /// How hard to think, for models that let you choose.
         var effort: ReasoningEffort {
@@ -33,8 +56,16 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
             case .low: return .low
             case .medium: return .medium
             case .high: return .high
-            case .extraHigh: return .max
+            case .max: return .max
             }
+        }
+
+        /// The level most replies need. Higher levels take longer and use more tokens.
+        static let recommended = Intelligence.medium
+
+        /// A warning shown next to levels that cost much more than the others.
+        var caution: String? {
+            self == .max ? "Uses far more tokens" : nil
         }
 
         /// Reply limits include the model's thinking, which can be much longer than its
@@ -64,7 +95,7 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
                     maxTokens: 65_536,
                     repetitionPenalty: 1.05
                 )
-            case .extraHigh:
+            case .max:
                 return GenerationPreset(
                     temperature: 0.15,
                     topP: 0.92,

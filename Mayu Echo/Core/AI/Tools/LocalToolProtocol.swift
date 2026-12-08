@@ -16,38 +16,75 @@ nonisolated enum LocalToolProtocol {
     private static let toolDescriptions: [(name: String, description: String)] = [
         ("search_files", #"{"query": "<text>", "is_regex": false, "path": "<optional dir>", "file_extension": "<optional, e.g. swift>"} — greps EVERY file at once. Best way to scan the project."#),
         ("find_files", #"{"name_contains": "<optional substring>", "path": "<optional dir>"} — lists file paths recursively."#),
-        ("read_file", #"{"path": "<file>", "offset": <optional 1-based start line>, "limit": <optional line count>} — returns lines prefixed with "<number><tab>". Those numbers are display only and are NOT part of the file."#),
+        ("semantic_search", #"{"query": "<what you're looking for, in plain words>", "limit": <optional>} — finds code by what it does when you don't know the names."#),
+        ("read_file", #"{"path": "<file>", "offset": <optional 1-based start line>, "limit": <optional line count>, "char_offset": <optional, for files with very long lines>} — returns lines prefixed with "<number><tab>". Those numbers are display only and are NOT part of the file. Minified JSON gets an outline instead."#),
         ("list_directory", #"{"path": "<dir, empty string for root>"}"#),
-        (AgentTodoList.toolName, #"{"todos": [{"content": "<step>", "status": "pending|in_progress|completed"}]} — your task list for work with 3+ steps. Always send the full list."#),
+        (AgentTodoList.toolName, #"{"summary": "<one sentence: what you'll do overall>", "todos": [{"content": "<step>", "status": "pending|in_progress|completed"}]} — your task list for work with 3+ steps, which the user sees. Always send the full list; the summary only with the first one."#),
         ("str_replace", #"{"path": "<file>", "old_str": "<exact snippet>", "new_str": "<replacement>"} — your PRIMARY edit tool. 'old_str' must match the file byte-for-byte and appear exactly once. NEVER include the line numbers from read_file in it."#),
         ("edit_file", #"{"path": "<file>", "content": "<full new file contents>"} — only for new files or full rewrites."#),
-        ("run_terminal_command", #"{"command": "<shell command>", "timeout_seconds": <optional>}"#)
+        ("delete_file", #"{"path": "<file>"} — deletes one file by moving it to the Trash. Use it instead of `rm`: the user can undo it."#),
+        ("move_file", #"{"from": "<file>", "to": "<new path, with the file name>"} — renames or moves one file. Creates missing folders and never overwrites. Use it instead of `mv`: the user can undo it."#),
+        ("run_terminal_command", #"{"command": "<shell command>", "timeout_seconds": <optional>, "run_in_background": <optional, true for servers and watchers>}"#),
+        (BackgroundCommandTools.readToolName, #"{"id": "<like bg1>", "all": <optional>} — what a background command printed since you last read it, and whether it's still running."#),
+        (BackgroundCommandTools.stopToolName, #"{"id": "<like bg1>"} — stops a background command."#)
     ]
 
     /// Instructions appended to the system prompt so the model knows which tools exist and
     /// exactly how to call them.
-    static func systemInstructions(for access: AgentToolAccess) -> String {
-        let tools = toolDescriptions
-            .filter { ProjectAgentTools.isPermitted($0.name, access: access) }
+    static func systemInstructions(for access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> String {
+        var descriptions = toolDescriptions.filter { ProjectAgentTools.isPermitted($0.name, access: access) }
+        descriptions += external.map { ($0.name, $0.textDescription) }
+
+        if agents && access.allowsTools {
+            descriptions.append((SubAgents.toolName, SubAgents.textDescription))
+        }
+
+        if images {
+            descriptions.append((ImageGeneration.toolName, ImageGeneration.textDescription))
+        }
+
+        if web {
+            descriptions += WebAccess.textDescriptions
+        }
+
+        let extras = [images ? "draw pictures" : nil, web ? "search the web" : nil].compactMap(\.self)
+
+        let tools = descriptions
             .map { "- \($0.name): \($0.description)" }
             .joined(separator: "\n")
+
+        let purpose: String
+        let example: String
+        let investigate: String
+
+        switch access {
+        case .full, .readOnly:
+            purpose = "You can \(access == .full ? "inspect and edit" : "inspect") the project\(extras.isEmpty ? "" : ", and " + extras.joined(separator: " and ")) by calling tools."
+            example = #"{"name": "search_files", "arguments": {"query": "TODO"}}"#
+            investigate = "\n- Investigate on your own: to scan/review the project or find bugs, call search_files and read_file yourself rather than asking the user what to look at."
+        case .none:
+            purpose = "You can \(extras.joined(separator: " and ")) by calling tools."
+            example = images
+                ? #"{"name": "generate_image", "arguments": {"prompt": "A watercolor fox in a snowy forest at dawn", "aspect_ratio": "16:9"}}"#
+                : #"{"name": "web_search", "arguments": {"query": "latest Swift release"}}"#
+            investigate = ""
+        }
 
         return """
 
         # Calling tools
-        You can \(access == .full ? "inspect and edit" : "inspect") the project by calling tools. To call a tool, end your reply with a fenced code block tagged `tool_call` containing a single JSON object, with nothing after it:
+        \(purpose) To call a tool, end your reply with a fenced code block tagged `tool_call` containing a single JSON object, with nothing after it:
 
         ```tool_call
-        {"name": "search_files", "arguments": {"query": "TODO"}}
+        \(example)
         ```
 
         Tools and their arguments:
         \(tools)
 
         Rules:
-        - Put tool_call block(s) at the END of your reply. One per reply is preferred.
-        - After calling a tool, stop and wait — the result is sent back to you, then you continue.
-        - Investigate on your own: to scan/review the project or find bugs, call search_files and read_file yourself rather than asking the user what to look at.
+        - Put tool_call block(s) at the END of your reply. To call several tools that don't depend on each other, like reading a few files, put one block after another: they all run in one step, which is much faster than one per reply.
+        - After calling a tool, stop and wait — the result is sent back to you, then you continue.\(investigate)
         - When you are finished and ready to answer the user, reply normally with NO tool_call block.
         """
     }
@@ -56,8 +93,8 @@ nonisolated enum LocalToolProtocol {
     /// tool exchange: the tool list is added to the system prompt, an assistant message that
     /// carried a tool call is rendered back as its `tool_call` block, and a tool result is
     /// rendered as a user message the model can read.
-    static func prepare(_ messages: [LLMMessage], access: AgentToolAccess) -> [LLMMessage] {
-        let instructions = systemInstructions(for: access)
+    static func prepare(_ messages: [LLMMessage], access: AgentToolAccess, images: Bool = false, web: Bool = false, agents: Bool = false, external: [ExternalToolSpec] = []) -> [LLMMessage] {
+        let instructions = systemInstructions(for: access, images: images, web: web, agents: agents, external: external)
         var result: [LLMMessage] = []
         var injectedSchema = false
 
@@ -247,7 +284,9 @@ nonisolated enum LocalToolProtocol {
 
         guard let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
               let name = firstValue(in: object, keys: ["name", "tool", "function", "action"]) as? String,
-              !requireKnownTool || ProjectAgentTools.isKnownTool(name) else {
+              !requireKnownTool || ProjectAgentTools.isKnownTool(name) || name == ImageGeneration.toolName
+                || WebAccess.toolNames.contains(name) || name == SubAgents.toolName
+                || ExternalToolSpec.isExternal(name) || name == UserQuestions.toolName else {
             return nil
         }
 

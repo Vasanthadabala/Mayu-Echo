@@ -3,23 +3,111 @@ import SwiftUI
 enum ProjectPanel: String, CaseIterable, Identifiable {
     case changes = "Changes"
     case files = "Files"
+    case terminal = "Terminal"
+    case tasks = "Background tasks"
 
     var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .changes: return "plus.forwardslash.minus"
+        case .files: return "folder"
+        case .terminal: return "apple.terminal"
+        case .tasks: return "rhombus"
+        }
+    }
+
+    /// Nil for one without a shortcut.
+    var keys: String? {
+        switch self {
+        case .changes: return "⇧⌘G"
+        case .files: return "⇧⌘E"
+        case .terminal: return "⌘J"
+        case .tasks: return nil
+        }
+    }
+
+    /// Its name, with its shortcut if it has one.
+    var help: String {
+        keys.map { "\(rawValue) (\($0))" } ?? rawValue
+    }
+
+    /// Only Background tasks works without a project.
+    static func available(hasProject: Bool) -> [ProjectPanel] {
+        hasProject ? allCases : [.tasks]
+    }
 }
 
-/// The panel beside the conversation: uncommitted changes, project files, or a single edit.
+/// The panel beside the conversation: uncommitted changes, project files, a terminal, the
+/// chat's tasks, or a single edit. Each is a tab, and a new tab offers them. A chat without a
+/// project only has Tasks.
 struct ProjectInspector: View {
-    @Binding var panel: ProjectPanel
+    /// Nil shows a new tab.
+    @Binding var panel: ProjectPanel?
+    /// The panels open as tabs, in the order they were opened.
+    @Binding var openPanels: [ProjectPanel]
     @Binding var reviewedEdit: LLMMessage?
-    let projectPath: String
+    /// Whether the panel takes the whole window, covering the conversation.
+    @Binding var isExpanded: Bool
+    /// Nil for a chat without a project.
+    let projectPath: String?
     let bookmarkData: Data?
     @ObservedObject var changes: ProjectChangesViewModel
+    let taskList: ChatTaskList
+    let clearFinishedTasks: () -> Void
+    /// Undoes one part of an edit the agent made, and keeps the rest.
+    let undoPart: (LineDiff.Hunk, [LineDiff.Hunk], LLMMessage) -> Void
     /// Writes a commit message for a diff, or nil when the model is busy.
     let generateCommitMessage: ((String) async throws -> String)?
+    /// Writes code in the file editor with the chat's model.
+    let codeAssistant: CodeAssistant?
     let close: () -> Void
 
     /// Files is only built once it's first shown, since it reads the whole project.
     @State private var hasShownFiles = false
+    @State private var hasShownTerminal = false
+    /// The window keeps each project's terminal, so its shell carries on while this panel
+    /// is hidden. The shell only starts once the terminal is shown, which needs a project.
+    @EnvironmentObject private var terminals: TerminalSessions
+
+    init(
+        panel: Binding<ProjectPanel?>,
+        openPanels: Binding<[ProjectPanel]>,
+        reviewedEdit: Binding<LLMMessage?>,
+        isExpanded: Binding<Bool>,
+        projectPath: String?,
+        bookmarkData: Data?,
+        changes: ProjectChangesViewModel,
+        taskList: ChatTaskList,
+        clearFinishedTasks: @escaping () -> Void,
+        undoPart: @escaping (LineDiff.Hunk, [LineDiff.Hunk], LLMMessage) -> Void = { _, _, _ in },
+        generateCommitMessage: ((String) async throws -> String)?,
+        codeAssistant: CodeAssistant? = nil,
+        close: @escaping () -> Void
+    ) {
+        _panel = panel
+        _openPanels = openPanels
+        _reviewedEdit = reviewedEdit
+        _isExpanded = isExpanded
+        self.projectPath = projectPath
+        self.bookmarkData = bookmarkData
+        self.changes = changes
+        self.taskList = taskList
+        self.clearFinishedTasks = clearFinishedTasks
+        self.undoPart = undoPart
+        self.generateCommitMessage = generateCommitMessage
+        self.codeAssistant = codeAssistant
+        self.close = close
+    }
+
+    private var availablePanels: [ProjectPanel] {
+        ProjectPanel.available(hasProject: projectPath != nil)
+    }
+
+    /// The open tabs this chat can show. A chat without a project skips the project's tabs.
+    private var shownTabs: [ProjectPanel] {
+        openPanels.filter(availablePanels.contains)
+    }
 
     var body: some View {
         // The tabs stay alive underneath an opened edit, and each tab stays alive while the
@@ -30,7 +118,11 @@ struct ProjectInspector: View {
                 .modifier(Concealed(isConcealed: reviewedEdit != nil))
 
             if let reviewedEdit {
-                EditReviewPanel(edit: reviewedEdit, projectPath: projectPath) {
+                EditReviewPanel(
+                    edit: reviewedEdit,
+                    projectPath: projectPath,
+                    undoPart: { undoPart($0, $1, reviewedEdit) }
+                ) {
                     self.reviewedEdit = nil
                 }
             }
@@ -40,47 +132,219 @@ struct ProjectInspector: View {
             if panel == .files {
                 hasShownFiles = true
             }
+
+            if panel == .terminal {
+                hasShownTerminal = true
+            }
         }
     }
 
     private var tabs: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Picker("Panel", selection: $panel) {
-                    ForEach(ProjectPanel.allCases) { panel in
-                        Text(panel.rawValue).tag(panel)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-
-                Spacer()
-
-                IconButton("Close panel", systemImage: "xmark", action: close)
-            }
-            .padding(.leading, 14)
-            .padding(.trailing, 10)
-            .frame(height: 48)
+            tabBar
 
             Hairline()
 
             ZStack {
-                ChangesPanel(changes: changes, generateCommitMessage: generateCommitMessage)
-                    .modifier(Concealed(isConcealed: panel != .changes))
+                // Above the hidden panels, whose scroll views would otherwise take their clicks.
+                if panel == nil {
+                    NewTabPage(
+                        panels: availablePanels,
+                        changes: changes.snapshot,
+                        taskList: taskList,
+                        open: open
+                    )
+                    .background(Color.mayuSurface)
+                    .zIndex(2)
+                }
 
-                if hasShownFiles {
-                    FilesPanel(projectPath: projectPath, bookmarkData: bookmarkData)
-                        .modifier(Concealed(isConcealed: panel != .files))
+                if panel == .tasks {
+                    TasksPanel(list: taskList)
+                        .background(Color.mayuSurface)
+                        .zIndex(2)
+                }
+
+                if let projectPath {
+                    ChangesPanel(changes: changes, generateCommitMessage: generateCommitMessage)
+                        .modifier(Concealed(isConcealed: panel != .changes))
+
+                    if hasShownFiles {
+                        FilesPanel(
+                            projectPath: projectPath,
+                            bookmarkData: bookmarkData,
+                            changedPaths: changes.snapshot.files.map(\.path),
+                            codeAssistant: codeAssistant
+                        )
+                            .modifier(Concealed(isConcealed: panel != .files))
+                    }
+
+                    if hasShownTerminal {
+                        TerminalPanel(
+                            session: terminals.session(projectPath: projectPath, bookmarkData: bookmarkData),
+                            isShown: panel == .terminal
+                        )
+                            .modifier(Concealed(isConcealed: panel != .terminal))
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
+
+    /// The open tabs, then a new tab when it's shown, then the panel's own buttons.
+    private var tabBar: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(shownTabs) { item in
+                        PanelTab(
+                            title: item.rawValue,
+                            systemImage: item.systemImage,
+                            help: item.help,
+                            isSelected: item == panel,
+                            select: { panel = item },
+                            close: { closeTab(item) }
+                        )
+                    }
+
+                    if panel == nil {
+                        PanelTab(
+                            title: "New tab",
+                            systemImage: "plus",
+                            help: "Open \(ListFormatter.localizedString(byJoining: availablePanels.map(\.rawValue)))",
+                            isSelected: true,
+                            select: {},
+                            close: closeNewTab
+                        )
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .scrollClipDisabled()
+
+            if panel != nil {
+                IconButton("New tab", systemImage: "plus", size: 26) {
+                    panel = nil
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if panel == .tasks {
+                IconButton("Clear finished tasks", systemImage: "trash", size: 26, action: clearFinishedTasks)
+                    .disabled(taskList.tasks.finished.isEmpty)
+
+                Rectangle()
+                    .fill(Color.mayuHairline)
+                    .frame(width: 1, height: 16)
+                    .padding(.horizontal, 2)
+            }
+
+            IconButton(
+                isExpanded ? "Show the conversation" : "Expand",
+                systemImage: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                size: 26
+            ) {
+                isExpanded.toggle()
+            }
+
+            IconButton("Close panel", systemImage: "xmark", size: 26, action: close)
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 10)
+        .frame(height: 46)
+    }
+
+    /// Goes back to the last tab, or closes the panel if there isn't one.
+    private func closeNewTab() {
+        if let last = shownTabs.last {
+            panel = last
+        } else {
+            close()
+        }
+    }
+
+    private func open(_ item: ProjectPanel) {
+        if !openPanels.contains(item) {
+            openPanels.append(item)
+        }
+
+        panel = item
+    }
+
+    /// Shows the tab next to it, or the list of panels if it was the last.
+    private func closeTab(_ item: ProjectPanel) {
+        guard let index = shownTabs.firstIndex(of: item) else {
+            return
+        }
+
+        openPanels.removeAll { $0 == item }
+
+        if panel == item {
+            let remaining = shownTabs
+            panel = remaining.isEmpty ? nil : remaining[min(index, remaining.count - 1)]
+        }
+    }
+}
+
+/// A tab in the header: its icon and name, and a close button.
+private struct PanelTab: View {
+    let title: String
+    let systemImage: String
+    let help: String
+    let isSelected: Bool
+    let select: () -> Void
+    let close: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: select) {
+                HStack(spacing: 7) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 12, weight: .medium))
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(isSelected || isHovered ? Color.primary : Color.mayuSecondary)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help(help)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Color.mayuSecondary)
+                    .frame(width: 18, height: 18)
+                    .background(isHovered ? Color.mayuFill : .clear, in: .rect(cornerRadius: 5))
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .opacity(isSelected || isHovered ? 1 : 0)
+            .help("Close \(title)")
+            .accessibilityLabel("Close \(title)")
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 6)
+        .frame(height: 30)
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isSelected ? Color.mayuFillStrong : (isHovered ? Color.mayuFill : .clear))
+        }
+        .onHover { isHovered = $0 }
+        .animation(.mayuQuick, value: isHovered)
+    }
 }
 
 /// Hides a view without removing it, so it keeps its state: not drawn, clickable, focusable,
 /// or read by VoiceOver.
+///
+/// A hidden view is also put below the others. Its AppKit views, like a scroll view, still
+/// catch clicks while they're on top, even when SwiftUI is told to let them through.
 private struct Concealed: ViewModifier {
     let isConcealed: Bool
 
@@ -90,15 +354,19 @@ private struct Concealed: ViewModifier {
             .allowsHitTesting(!isConcealed)
             .disabled(isConcealed)
             .accessibilityHidden(isConcealed)
+            .zIndex(isConcealed ? 0 : 1)
     }
 }
 
 /// One edit the agent made, opened from the conversation.
 private struct EditReviewPanel: View {
     let edit: LLMMessage
-    let projectPath: String
+    let projectPath: String?
+    let undoPart: (LineDiff.Hunk, [LineDiff.Hunk]) -> Void
     let close: () -> Void
     @State private var lines: [ProjectDiffLine]?
+    /// Each part of an edit to an existing file, which can be undone on its own.
+    @State private var hunks: [LineDiff.Hunk] = []
 
     private nonisolated static let lineLimit = 4_000
 
@@ -113,7 +381,7 @@ private struct EditReviewPanel: View {
                         .lineLimit(1)
 
                     if let path = edit.diffPath {
-                        Text(ProjectFileAccess.relativePath(path, projectRoot: projectPath))
+                        Text(projectPath.map { ProjectFileAccess.relativePath(path, projectRoot: $0) } ?? path)
                             .font(.mayuCaption)
                             .foregroundStyle(Color.mayuSecondary)
                             .lineLimit(1)
@@ -123,8 +391,8 @@ private struct EditReviewPanel: View {
 
                 Spacer(minLength: 8)
 
-                if edit.diffOriginalContent == nil {
-                    Tag(text: "New file")
+                if let tag {
+                    Tag(text: tag)
                 }
 
                 if let lines {
@@ -139,7 +407,25 @@ private struct EditReviewPanel: View {
 
             Hairline()
 
-            if let lines {
+            if let movedFrom = edit.diffMovedFromPath {
+                // A move changes no lines, so there's no diff to show.
+                Text("Moved from \(projectPath.map { ProjectFileAccess.relativePath(movedFrom, projectRoot: $0) } ?? movedFrom). Its contents didn’t change.")
+                    .font(.mayuLabel)
+                    .foregroundStyle(Color.mayuSecondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(14)
+            } else if hunks.count > 1 {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(hunks) { hunk in
+                            AppliedHunkSection(hunk: hunk) {
+                                undoPart(hunk, hunks)
+                            }
+                        }
+                    }
+                }
+            } else if let lines {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         DiffRows(lines: lines)
@@ -152,16 +438,72 @@ private struct EditReviewPanel: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: edit.id) {
+        .task(id: edit) {
             let edit = edit
 
-            lines = await Task.detached(priority: .userInitiated) {
-                LineDiff.lines(
+            let (diff, parts) = await Task.detached(priority: .userInitiated) {
+                let diff = LineDiff.lines(
                     from: edit.diffOriginalContent,
                     to: edit.diffProposedContent ?? "",
                     limit: Self.lineLimit
                 )
+                // Parts only for an edit to a file that was there before and is still there.
+                guard edit.diffMovedFromPath == nil, let original = edit.diffOriginalContent,
+                      let proposed = edit.diffProposedContent else {
+                    return (diff, [LineDiff.Hunk]())
+                }
+
+                let parts = LineDiff.hunks(from: original, to: proposed)
+                return (diff, parts.count <= 60 ? parts : [])
             }.value
+
+            hunks = parts
+            lines = diff
+        }
+    }
+
+    private var tag: String? {
+        if edit.diffMovedFromPath != nil {
+            return "Moved"
+        }
+
+        if edit.diffProposedContent == nil {
+            return "Deleted"
+        }
+
+        return edit.diffOriginalContent == nil ? "New file" : nil
+    }
+}
+
+/// One part of an edit the agent made, with a button that puts just that part back.
+private struct AppliedHunkSection: View {
+    let hunk: LineDiff.Hunk
+    let undo: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(hunk.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.mayuSecondary)
+
+                Spacer()
+
+                Button("Undo", action: undo)
+                    .buttonStyle(.mayuQuiet)
+                    .controlSize(.small)
+                    .help("Put this part back as it was, and keep the rest of the edit")
+                    .accessibilityLabel("Undo \(hunk.title)")
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .frame(height: 30)
+            .background(Color.mayuFill)
+
+            VStack(spacing: 0) {
+                DiffRows(lines: hunk.diffLines)
+            }
+            .padding(.vertical, 4)
         }
     }
 }

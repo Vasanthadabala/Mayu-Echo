@@ -63,7 +63,8 @@ nonisolated enum ConversationHistory {
     /// of making up what they show.
     static func replacingImages(in messages: [LLMMessage]) -> [LLMMessage] {
         messages.map { message in
-            guard let attachments = message.attachments, !attachments.isEmpty else {
+            // Pictures that were drawn are on tool results, and aren't sent anyway.
+            guard message.role == .user, let attachments = message.attachments, !attachments.isEmpty else {
                 return message
             }
 
@@ -218,7 +219,9 @@ nonisolated enum ConversationHistory {
             $0 + estimatedTokens(in: $1.name) + estimatedTokens(in: $1.argumentsJSON)
         }
 
-        let attachmentTokens = (message.attachments ?? []).reduce(0) { total, attachment in
+        // Only the user's attachments are sent. Pictures that were drawn stay in the chat.
+        let sentAttachments = message.role == .user ? message.attachments ?? [] : []
+        let attachmentTokens = sentAttachments.reduce(0) { total, attachment in
             total + (attachment.kind == .image ? tokensPerImage : attachment.data.count / charactersPerToken)
         }
 
@@ -240,14 +243,24 @@ nonisolated enum ConversationHistory {
     /// 3. tool results in the current turn, oldest first, keeping the most recent.
     ///
     /// Calls and their results are always kept or removed together, so the request stays valid.
-    static func fitted(_ messages: [LLMMessage], tokenBudget: Int) -> [LLMMessage] {
+    ///
+    /// - Parameter currentTurnStart: Where the current turn's first message is in `messages`.
+    ///   User messages after it joined that turn (a nudge to carry on, or something sent while
+    ///   the agent worked), so they don't start a turn of their own. Nil if every user message
+    ///   starts one.
+    static func fitted(_ messages: [LLMMessage], tokenBudget: Int, currentTurnStart: Int? = nil) -> [LLMMessage] {
         guard estimatedTokens(in: messages) > tokenBudget else {
             return messages
         }
 
         // A model's thinking can only be sent back if nothing before it has changed. The chat
-        // only gets longer, so from here on, every request in this turn leaves it out.
-        var working = messages.map(\.withoutProviderReply)
+        // only gets longer, so from here on, every request in this turn leaves it out. Gemini's
+        // signatures on tool calls are kept, because it turns down calls without them.
+        var working = messages.map { message in
+            var message = message
+            message.providerReply = message.providerReply?.toolCallSignatures
+            return message
+        }
         let toolIndices = working.indices.filter { working[$0].role == .tool }
 
         for index in toolIndices.dropLast(recentResultsToKeep) {
@@ -260,7 +273,7 @@ nonisolated enum ConversationHistory {
             }
         }
 
-        working = droppingOldestTurns(working, tokenBudget: tokenBudget)
+        working = droppingOldestTurns(working, tokenBudget: tokenBudget, currentTurnStart: currentTurnStart)
 
         for index in working.indices.filter({ working[$0].role == .tool }).dropLast() {
             guard estimatedTokens(in: working) > tokenBudget else {
@@ -314,17 +327,25 @@ nonisolated enum ConversationHistory {
         }
     }
 
-    private static func droppingOldestTurns(_ messages: [LLMMessage], tokenBudget: Int) -> [LLMMessage] {
+    private static func droppingOldestTurns(
+        _ messages: [LLMMessage],
+        tokenBudget: Int,
+        currentTurnStart: Int?
+    ) -> [LLMMessage] {
         let system = Array(messages.prefix { $0.role == .system })
         var conversation = Array(messages.dropFirst(system.count))
         var total = estimatedTokens(in: messages)
         var didDrop = false
+        // The last place in `conversation` a turn can start. It moves as turns are dropped.
+        var lastTurnStart = currentTurnStart.map { $0 - system.count }
 
         // A turn is a user message plus everything up to the next one.
         while total > tokenBudget,
-              let nextTurn = conversation.indices.dropFirst().first(where: { conversation[$0].role == .user }) {
+              let nextTurn = conversation.indices.dropFirst().first(where: { conversation[$0].role == .user }),
+              lastTurnStart.map({ nextTurn <= $0 }) ?? true {
             total -= estimatedTokens(in: Array(conversation[..<nextTurn]))
             conversation.removeSubrange(..<nextTurn)
+            lastTurnStart = lastTurnStart.map { $0 - nextTurn }
             didDrop = true
         }
 

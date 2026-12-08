@@ -47,6 +47,9 @@ struct ActivityGroupView: View, Equatable {
     /// The agent is still adding to this group.
     let isActive: Bool
     let pendingApprovalIDs: Set<String>
+    /// The agent's task list, for the group it's working in. It goes above the step that's
+    /// running, so what's happening now stays at the bottom.
+    var taskList: TaskListContent?
     let openReview: (LLMMessage) -> Void
     let undoEdit: (LLMMessage) -> Void
     @State private var isExpanded = false
@@ -65,7 +68,7 @@ struct ActivityGroupView: View, Equatable {
         VStack(alignment: .leading, spacing: 1) {
             if layout.hasSummary {
                 Button {
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(.mayuSmooth) {
                         isExpanded.toggle()
                     }
                 } label: {
@@ -91,14 +94,23 @@ struct ActivityGroupView: View, Equatable {
                 .accessibilityHint(isExpanded ? "Hides the steps" : "Shows every step")
             }
 
-            ForEach(layout.steps) { step in
-                ActivityRow(
-                    step: step,
-                    state: state(of: step),
-                    openReview: openReview,
-                    undoEdit: undoEdit
-                )
-                .padding(.leading, indent)
+            // Steps that are done, then the task list, then the ones still to come.
+            let firstLive = isActive && taskList != nil
+                ? layout.steps.firstIndex { $0.result == nil } ?? layout.steps.endIndex
+                : layout.steps.endIndex
+
+            ForEach(layout.steps[..<firstLive]) { step in
+                stepRow(step, indent: indent)
+            }
+
+            if let taskList {
+                TaskListView(content: taskList)
+                    .padding(.vertical, 8)
+                    .transition(.opacity)
+            }
+
+            ForEach(layout.steps[firstLive...]) { step in
+                stepRow(step, indent: indent)
             }
 
             if let current = layout.current {
@@ -107,7 +119,17 @@ struct ActivityGroupView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: summary)
+        .animation(reduceMotion ? nil : .mayuSmooth, value: summary)
+    }
+
+    private func stepRow(_ step: ActivityStep, indent: CGFloat) -> some View {
+        ActivityRow(
+            step: step,
+            state: state(of: step),
+            openReview: openReview,
+            undoEdit: undoEdit
+        )
+        .padding(.leading, indent)
     }
 
     private func state(of step: ActivityStep) -> ActivityRow.State {
@@ -153,9 +175,11 @@ private struct CurrentActivityRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .contentTransition(reduceMotion ? .identity : .opacity)
+
+            TurnProgressLabel()
         }
         .frame(height: 26)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: title)
+        .animation(reduceMotion ? nil : .mayuSmooth, value: title)
         .accessibilityElement(children: .combine)
     }
 }
@@ -233,7 +257,8 @@ struct ActivityRow: View {
                     .padding(.bottom, 6)
             }
         }
-        .task(id: step.result?.diffProposedContent) { await countChanges() }
+        // The path is there once a change has been made, and gone again once it's undone.
+        .task(id: step.result?.diffPath) { await countChanges() }
     }
 
     private func select() {
@@ -244,19 +269,21 @@ struct ActivityRow: View {
         if step.isEdit {
             openReview(result)
         } else {
-            withAnimation(.easeOut(duration: 0.12)) {
+            withAnimation(.mayuQuick) {
                 isExpanded.toggle()
             }
         }
     }
 
     private func countChanges() async {
-        guard let result = step.result, let proposed = result.diffProposedContent else {
+        // A move changes no lines. A delete removes them all.
+        guard let result = step.result, result.diffPath != nil, result.diffMovedFromPath == nil else {
             counts = nil
             return
         }
 
         let original = result.diffOriginalContent
+        let proposed = result.diffProposedContent ?? ""
 
         counts = await Task.detached(priority: .utility) {
             LineDiff.counts(from: original, to: proposed)
@@ -274,7 +301,8 @@ struct ActivityRow: View {
         // waiting its turn hasn't started, and a rejected one never will.
         switch state {
         case .finished(.succeeded), .finished(.undone):
-            return summary.title
+            // A picture names the model that drew it, which may not be the one first chosen.
+            return ToolCallSummary.drawnTitle(call: step.call, result: step.result) ?? summary.title
         case .running:
             return summary.activeTitle.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
         case .queued, .finished:
@@ -305,11 +333,15 @@ struct ActivityRow: View {
         switch step.call.name {
         case "read_file": return "doc.text"
         case "list_directory": return "folder"
-        case "find_files", "search_files": return "magnifyingglass"
+        case "find_files", "search_files", "semantic_search": return "magnifyingglass"
         case "edit_file", "str_replace": return "pencil"
+        case "delete_file": return "trash"
+        case "move_file": return "arrowshape.turn.up.right"
         case "run_terminal_command": return "terminal"
         case AgentTodoList.toolName: return "checklist"
-        default: return "wrench.and.screwdriver"
+        case UserQuestions.toolName: return "questionmark.bubble"
+        default:
+            return ExternalToolSpec.isExternal(step.call.name) ? "puzzlepiece.extension" : "wrench.and.screwdriver"
         }
     }
 }
@@ -320,5 +352,6 @@ extension ActivityGroupView {
         lhs.group == rhs.group
             && lhs.isActive == rhs.isActive
             && lhs.pendingApprovalIDs == rhs.pendingApprovalIDs
+            && lhs.taskList == rhs.taskList
     }
 }

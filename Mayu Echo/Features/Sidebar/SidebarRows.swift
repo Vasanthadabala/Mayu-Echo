@@ -44,6 +44,8 @@ private struct SidebarRowFrame: ViewModifier {
                 isSelected ? Color.mayuFillStrong : (isHighlighted ? Color.mayuFill : .clear),
                 in: .rect(cornerRadius: SidebarMetrics.rowRadius, style: .continuous)
             )
+            // The pointer's highlight is instant. Only the selection fades across.
+            .animation(.mayuQuick, value: isSelected)
             .contentShape(.rect)
     }
 }
@@ -183,11 +185,15 @@ struct SidebarActionRow: View {
     }
 }
 
+/// Opens Settings over the window.
 struct SidebarSettingsRow: View {
+    @Environment(\.showSettings) private var showSettings
     @State private var isHovered = false
 
     var body: some View {
-        SettingsLink {
+        Button {
+            showSettings()
+        } label: {
             SidebarRowLabel(title: "Settings", systemImage: "gearshape", keys: "⌘,", isHovered: isHovered)
         }
         .buttonStyle(SidebarRowStyle(isHovered: isHovered))

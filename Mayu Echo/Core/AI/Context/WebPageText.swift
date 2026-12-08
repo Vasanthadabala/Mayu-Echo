@@ -5,9 +5,12 @@ nonisolated enum WebPageText {
     enum FetchError: LocalizedError {
         case badStatus(Int)
         case unsupportedContent(String)
+        case localAddress
 
         var errorDescription: String? {
             switch self {
+            case .localAddress:
+                return "it leads to an address on this Mac or its local network, which can't be opened."
             case .badStatus(let code):
                 return "the page returned HTTP \(code)."
             case .unsupportedContent(let type):
@@ -18,7 +21,14 @@ nonisolated enum WebPageText {
 
     private static let maximumBytes = 2_000_000
 
-    static func fetch(_ url: URL) async throws -> String {
+    /// - Parameter publicOnly: For pages the model asks for. Refuses a page that's on this
+    ///   Mac or its network, whether its name stands for a local address or it sends the
+    ///   request on to one. Pages the user mentions themselves can be anywhere.
+    static func fetch(_ url: URL, publicOnly: Bool = false) async throws -> String {
+        if publicOnly, await WebAccess.leadsToLocalAddress(url) {
+            throw FetchError.localAddress
+        }
+
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("text/html,text/plain,application/json;q=0.9,*/*;q=0.5", forHTTPHeaderField: "Accept")
 
@@ -28,10 +38,13 @@ nonisolated enum WebPageText {
         // keep downloading the rest of a huge response that nobody reads.
         defer { session.invalidateAndCancel() }
 
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.bytes(for: request, delegate: publicOnly ? PublicRedirectsOnly() : nil)
 
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw FetchError.badStatus(http.statusCode)
+            // The only redirects left unfollowed are the ones that were refused.
+            throw publicOnly && (300..<400).contains(http.statusCode)
+                ? FetchError.localAddress
+                : FetchError.badStatus(http.statusCode)
         }
 
         let type = response.mimeType?.lowercased() ?? "text/html"
@@ -50,8 +63,23 @@ nonisolated enum WebPageText {
             }
         }
 
-        let text = String(decoding: data, as: UTF8.self)
+        let text = decoded(data, encodingName: response.textEncodingName)
         return type.contains("html") ? plainText(fromHTML: text) : text
+    }
+
+    /// The page's text in the encoding its server named, or UTF-8 if it named none or the
+    /// text isn't in it after all.
+    private static func decoded(_ data: Data, encodingName: String?) -> String {
+        if let encodingName {
+            let encoding = CFStringConvertIANACharSetNameToEncoding(encodingName as CFString)
+
+            if encoding != kCFStringEncodingInvalidId,
+               let text = String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(encoding))) {
+                return text
+            }
+        }
+
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// A small HTML-to-text conversion. `NSAttributedString` can do this too, but it runs
@@ -89,5 +117,24 @@ nonisolated enum WebPageText {
         replace("\\n{3,}", with: "\n\n")
 
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Follows a page's redirects only to public addresses, so a page can't send the request on
+/// to something on this Mac or its network.
+private nonisolated final class PublicRedirectsOnly: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, WebAccess.problem(with: url) == nil, !WebAccess.resolvesToLocalAddress(url) else {
+            completionHandler(nil)
+            return
+        }
+
+        completionHandler(request)
     }
 }

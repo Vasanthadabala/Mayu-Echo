@@ -11,6 +11,7 @@
 		6AF100012FAC000100000002 /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000100000007 /* MLXLMCommon */; };
 		6AF100012FAC000100000003 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000100000008 /* Tokenizers */; };
 		6AF100012FAC000200000001 /* LLM in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000200000002 /* LLM */; };
+		6AF100012FAC000300000001 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000300000002 /* SwiftTerm */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -63,6 +64,7 @@
 				6AF100012FAC000100000002 /* MLXLMCommon in Frameworks */,
 				6AF100012FAC000100000003 /* Tokenizers in Frameworks */,
 				6AF100012FAC000200000001 /* LLM in Frameworks */,
+				6AF100012FAC000300000001 /* SwiftTerm in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -127,6 +129,7 @@
 				6AF100012FAC000100000007 /* MLXLMCommon */,
 				6AF100012FAC000100000008 /* Tokenizers */,
 				6AF100012FAC000200000002 /* LLM */,
+				6AF100012FAC000300000002 /* SwiftTerm */,
 			);
 			productName = "Mayu Echo";
 			productReference = 6A5BBECE2FAB9A7300BF0EFC /* Mayu Echo.app */;
@@ -214,6 +217,7 @@
 				6AF100012FAC000100000004 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */,
 				6AF100012FAC000100000005 /* XCRemoteSwiftPackageReference "swift-transformers" */,
 				6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM" */,
+				6AF100012FAC000300000003 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 6A5BBECF2FAB9A7300BF0EFC /* Products */;
@@ -621,6 +625,14 @@
 				minimumVersion = 1.5.0;
 			};
 		};
+		6AF100012FAC000300000003 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm";
+			requirement = {
+				kind = exactVersion;
+				version = 1.18.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -643,6 +655,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 6AF100012FAC000200000003 /* XCRemoteSwiftPackageReference "LLM" */;
 			productName = LLM;
+		};
+		6AF100012FAC000300000002 /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 6AF100012FAC000300000003 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

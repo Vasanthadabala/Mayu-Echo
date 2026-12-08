@@ -7,7 +7,12 @@ actor RemoteAPIEngine: LLMEngine {
     /// all of them. Otherwise every new chat would have to learn it again.
     private static let knowledge = RemoteServerKnowledge()
 
+    /// Quick tries for a connection that couldn't be opened, often a reused one the server
+    /// had already closed. Longer outages are tried again by the agent, which says so.
     private static let maximumRetries = 2
+    /// How long to keep trying when the server says it's busy or over its limit, which
+    /// helpers working at once can run into.
+    private static let busyServerWindow: TimeInterval = 90
     /// How long to go without a model's details after asking for them failed. Without this,
     /// they'd be asked for again before every step of an agent's turn.
     private static let failedInfoLifetime: TimeInterval = 60
@@ -81,23 +86,33 @@ actor RemoteAPIEngine: LLMEngine {
                 throw LLMEngineError.providerUnavailable(model.displayName)
             }
 
-            let apiKey = APIProviderCatalog.apiKey(for: config)?
+            let secret = APIProviderCatalog.apiKey(for: config)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
             // Ollama, LM Studio, and similar servers on this Mac don't use keys.
-            guard !apiKey.isEmpty || config.isLocalServer else {
+            guard !secret.isEmpty || config.isLocalServer else {
                 throw LLMEngineError.dependencyMissing("API key for \(config.name)")
             }
 
             let request = RemoteChatRequest(
                 config: config,
-                apiKey: apiKey,
+                apiKey: try await APICredentials.credential(for: config, secret: secret),
                 messages: messages,
                 options: options,
                 toolAccess: toolAccess
             )
+
+            // While the model thinks, nothing may come back for minutes, and quiet
+            // connections were being closed. This keeps the connection busy until it's done.
+            let keepAlive = config.isLocalServer ? nil : URL(string: config.normalizedBaseURL).flatMap(ConnectionKeepAlive.shared.begin)
+            defer {
+                if let keepAlive {
+                    ConnectionKeepAlive.shared.end(keepAlive)
+                }
+            }
+
             let (bytes, format, adjustments) = try await send(request)
-            let usesPromptedTools = toolAccess.allowsTools && adjustments.contains(.promptedTools)
+            let usesPromptedTools = request.offersTools && adjustments.contains(.promptedTools)
 
             switch format {
             case .openAICompatible:
@@ -143,13 +158,25 @@ actor RemoteAPIEngine: LLMEngine {
             limits: await Self.knowledge.limits(for: key) ?? ServerLimits()
         )
         var retries = 0
+        var busyRetries = 0
+        let start = Date()
 
         while true {
             try Task.checkCancellation()
 
-            let (bytes, response) = try await URLSession.shared.bytes(
-                for: recovery.request.urlRequest(adjustments: recovery.limits.adjustments)
-            )
+            let bytes: URLSession.AsyncBytes
+            let response: URLResponse
+
+            do {
+                (bytes, response) = try await URLSession.shared.bytes(
+                    for: recovery.request.urlRequest(adjustments: recovery.limits.adjustments)
+                )
+            } catch where NetworkRetry.isTransient(error) && retries < Self.maximumRetries {
+                // Often a reused connection the server or network had already closed.
+                retries += 1
+                try await Task.sleep(for: .seconds(Double(retries)))
+                continue
+            }
 
             guard let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else {
                 await Self.knowledge.setLimits(recovery.limits, for: key)
@@ -167,9 +194,9 @@ actor RemoteAPIEngine: LLMEngine {
                 continue
             }
 
-            if retries < Self.maximumRetries,
-               let delay = Self.retryDelay(for: http, attempt: retries) {
-                retries += 1
+            if let delay = Self.retryDelay(for: http, attempt: busyRetries),
+               Date().timeIntervalSince(start) + delay < Self.busyServerWindow {
+                busyRetries += 1
                 try await Task.sleep(for: .seconds(delay))
                 continue
             }
@@ -224,7 +251,7 @@ actor RemoteAPIEngine: LLMEngine {
             return seconds <= 15 ? max(seconds, 0.5) : nil
         }
 
-        return 1.5 * pow(2, Double(attempt))
+        return min(1.5 * pow(2, Double(attempt)), 20)
     }
 
     private static func errorBody(from bytes: URLSession.AsyncBytes) async throws -> String {
@@ -307,6 +334,11 @@ actor RemoteAPIEngine: LLMEngine {
 
     // MARK: - OpenAI-compatible responses
 
+    /// Gemini marks its thinking this way when asked to include it.
+    static func isGeminiThought(_ delta: [String: Any]) -> Bool {
+        ((delta["extra_content"] as? [String: Any])?["google"] as? [String: Any])?["thought"] as? Bool == true
+    }
+
     private func readOpenAIStream(
         _ bytes: URLSession.AsyncBytes,
         usesPromptedTools: Bool,
@@ -316,8 +348,9 @@ actor RemoteAPIEngine: LLMEngine {
         var progress = ToolCallProgressThrottle()
         var replyFields = OpenAIReplyFields()
         var filter = ToolAwareStreamFilter()
+        var hasThought = false
 
-        for try await line in bytes.lines {
+        for try await line in bytes.eventStreamLines {
             try Task.checkCancellation()
 
             guard let json = Self.eventJSON(from: line) else {
@@ -360,7 +393,11 @@ actor RemoteAPIEngine: LLMEngine {
                 continuation.yield(.reasoning(reasoning))
             }
 
-            if let content = delta["content"] as? String, !content.isEmpty {
+            if let content = delta["content"] as? String, !content.isEmpty, Self.isGeminiThought(delta) {
+                // Each one is a short summary that starts with a bold heading.
+                continuation.yield(.reasoning(hasThought ? "\n\n" + content : content))
+                hasThought = true
+            } else if let content = delta["content"] as? String, !content.isEmpty {
                 let visible = usesPromptedTools ? filter.consume(content) : content
 
                 if !visible.isEmpty {
@@ -425,7 +462,7 @@ actor RemoteAPIEngine: LLMEngine {
         var stream = ResponsesStream()
         var filter = ToolAwareStreamFilter()
 
-        for try await line in bytes.lines {
+        for try await line in bytes.eventStreamLines {
             try Task.checkCancellation()
 
             guard let json = Self.eventJSON(from: line) else {
@@ -463,6 +500,27 @@ actor RemoteAPIEngine: LLMEngine {
 
     // MARK: - Anthropic-compatible responses
 
+    /// The token counts in a `usage` object from Anthropic's format. Nil if there isn't one.
+    static func anthropicUsage(_ usage: Any?) -> TokenUsage? {
+        guard let usage = usage as? [String: Any] else {
+            return nil
+        }
+
+        let cached = usage["cache_read_input_tokens"] as? Int
+        let written = usage["cache_creation_input_tokens"] as? Int
+
+        // `input_tokens` is only what came after the last cache breakpoint. What was read
+        // from the cache or written to it is counted separately, but is still in the prompt.
+        let input = (usage["input_tokens"] as? Int).map { $0 + (cached ?? 0) + (written ?? 0) }
+
+        return TokenUsage(
+            inputTokens: input,
+            outputTokens: usage["output_tokens"] as? Int,
+            cachedInputTokens: cached,
+            cacheWriteTokens: written
+        )
+    }
+
     private func readAnthropicStream(
         _ bytes: URLSession.AsyncBytes,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
@@ -485,24 +543,12 @@ actor RemoteAPIEngine: LLMEngine {
         }
 
         func reportUsage(_ usage: Any?) {
-            guard let usage = usage as? [String: Any] else {
-                return
+            if let usage = Self.anthropicUsage(usage) {
+                continuation.yield(.usage(usage))
             }
-
-            // Cached input is counted separately, but it's still part of the prompt.
-            let input = (usage["input_tokens"] as? Int).map { tokens in
-                tokens
-                    + (usage["cache_read_input_tokens"] as? Int ?? 0)
-                    + (usage["cache_creation_input_tokens"] as? Int ?? 0)
-            }
-
-            continuation.yield(.usage(TokenUsage(
-                inputTokens: input,
-                outputTokens: usage["output_tokens"] as? Int
-            )))
         }
 
-        stream: for try await line in bytes.lines {
+        stream: for try await line in bytes.eventStreamLines {
             try Task.checkCancellation()
 
             guard let json = Self.eventJSON(from: line),
@@ -550,7 +596,7 @@ actor RemoteAPIEngine: LLMEngine {
                     continuation.yield(.token(text))
                 } else if let thinking = delta["thinking"] as? String {
                     blocks[index]?.accumulated += thinking
-                    // Claude sends empty thinking when it's hidden.
+                    // Anthropic's models send empty thinking when it's hidden.
                     if !thinking.isEmpty {
                         continuation.yield(.reasoning(thinking))
                     }
@@ -627,7 +673,7 @@ nonisolated struct RemoteChatRequest: Sendable {
     var replyTokens: Int
     /// Nil leaves it up to the model.
     var effort: ReasoningEffort?
-    /// Lets Claude decide how much to think. Some models only think if this is on.
+    /// Lets an Anthropic model decide how much to think. Some models only think if this is on.
     var usesAdaptiveThinking = false
     /// Whether to send back the model's thinking from this turn.
     var returnsThinking = true
@@ -648,13 +694,28 @@ nonisolated struct RemoteChatRequest: Sendable {
         self.replyTokens = options.maxTokens
     }
 
+    /// Gemini's levels top out at high.
+    static func geminiThinkingLevel(_ effort: ReasoningEffort) -> String {
+        switch effort {
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high, .xhigh, .max: return "high"
+        }
+    }
+
+    /// Whether this request offers any tool: the project's, drawing pictures, or the web.
+    var offersTools: Bool {
+        toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb || !options.externalTools.isEmpty
+    }
+
     var hasThinkingToReturn: Bool {
         returnsThinking && messages.contains { $0.providerReply != nil }
     }
 
+    /// Images the user attached. Pictures that were drawn stay in the chat but aren't sent.
     var hasImages: Bool {
         messages.contains { message in
-            message.attachments?.contains { $0.kind == .image } ?? false
+            message.role == .user && message.attachments?.contains { $0.kind == .image } ?? false
         }
     }
 
@@ -672,8 +733,18 @@ nonisolated struct RemoteChatRequest: Sendable {
 
         switch format {
         case .openAICompatible, .openAIResponses:
-            if !apiKey.isEmpty {
+            if apiKey.isEmpty {
+                // Servers on this Mac usually don't use keys.
+            } else if config.usesGoogleAPIKey {
+                request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+            } else {
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+
+            // Google ends a request that runs past its deadline, which a long think can reach.
+            // This asks for 10 minutes, as Google's own SDK does.
+            if config.isGoogleGemini {
+                request.setValue("\(Int(request.timeoutInterval))", forHTTPHeaderField: "X-Server-Timeout")
             }
 
             // Optional OpenRouter-specific headers (appear on leaderboards)
@@ -699,24 +770,24 @@ nonisolated struct RemoteChatRequest: Sendable {
     }
 
     func payload(adjustments: Set<RequestAdjustment>) -> [String: Any] {
-        let usesPromptedTools = toolAccess.allowsTools && adjustments.contains(.promptedTools)
+        let usesPromptedTools = offersTools && adjustments.contains(.promptedTools)
         var prepared = adjustments.contains(.omitImages)
             ? ConversationHistory.replacingImages(in: messages)
             : messages
 
         if usesPromptedTools {
-            prepared = LocalToolProtocol.prepare(prepared, access: toolAccess)
+            prepared = LocalToolProtocol.prepare(prepared, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, agents: options.canRunAgents, external: options.externalTools)
         }
 
-        let offersTools = toolAccess.allowsTools && !usesPromptedTools
+        let sendsSchemas = offersTools && !usesPromptedTools
 
         switch format {
         case .openAICompatible:
-            return openAIPayload(prepared, offersTools: offersTools, adjustments: adjustments)
+            return openAIPayload(prepared, offersTools: sendsSchemas, adjustments: adjustments)
         case .openAIResponses:
-            return responsesPayload(prepared, offersTools: offersTools, adjustments: adjustments)
+            return responsesPayload(prepared, offersTools: sendsSchemas, adjustments: adjustments)
         case .anthropicCompatible:
-            return anthropicPayload(prepared, offersTools: offersTools, adjustments: adjustments)
+            return anthropicPayload(prepared, offersTools: sendsSchemas, adjustments: adjustments)
         }
     }
 
@@ -737,7 +808,13 @@ nonisolated struct RemoteChatRequest: Sendable {
 
         payload[adjustments.contains(.useMaxCompletionTokens) ? "max_completion_tokens" : "max_tokens"] = replyTokens
 
-        if let effort {
+        if config.isGoogleGemini, !adjustments.contains(.plainGeminiThinking) {
+            // Streams Gemini's thinking as it goes. Otherwise nothing arrives until it's done,
+            // which can take minutes, and a connection that quiet can be closed on the way.
+            var thinking: [String: Any] = ["include_thoughts": true]
+            thinking["thinking_level"] = effort.map(Self.geminiThinkingLevel)
+            payload["extra_body"] = ["google": ["thinking_config": thinking]]
+        } else if let effort {
             if config.isOpenRouter {
                 payload["reasoning"] = ["effort": effort.rawValue]
             } else {
@@ -759,7 +836,7 @@ nonisolated struct RemoteChatRequest: Sendable {
         }
 
         if offersTools {
-            payload["tools"] = ProjectAgentTools.toolSchemas(for: toolAccess)
+            payload["tools"] = ProjectAgentTools.toolSchemas(for: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, agents: options.canRunAgents, external: options.externalTools)
         }
 
         return payload
@@ -791,7 +868,7 @@ nonisolated struct RemoteChatRequest: Sendable {
             json.merge(providerReply?.openAIMessageFields ?? [:]) { _, original in original }
 
             if let toolCalls = message.toolCalls, !toolCalls.isEmpty {
-                json["tool_calls"] = toolCalls.map { call -> [String: Any] in
+                var callsJSON = toolCalls.map { call -> [String: Any] in
                     var callJSON: [String: Any] = [
                         "id": call.id,
                         "type": "function",
@@ -800,6 +877,15 @@ nonisolated struct RemoteChatRequest: Sendable {
                     callJSON["extra_content"] = providerReply?.extraContent(forToolCall: call.id)
                     return callJSON
                 }
+
+                // Gemini turns down a step whose calls have no signature, and only its first
+                // call gets one. A call can lack it if another model made it, or if it was
+                // left out to make a request fit or work, so Google's placeholder stands in.
+                if config.isGoogleGemini, !callsJSON.contains(where: { $0["extra_content"] != nil }) {
+                    callsJSON[0]["extra_content"] = GoogleAI.placeholderSignature
+                }
+
+                json["tool_calls"] = callsJSON
             }
 
             return json
@@ -834,11 +920,16 @@ nonisolated struct RemoteChatRequest: Sendable {
         offersTools: Bool,
         adjustments: Set<RequestAdjustment>
     ) -> [String: Any] {
+        // Each step of an agent's turn sends everything again. Marking where the tools, the
+        // system prompt and the conversation end lets the provider read them from its cache,
+        // at a fraction of the price, instead of processing them again.
+        let cachesPrompt = !adjustments.contains(.omitPromptCaching)
+
         var payload: [String: Any] = [
             "model": config.modelID,
             "stream": true,
             "max_tokens": replyTokens,
-            "messages": anthropicMessages(from: messages.filter { $0.role != .system })
+            "messages": anthropicMessages(from: messages.filter { $0.role != .system }, cachesPrompt: cachesPrompt)
         ]
 
         if let effort {
@@ -850,8 +941,8 @@ nonisolated struct RemoteChatRequest: Sendable {
             payload["thinking"] = ["type": "adaptive", "display": "summarized"]
         }
 
-        // Only temperature: newer Claude models reject requests that also set top_p. It can't
-        // be changed while Claude is thinking.
+        // Only temperature: newer Anthropic models reject requests that also set top_p. It
+        // can't be changed while the model is thinking.
         if !adjustments.contains(.dropTemperature), !usesAdaptiveThinking {
             payload["temperature"] = options.temperature
         }
@@ -863,19 +954,70 @@ nonisolated struct RemoteChatRequest: Sendable {
             .joined(separator: "\n\n")
 
         if !systemText.isEmpty {
-            payload["system"] = systemText
+            // Only a block can be marked. It's one block, so the prompt reads as it would
+            // from a string.
+            if cachesPrompt {
+                let block: [String: Any] = ["type": "text", "text": systemText, "cache_control": Self.cacheBreakpoint]
+                payload["system"] = [block]
+            } else {
+                payload["system"] = systemText
+            }
         }
 
         if offersTools {
-            payload["tools"] = ProjectAgentTools.anthropicToolSchemas(for: toolAccess)
+            var tools = ProjectAgentTools.anthropicToolSchemas(for: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, agents: options.canRunAgents, external: options.externalTools)
+
+            // The tools come first and change least, so they're still read from the cache
+            // when the system prompt has changed, as it can between turns.
+            if cachesPrompt, !tools.isEmpty {
+                tools[tools.count - 1]["cache_control"] = Self.cacheBreakpoint
+            }
+
+            payload["tools"] = tools
         }
 
         return payload
     }
 
+    // MARK: Anthropic prompt caching
+
+    /// Marks the end of what a provider should keep in its cache. The provider keeps it for 5
+    /// minutes from when it was last read, which the steps of a turn stay well within.
+    /// Keeping it for an hour costs twice as much to write.
+    private static let cacheBreakpoint = ["type": "ephemeral"]
+
+    /// Marks the two places in the conversation that a request can be read from the cache up
+    /// to. With the tools and the system prompt, that's all 4 marks a request may have.
+    private static func addCacheBreakpoints(to messages: inout [(role: String, content: [[String: Any]])]) {
+        func mark(_ index: Int) {
+            // Thinking can be in the cache, but can't be where a mark goes.
+            let block = messages[index].content.lastIndex { block in
+                !["thinking", "redacted_thinking"].contains(block["type"] as? String)
+            }
+
+            if let block {
+                messages[index].content[block]["cache_control"] = cacheBreakpoint
+            }
+        }
+
+        guard let last = messages.indices.last else {
+            return
+        }
+
+        // The whole conversation so far, which the next step starts with.
+        mark(last)
+
+        // Where the request before this one ended, which is where the cache was last written.
+        // The provider only looks back 20 blocks from a mark to find that, which one step
+        // with many tool calls can pass. Then all of the conversation would be written again.
+        if let reply = messages.lastIndex(where: { $0.role == "assistant" }), reply > 0, reply < last {
+            mark(reply - 1)
+        }
+    }
+
     /// Anthropic's Messages API requires strict user/assistant alternation starting with
     /// "user", and structured content blocks (not plain strings) once tool use is involved.
-    private func anthropicMessages(from messages: [LLMMessage]) -> [[String: Any]] {
+    private func anthropicMessages(from messages: [LLMMessage], cachesPrompt: Bool) -> [[String: Any]] {
         var result: [(role: String, content: [[String: Any]])] = []
 
         func append(role: String, block: [String: Any]) {
@@ -948,13 +1090,17 @@ nonisolated struct RemoteChatRequest: Sendable {
             result.insert(("user", [["type": "text", "text": "(continued)"]]), at: 0)
         }
 
+        if cachesPrompt {
+            Self.addCacheBreakpoints(to: &result)
+        }
+
         return result.map { ["role": $0.role, "content": $0.content] }
     }
 
     /// The model's replies from this turn, to send back exactly as they arrived.
     ///
     /// Models need their thinking back with the results of the tools they called. It can be
-    /// left out of earlier turns. Claude doesn't allow it to be left out from between two
+    /// left out of earlier turns. Anthropic doesn't allow it to be left out from between two
     /// replies that include theirs, and OpenAI may ignore what comes after the gap. So it's
     /// either every reply in this turn or none.
     ///
@@ -1079,7 +1225,7 @@ private nonisolated struct AnthropicBlock: Sendable {
         var content: [[String: Any]] = []
 
         for block in blocks {
-            // Claude can send empty text, but doesn't accept it back.
+            // Anthropic's models can send empty text, but don't accept it back.
             if block.type == "text", block.accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 continue
             }

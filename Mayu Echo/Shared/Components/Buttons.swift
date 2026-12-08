@@ -35,9 +35,10 @@ struct MayuButtonStyle: ButtonStyle {
                         .fill(background)
                 }
                 .opacity(opacity)
+                .mayuPressFeedback(isEnabled && configuration.isPressed)
                 .contentShape(.rect(cornerRadius: MayuMetrics.smallRadius))
                 .onHover { isHovered = $0 }
-                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .animation(.mayuQuick, value: isHovered)
         }
 
         private var isHighlighted: Bool {
@@ -83,6 +84,28 @@ extension ButtonStyle where Self == MayuButtonStyle {
     static var mayuPrimary: MayuButtonStyle { MayuButtonStyle(kind: .primary) }
     static var mayuSecondary: MayuButtonStyle { MayuButtonStyle(kind: .secondary) }
     static var mayuQuiet: MayuButtonStyle { MayuButtonStyle(kind: .quiet) }
+}
+
+/// For a button that draws itself, like the send button. It only shrinks a little while
+/// pressed.
+struct MayuPressStyle: ButtonStyle {
+    var scale: CGFloat = 0.94
+
+    func makeBody(configuration: Configuration) -> some View {
+        PressedLabel(configuration: configuration, scale: scale)
+    }
+
+    private struct PressedLabel: View {
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: Configuration
+        let scale: CGFloat
+
+        var body: some View {
+            configuration.label
+                .opacity(isEnabled ? 1 : 0.5)
+                .mayuPressFeedback(isEnabled && configuration.isPressed, scale: scale)
+        }
+    }
 }
 
 /// A button that's only an icon. The title is required, because it's the tooltip and what
@@ -144,9 +167,10 @@ struct IconButtonStyle: ButtonStyle {
                         .fill(isActive ? Color.mayuFillStrong : (isHighlighted ? Color.mayuFill : .clear))
                 }
                 .opacity(isEnabled ? 1 : 0.4)
+                .mayuPressFeedback(isEnabled && configuration.isPressed, scale: 0.92)
                 .contentShape(.rect)
                 .onHover { isHovered = $0 }
-                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .animation(.mayuQuick, value: isHovered)
         }
     }
 }

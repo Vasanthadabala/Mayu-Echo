@@ -56,7 +56,10 @@ struct ChatInputTextView: NSViewRepresentable {
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
         textView.minSize = NSSize(width: 0, height: Self.minimumHeight)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: Self.maximumHeight)
+        // The text grows as long as it needs to, and the box, which stops at `maximumHeight`,
+        // scrolls. Capping the text itself cut off what was past it, so the cursor went out of
+        // sight below.
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
@@ -71,6 +74,8 @@ struct ChatInputTextView: NSViewRepresentable {
             return
         }
 
+        // Each chat has its own draft, so typing must go to the one on screen now.
+        context.coordinator.follow(text: $text, height: $height)
         textView.onSubmit = onSubmit
         textView.onKey = onKey
         textView.onPaste = onPaste
@@ -103,6 +108,11 @@ struct ChatInputTextView: NSViewRepresentable {
             _height = height
         }
 
+        func follow(text: Binding<String>, height: Binding<CGFloat>) {
+            _text = text
+            _height = height
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else {
                 return
@@ -110,6 +120,16 @@ struct ChatInputTextView: NSViewRepresentable {
 
             text = textView.string
             updateHeight(for: textView)
+        }
+
+        /// Keeps the cursor in sight when it moves past the top or bottom of the box, with the
+        /// arrow keys or a click.
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else {
+                return
+            }
+
+            textView.scrollRangeToVisible(textView.selectedRange())
         }
 
         func updateHeight(for textView: NSTextView) {

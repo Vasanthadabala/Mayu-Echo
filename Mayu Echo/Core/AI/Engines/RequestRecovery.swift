@@ -81,8 +81,10 @@ nonisolated struct RequestRecovery: Sendable {
 
         // Switching has to come first. The error that asks for it also mentions thinking and
         // tools, so the other fixes would turn off thinking, then describe the tools in the
-        // prompt.
-        if blamesRequest, switchToResponses(message.lowercased()) || fixReturnedThinking(details)
+        // prompt. Caching comes before thinking for the same reason: an error about a cache
+        // breakpoint names the block it's on.
+        if blamesRequest, switchToResponses(message.lowercased()) || fixPromptCaching(details)
+            || fixGeminiThinking(details) || fixReturnedThinking(details)
             || fixThinkingExtras(details) || fixThinking(details) {
             return true
         }
@@ -107,7 +109,7 @@ nonisolated struct RequestRecovery: Sendable {
             forError: message,
             statusCode: statusCode,
             alreadyApplied: limits.adjustments,
-            usesTools: request.toolAccess.allowsTools,
+            usesTools: request.offersTools,
             hasImages: request.hasImages
         ) {
             limits.adjustments.insert(adjustment)
@@ -118,11 +120,20 @@ nonisolated struct RequestRecovery: Sendable {
         // Never if it does, because another try could hide what it said. This isn't
         // remembered: if something else caused the error, thinking would stay off without
         // the user knowing.
-        if [400, 422].contains(statusCode), Self.saysNothingUseful(message.lowercased()),
-           request.effort != nil || request.usesAdaptiveThinking {
-            request.effort = nil
-            request.usesAdaptiveThinking = false
-            return true
+        if [400, 422].contains(statusCode), Self.saysNothingUseful(message.lowercased()) {
+            if request.effort != nil || request.usesAdaptiveThinking {
+                request.effort = nil
+                request.usesAdaptiveThinking = false
+                return true
+            }
+
+            // Then without caching, the other thing a server that copies Anthropic's API may
+            // not take. This one is remembered: nothing is lost without it but the saving,
+            // and otherwise every request would fail once first.
+            if cachesPrompt, !request.config.isAnthropic {
+                limits.adjustments.insert(.omitPromptCaching)
+                return true
+            }
         }
 
         return false
@@ -146,7 +157,7 @@ nonisolated struct RequestRecovery: Sendable {
 
         let suggestsIt = message.contains("/responses") || message.contains("responses api")
         // It's this API that can't use tools, not the model.
-        let needsAnotherAPIForTools = request.toolAccess.allowsTools
+        let needsAnotherAPIForTools = request.offersTools
             && (message.contains("chat/completions") || message.contains("chat completions"))
             && (message.contains("tool") || message.contains("function"))
             && message.contains("support")
@@ -184,6 +195,34 @@ nonisolated struct RequestRecovery: Sendable {
         return true
     }
 
+    // MARK: - Prompt caching
+
+    private var cachesPrompt: Bool {
+        request.format == .anthropicCompatible && !limits.adjustments.contains(.omitPromptCaching)
+    }
+
+    /// Servers that copy Anthropic's API don't all take its cache breakpoints, or the system
+    /// prompt as the blocks that hold one. Without them the request is what it was before
+    /// caching, and only costs more.
+    private mutating func fixPromptCaching(_ details: String) -> Bool {
+        guard cachesPrompt else {
+            return false
+        }
+
+        let rejectsBreakpoints = ["cache_control", "cache control", "cachecontrol"].contains(where: details.contains)
+        // "system: Input should be a valid string", for one. Anthropic's own API takes
+        // blocks, so there it would be about something else.
+        let rejectsSystemBlocks = !request.config.isAnthropic && details.contains("system")
+            && ["string", "array", "list"].contains(where: details.contains)
+
+        guard rejectsBreakpoints || rejectsSystemBlocks else {
+            return false
+        }
+
+        limits.adjustments.insert(.omitPromptCaching)
+        return true
+    }
+
     // MARK: - Thinking that's sent back
 
     private mutating func fixReturnedThinking(_ details: String) -> Bool {
@@ -214,6 +253,22 @@ nonisolated struct RequestRecovery: Sendable {
     }
 
     // MARK: - Thinking settings
+
+    /// Not every Gemini model or server takes the settings that stream its thinking. The
+    /// usual setting still works, and its own fixes can take over from there.
+    private mutating func fixGeminiThinking(_ details: String) -> Bool {
+        guard request.config.isGoogleGemini, request.format == .openAICompatible,
+              !limits.adjustments.contains(.plainGeminiThinking),
+              ["thinking", "thought", "extra_body"].contains(where: details.contains),
+              // A "thought signature" error is about thinking that was sent back, which has
+              // its own fix. This one would be remembered, and stop thinking being shown.
+              !(details.contains("signature") && request.hasThinkingToReturn) else {
+            return false
+        }
+
+        limits.adjustments.insert(.plainGeminiThinking)
+        return true
+    }
 
     /// Leaves out an extra that isn't supported, so thinking can stay on.
     private mutating func fixThinkingExtras(_ details: String) -> Bool {

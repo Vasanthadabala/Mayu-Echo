@@ -6,6 +6,8 @@ struct SearchPaletteOverlay: View {
     let items: [Item]
     @Binding var isPresented: Bool
     let selectItem: (Item) -> Void
+    /// Opens Find on this text in the chat that was just opened.
+    var findInChat: (String) -> Void = { _ in }
 
     @Environment(\.modelContext) private var modelContext
     @State private var query = ""
@@ -32,6 +34,7 @@ struct SearchPaletteOverlay: View {
                 .accessibilityHidden(true)
 
             panel
+                .mayuPopIn()
                 .padding(.top, 72)
                 .padding(.horizontal, 24)
         }
@@ -103,7 +106,7 @@ struct SearchPaletteOverlay: View {
                             result: result,
                             placeName: placeName(for: result.item),
                             isHighlighted: index == highlightedIndex,
-                            open: { open(result.item) },
+                            open: { open(result) },
                             highlight: { highlightedIndex = index }
                         )
                         .id(result.id)
@@ -217,12 +220,18 @@ struct SearchPaletteOverlay: View {
 
     private func openHighlighted() {
         if results.indices.contains(highlightedIndex) {
-            open(results[highlightedIndex].item)
+            open(results[highlightedIndex])
         }
     }
 
-    private func open(_ item: Item) {
-        selectItem(item)
+    private func open(_ result: SearchResult) {
+        selectItem(result.item)
+
+        // Found in a message, not the title: show where.
+        if result.snippet != nil {
+            findInChat(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
         dismiss()
     }
 

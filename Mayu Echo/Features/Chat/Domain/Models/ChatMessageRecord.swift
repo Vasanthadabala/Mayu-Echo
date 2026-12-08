@@ -14,6 +14,7 @@ final class ChatMessageRecord {
     var diffOriginalContent: String?
     var diffProposedContent: String?
     var diffPath: String?
+    var diffMovedFromPath: String?
     /// JSON-encoded `[MessageAttachment]`. Stored outside the database file because images
     /// can be several megabytes.
     @Attribute(.externalStorage) var attachmentsData: Data?
@@ -31,6 +32,7 @@ final class ChatMessageRecord {
         diffOriginalContent: String? = nil,
         diffProposedContent: String? = nil,
         diffPath: String? = nil,
+        diffMovedFromPath: String? = nil,
         attachments: [MessageAttachment]? = nil,
         reasoning: String? = nil
     ) {
@@ -45,6 +47,7 @@ final class ChatMessageRecord {
         self.diffOriginalContent = diffOriginalContent
         self.diffProposedContent = diffProposedContent
         self.diffPath = diffPath
+        self.diffMovedFromPath = diffMovedFromPath
         self.attachmentsData = Self.encode(attachments)
         self.reasoning = reasoning
     }
@@ -70,6 +73,7 @@ final class ChatMessageRecord {
             diffOriginalContent: message.diffOriginalContent,
             diffProposedContent: message.diffProposedContent,
             diffPath: message.diffPath,
+            diffMovedFromPath: message.diffMovedFromPath,
             attachments: message.attachments,
             reasoning: message.reasoning
         )
@@ -95,6 +99,7 @@ final class ChatMessageRecord {
             diffOriginalContent: diffOriginalContent,
             diffProposedContent: diffProposedContent,
             diffPath: diffPath,
+            diffMovedFromPath: diffMovedFromPath,
             attachments: attachments,
             reasoning: reasoning
         )
@@ -110,6 +115,7 @@ final class ChatMessageRecord {
         diffOriginalContent = message.diffOriginalContent
         diffProposedContent = message.diffProposedContent
         diffPath = message.diffPath
+        diffMovedFromPath = message.diffMovedFromPath
         attachmentsData = Self.encode(message.attachments)
         reasoning = message.reasoning
     }

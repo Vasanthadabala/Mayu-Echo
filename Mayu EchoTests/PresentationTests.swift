@@ -294,6 +294,7 @@ struct TranscriptTests {
             case .message(let message): return message.content
             case .activity(let group): return group.steps.map(\.id).joined(separator: ",")
             case .terminal: return "terminal"
+            case .images: return "images"
             }
         }
         #expect(shape == ["go", "Looking.", "1,2,3", "Now editing.", "4", "Done."])

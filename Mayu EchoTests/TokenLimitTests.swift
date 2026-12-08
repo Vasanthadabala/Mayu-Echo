@@ -247,7 +247,7 @@ struct RequestRecoveryTests {
     private func request(
         _ format: APIProviderFormat = .openAICompatible,
         url: String = "https://example.com/v1",
-        level: LLMGenerationOptions.Intelligence = .extraHigh,
+        level: LLMGenerationOptions.Intelligence = .max,
         messages: [LLMMessage] = [LLMMessage(role: .user, content: "Hi")],
         contextLength: Int? = nil
     ) -> RemoteChatRequest {
@@ -652,6 +652,100 @@ struct LocalModelSizeTests {
 // MARK: - Saved settings
 
 @MainActor
+struct LocalContextSizeTests {
+    private static let mac16GB: UInt64 = 17_179_869_184
+
+    private let qwen7B = ModelMemory(
+        modelBytes: 4_300_000_000, bytesPerToken: ModelMemory.bytesPerToken(layers: 28, keyValueHeads: 4, headSize: 128)
+    )
+    private let qwen14B = ModelMemory(
+        modelBytes: 8_300_000_000, bytesPerToken: ModelMemory.bytesPerToken(layers: 48, keyValueHeads: 8, headSize: 128)
+    )
+
+    private func model(
+        _ name: String, _ provider: LLMModel.Provider = .mlx, memory: ModelMemory?, supports: Int = 131_072
+    ) -> LLMModel {
+        var model = LLMModel(id: name, displayName: name, provider: provider, repository: name, contextLength: supports, isDownloaded: true)
+        model.memory = memory
+        return model
+    }
+
+    @Test func aChosenSizeReplacesAuto() {
+        let big = model("Big", memory: qwen14B)
+        let auto = big.workingContextLength(physicalMemory: Self.mac16GB)
+
+        #expect(auto <= 32_768)
+        #expect(big.workingContextLength(physicalMemory: Self.mac16GB, chosen: 65_536) == 65_536)
+        #expect(model("GGUF", .llamaCpp, memory: qwen14B).workingContextLength(physicalMemory: Self.mac16GB, chosen: 65_536) == 65_536)
+
+        // Never more than the model supports, and API models keep their own window.
+        #expect(model("Small", memory: qwen7B, supports: 40_960).workingContextLength(physicalMemory: Self.mac16GB, chosen: 131_072) == 40_960)
+        #expect(model("API", .api, memory: nil, supports: 200_000).workingContextLength(physicalMemory: Self.mac16GB, chosen: 8_192) == 200_000)
+    }
+
+    @Test func knowsWhatFitsInMemory() throws {
+        let big = try #require(qwen14B)
+
+        #expect(big.fits(contextLength: 8_192, physicalMemory: Self.mac16GB))
+        #expect(!big.fits(contextLength: 65_536, physicalMemory: Self.mac16GB))
+        #expect(big.fits(contextLength: 65_536, physicalMemory: Self.mac16GB * 4))
+    }
+
+    @Test func theNoteSaysWhatEachChoiceMeans() {
+        let small = model("Seven", memory: qwen7B)
+        let big = model("Fourteen", memory: qwen14B)
+
+        // Auto says what it gives each downloaded model.
+        #expect(LocalContextSize.note(for: [small], chosen: nil, physicalMemory: Self.mac16GB) == "On this Mac, Auto gives Seven 32K.")
+        #expect(LocalContextSize.note(for: [model("API", .api, memory: nil)], chosen: nil, physicalMemory: Self.mac16GB) == nil)
+
+        // A size that fits says nothing. One that doesn't, or is slow, says so.
+        #expect(LocalContextSize.note(for: [small, big], chosen: 8_192, physicalMemory: Self.mac16GB) == nil)
+        // The 14B model with 16K needs about 11.5 GB, more than a 16 GB Mac gives it.
+        #expect(LocalContextSize.note(for: [small, big], chosen: 16_384, physicalMemory: Self.mac16GB)?.hasPrefix("Fourteen may not fit") == true)
+
+        let tooBig = LocalContextSize.note(for: [small, big], chosen: 65_536, physicalMemory: Self.mac16GB) ?? ""
+        #expect(tooBig.hasPrefix("Fourteen may not fit in this Mac’s memory at 64K"))
+        #expect(tooBig.hasSuffix("Bigger windows take longer to read before each reply."))
+    }
+
+    @Test func projectOverviewSizesAreTheOnesOnOffer() throws {
+        #expect(AppSettings.projectOverviewSizes.map(LocalContextSize.label) == ["8K", "16K", "32K", "64K"])
+
+        // Sizes saved by older versions open as the nearest one, rounding up on a tie.
+        #expect(AppSettings.projectOverviewSize(near: 4_096) == 8_192)
+        #expect(AppSettings.projectOverviewSize(near: 20_480) == 16_384)
+        #expect(AppSettings.projectOverviewSize(near: 24_576) == 32_768)
+        #expect(AppSettings.projectOverviewSize(near: 32_768) == 32_768)
+        #expect(AppSettings.projectOverviewSize(near: 61_440) == 65_536)
+
+        let defaults = try #require(UserDefaults(suiteName: "LocalContextSizeTests.\(UUID().uuidString)"))
+        defaults.set(12_288, forKey: "mayu.settings.contextTokenBudget.v1")
+        #expect(AppSettings(defaults: defaults).contextTokenBudget == 16_384)
+        // New installs start at 16K.
+        #expect(AppSettings(defaults: try #require(UserDefaults(suiteName: "LocalContextSizeTests.\(UUID().uuidString)"))).contextTokenBudget == 16_384)
+    }
+
+    @Test func theChoiceIsSaved() throws {
+        let defaults = try #require(UserDefaults(suiteName: "LocalContextSizeTests.\(UUID().uuidString)"))
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.localContextSize == nil)
+
+        settings.localContextSize = 65_536
+        #expect(LocalContextSize.chosen(in: defaults) == 65_536)
+        #expect(AppSettings(defaults: defaults).localContextSize == 65_536)
+
+        settings.localContextSize = nil
+        #expect(LocalContextSize.chosen(in: defaults) == nil)
+
+        // Only the sizes on offer count.
+        defaults.set(12_345, forKey: LocalContextSize.key)
+        #expect(LocalContextSize.chosen(in: defaults) == nil)
+        #expect(LocalContextSize.choices.map(LocalContextSize.label) == ["8K", "16K", "32K", "64K", "128K"])
+    }
+}
+
+@MainActor
 struct ReplyLimitSettingsTests {
     private func settings(
         _ level: LLMGenerationOptions.Intelligence, _ tokens: Int, in defaults: UserDefaults
@@ -671,7 +765,7 @@ struct ReplyLimitSettingsTests {
     }
 
     @Test func updatesOldLimitsOnce() throws {
-        for (level, old) in [(LLMGenerationOptions.Intelligence.low, 1_024), (.medium, 4_096), (.high, 8_192), (.extraHigh, 12_288)] {
+        for (level, old) in [(LLMGenerationOptions.Intelligence.low, 1_024), (.medium, 4_096), (.high, 8_192), (.max, 12_288)] {
             try withDefaults { defaults in
                 let saved1 = try settings(level, old, in: defaults)
                 #expect(saved1.generationOptions.maxTokens == level.generationPreset.maxTokens)
@@ -686,7 +780,7 @@ struct ReplyLimitSettingsTests {
 
     @Test func keepsLimitsTheUserChose() throws {
         try withDefaults { defaults in
-            let saved3 = try settings(.extraHigh, 6_144, in: defaults)
+            let saved3 = try settings(.max, 6_144, in: defaults)
             #expect(saved3.generationOptions.maxTokens == 6_144)
         }
         try withDefaults { defaults in

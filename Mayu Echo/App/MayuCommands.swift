@@ -13,9 +13,14 @@ enum WindowCommand {
     case previousChat
     case nextChat
     case focusComposer
+    case find
+    case copyLastReply
     case stop
     case toggleChanges
     case toggleFiles
+    case toggleDetails
+    case toggleTerminal
+    case showSettings
 }
 
 /// Sends menu commands to the window in front. Each window has its own, so ⌘N makes one chat
@@ -38,6 +43,24 @@ final class WindowCommandCenter: ObservableObject {
     func takeCommandForNextChat() -> WindowCommand? {
         defer { commandForNextChat = nil }
         return commandForNextChat
+    }
+
+    /// What Find should look for when it next opens: the text a search found in a chat's
+    /// messages, so the chat opens at the message instead of at its end.
+    private var findQuery: String?
+
+    func find(_ query: String) {
+        findQuery = query
+
+        // After the chat it was found in is on screen.
+        DispatchQueue.main.async { [weak self] in
+            self?.commands.send(.find)
+        }
+    }
+
+    func takeFindQuery() -> String? {
+        defer { findQuery = nil }
+        return findQuery
     }
 
     private static let centers = NSMapTable<NSWindow, WindowCommandCenter>.weakToWeakObjects()
@@ -109,6 +132,12 @@ struct MayuCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        // Settings opens over the window, so there's no Settings window.
+        CommandGroup(replacing: .appSettings) {
+            button("Settings…", .showSettings)
+                .keyboardShortcut(",")
+        }
+
         CommandGroup(replacing: .newItem) {
             button("New Chat", .newChat)
                 .keyboardShortcut("n")
@@ -117,6 +146,13 @@ struct MayuCommands: Commands {
                 openWindow(id: Self.mainWindowID)
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
+        }
+
+        CommandGroup(replacing: .saveItem) {
+            Button("Save File") {
+                Self.focusedEditor?.save()
+            }
+            .keyboardShortcut("s")
         }
 
         CommandGroup(before: .sidebar) {
@@ -136,10 +172,27 @@ struct MayuCommands: Commands {
         }
 
         CommandMenu("Chat") {
-            button("Search…", .search)
-                .keyboardShortcut("k")
+            // In the file editor, ⌘K edits code and ⌘F finds in the file instead.
+            Button("Search…") {
+                if let editor = Self.focusedEditor {
+                    editor.beginInlineEdit()
+                } else {
+                    WindowCommandCenter.send(.search)
+                }
+            }
+            .keyboardShortcut("k")
+            Button("Find in Chat…") {
+                if let editor = Self.focusedEditor {
+                    editor.showFindBar()
+                } else {
+                    WindowCommandCenter.send(.find)
+                }
+            }
+            .keyboardShortcut("f")
             button("Focus Message Box", .focusComposer)
                 .keyboardShortcut("l")
+            button("Copy Last Reply", .copyLastReply)
+                .keyboardShortcut("c", modifiers: [.command, .shift])
 
             Divider()
 
@@ -154,6 +207,10 @@ struct MayuCommands: Commands {
                 .keyboardShortcut("g", modifiers: [.command, .shift])
             button("Browse Files", .toggleFiles)
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+            button("Show Terminal", .toggleTerminal)
+                .keyboardShortcut("j")
+            button("Show Details", .toggleDetails)
+                .keyboardShortcut("i", modifiers: [.command, .option])
 
             Divider()
 
@@ -162,10 +219,16 @@ struct MayuCommands: Commands {
         }
     }
 
+    /// The file editor being typed in, in the window in front.
+    @MainActor
+    static var focusedEditor: CodeEditorController? {
+        ((NSApp.keyWindow ?? NSApp.mainWindow)?.firstResponder as? CodeTextView)?.controller
+    }
+
     private func button(_ title: String, _ command: WindowCommand) -> some View {
         Button(title) {
-            // With every window closed, ⌘N should still do something.
-            if !WindowCommandCenter.send(command), command == .newChat {
+            // With every window closed, ⌘N and ⌘, should still do something.
+            if !WindowCommandCenter.send(command), command == .newChat || command == .showSettings {
                 openWindow(id: Self.mainWindowID)
             }
         }

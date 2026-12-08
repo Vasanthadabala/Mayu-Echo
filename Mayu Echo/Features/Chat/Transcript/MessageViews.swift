@@ -22,7 +22,7 @@ private struct MessageActions<Content: View>: View {
         }
         .frame(height: 26)
         .opacity(isVisible ? 1 : 0)
-        .animation(.easeOut(duration: 0.12), value: isVisible)
+        .animation(.mayuQuick, value: isVisible)
     }
 }
 
@@ -56,11 +56,8 @@ struct UserMessageView: View, Equatable {
                 editor
             } else {
                 if !message.content.isEmpty {
-                    Text(message.content)
-                        .font(.mayuBody)
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    // Can be selected, copied, and dragged out, like a reply.
+                    SelectableText(text: MarkdownText.plain(message.content), hugsWidth: true)
                         .padding(.horizontal, 15)
                         .padding(.vertical, 10)
                         .background(Color.mayuFill, in: .rect(cornerRadius: 18))
@@ -191,6 +188,8 @@ struct ThinkingIndicator: View {
 
             Text("Thinking")
                 .font(.mayuLabel)
+
+            TurnProgressLabel()
         }
         .foregroundStyle(Color.mayuSecondary)
         .frame(height: 24)
@@ -206,7 +205,7 @@ struct ConversationSummaryRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(.mayuSmooth) {
                     isExpanded.toggle()
                 }
             } label: {

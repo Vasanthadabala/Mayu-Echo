@@ -13,14 +13,19 @@ struct AIModelsView: View {
     private enum SetupStep: Identifiable {
         case huggingFace
         case localServers
-        case openRouter
+        /// A new connection to OpenRouter, Gemini, Vertex AI, OpenAI, Anthropic, or another API.
+        case api
+        /// Editing a Vertex AI connection, whose key may be a file.
+        case vertexAI(APIProviderConfig)
+        /// Editing any other connection.
         case connection(APIProviderDraft)
 
         var id: String {
             switch self {
             case .huggingFace: return "huggingFace"
             case .localServers: return "localServers"
-            case .openRouter: return "openRouter"
+            case .api: return "api"
+            case .vertexAI(let config): return "vertexAI-\(config.id)"
             case .connection(let draft): return draft.id
             }
         }
@@ -33,8 +38,8 @@ struct AIModelsView: View {
 
         var title: String {
             switch self {
-            case .download(let model): return "Download \(model.displayName)?"
-            case .deleteFiles(let model): return "Delete \(model.displayName)?"
+            case .download(let model): return "Download \(model.shortDisplayName)?"
+            case .deleteFiles(let model): return "Delete \(model.shortDisplayName)?"
             case .removeConnection(let config): return "Remove \(config.name)?"
             }
         }
@@ -135,8 +140,7 @@ struct AIModelsView: View {
 
                 Section("Connect to") {
                     Button("Local Server…", systemImage: "desktopcomputer") { sheet = .localServers }
-                    Button("OpenRouter…", systemImage: "globe") { sheet = .openRouter }
-                    Button("Custom API…", systemImage: "network") { sheet = .connection(APIProviderDraft()) }
+                    Button("API…", systemImage: "network") { sheet = .api }
                 }
             } label: {
                 Label("Add", systemImage: "plus")
@@ -158,18 +162,11 @@ struct AIModelsView: View {
                 sheet = .localServers
             }
             startRow(
-                "Connect to OpenRouter",
-                detail: "Try free hosted models. You’ll need a free API key.",
-                systemImage: "globe"
-            ) {
-                sheet = .openRouter
-            }
-            startRow(
-                "Connect to another API",
-                detail: "Use any service that works like OpenAI’s or Anthropic’s API.",
+                "Connect to an API",
+                detail: "Try free models on OpenRouter, or use your key for Google Gemini, Vertex AI, OpenAI, Anthropic, and others.",
                 systemImage: "network"
             ) {
-                sheet = .connection(APIProviderDraft())
+                sheet = .api
             }
 
             Label("Or download a model below to run it on this Mac.", systemImage: "arrow.down")
@@ -218,6 +215,7 @@ struct AIModelsView: View {
                         isRemovable: viewModel.isCustomModel(model),
                         use: { appSettings.selectModel(model) },
                         download: { download(model) },
+                        cancelDownload: { viewModel.cancelDownload(model) },
                         load: { viewModel.load(model) },
                         unload: { viewModel.unload(model) },
                         deleteFiles: { confirm(.deleteFiles(model)) },
@@ -235,10 +233,8 @@ struct AIModelsView: View {
                     Text(connection.name)
                         .lineLimit(1)
 
-                    if connection.isLocalServer {
-                        Tag(text: "On this Mac")
-                    } else if connection.isOpenRouter {
-                        Tag(text: "OpenRouter")
+                    if let tag = connection.providerTag {
+                        Tag(text: tag)
                     }
                 }
 
@@ -256,7 +252,12 @@ struct AIModelsView: View {
             }
 
             RowMenu(title: connection.name) {
-                Button("Edit…") { sheet = .connection(APIProviderDraft(editing: connection)) }
+                Button("Edit…") {
+                    // Vertex AI's key is a file, not text to edit.
+                    sheet = connection.service == .vertexAI
+                        ? .vertexAI(connection)
+                        : .connection(APIProviderDraft(editing: connection))
+                }
                 Button("Remove…", role: .destructive) { confirm(.removeConnection(connection)) }
             }
         }
@@ -272,8 +273,10 @@ struct AIModelsView: View {
             HuggingFaceModelSheet(viewModel: viewModel)
         case .localServers:
             LocalServersSheet(existingConnections: connections, onAdd: save)
-        case .openRouter:
-            OpenRouterSetupSheet(onSave: save)
+        case .api:
+            APIConnectionSheet(onSave: save)
+        case .vertexAI(let config):
+            VertexAISetupSheet(existing: config, onSave: save)
         case .connection(let draft):
             APIProviderEditorSheet(draft: draft, onSave: save)
         }
@@ -312,6 +315,15 @@ struct AIModelsView: View {
 
     private func save(_ draft: APIProviderDraft) {
         let config = APIProviderCatalog.upsert(draft.config, apiKey: draft.apiKey)
+
+        // A key that was cleared is removed, so it isn't sent to wherever the connection
+        // points now. A service account's field is empty when its key is being kept.
+        let usesServiceAccount = config.service == .vertexAI && !config.usesGoogleAPIKey
+
+        if !draft.isNew, !usesServiceAccount, draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            KeychainStore.delete(forAccount: config.id)
+        }
+
         connections = APIProviderCatalog.all()
 
         // Start using the first connection right away if nothing else is ready.
@@ -409,21 +421,28 @@ private struct LocalModelRow: View {
     let isRemovable: Bool
     let use: () -> Void
     let download: () -> Void
+    let cancelDownload: () -> Void
     let load: () -> Void
     let unload: () -> Void
     let deleteFiles: () -> Void
     let remove: () -> Void
 
-    /// Only the llama.cpp engine can be loaded and unloaded by hand.
+    /// Models on this Mac can be loaded and unloaded by hand. With "Load automatically" off,
+    /// that's the only way to use one.
     private var canLoad: Bool {
-        model.provider == .llamaCpp
+        model.provider != .api
+    }
+
+    /// A `.gguf` file added from somewhere else. Its file isn't the app's to delete.
+    private var isImportedFile: Bool {
+        model.bookmarkData != nil
     }
 
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    Text(model.displayName)
+                    Text(model.shortDisplayName)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
@@ -492,6 +511,8 @@ private struct LocalModelRow: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Downloading")
 
+            IconButton("Stop Downloading", systemImage: "xmark", size: 24, action: cancelDownload)
+
         case .loading, .unloading:
             HStack(spacing: 8) {
                 InlineSpinner()
@@ -502,7 +523,7 @@ private struct LocalModelRow: View {
         case .downloaded:
             UseModelButton(isInUse: isInUse, use: use)
 
-            RowMenu(title: model.displayName) {
+            RowMenu(title: model.shortDisplayName) {
                 if canLoad {
                     if model.isLoaded {
                         Button("Unload from Memory", action: unload)
@@ -513,7 +534,11 @@ private struct LocalModelRow: View {
                     Divider()
                 }
 
-                Button("Delete…", role: .destructive, action: deleteFiles)
+                if isImportedFile {
+                    Button("Remove from List", role: .destructive, action: remove)
+                } else {
+                    Button("Delete…", role: .destructive, action: deleteFiles)
+                }
             }
         }
     }
@@ -521,7 +546,7 @@ private struct LocalModelRow: View {
     @ViewBuilder
     private var removeMenu: some View {
         if isRemovable {
-            RowMenu(title: model.displayName) {
+            RowMenu(title: model.shortDisplayName) {
                 Button("Remove from List", role: .destructive, action: remove)
             }
         }

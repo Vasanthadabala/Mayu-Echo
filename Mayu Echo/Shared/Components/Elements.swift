@@ -24,22 +24,34 @@ struct Tag: View {
 struct ChangeCounts: View {
     let additions: Int
     let deletions: Int
+    /// Shortens big numbers, like 130K, where there isn't much room.
+    var isCompact = false
+    var fontSize: CGFloat = 11.5
 
     var body: some View {
         HStack(spacing: 6) {
             if additions > 0 {
-                Text("+\(additions)").foregroundStyle(Color.mayuAdded)
+                Text("+" + Self.format(additions, isCompact: isCompact)).foregroundStyle(Color.mayuAdded)
             }
 
             if deletions > 0 {
-                Text("−\(deletions)").foregroundStyle(Color.mayuRemoved)
+                Text("−" + Self.format(deletions, isCompact: isCompact)).foregroundStyle(Color.mayuRemoved)
             }
         }
-        .font(.system(size: 11.5, weight: .medium))
+        .font(.system(size: fontSize, weight: .medium))
         .monospacedDigit()
         .fixedSize()
         .accessibilityElement()
         .accessibilityLabel("\(additions) added, \(deletions) removed")
+    }
+
+    /// Compact numbers start at 10,000, so smaller counts stay exact.
+    static func format(_ count: Int, isCompact: Bool) -> String {
+        guard isCompact, count >= 10_000 else {
+            return count.formatted()
+        }
+
+        return count.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)))
     }
 }
 

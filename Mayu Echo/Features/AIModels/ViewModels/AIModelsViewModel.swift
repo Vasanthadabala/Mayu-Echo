@@ -67,6 +67,13 @@ final class AIModelsViewModel: ObservableObject {
             return
         }
 
+        // A file added from elsewhere stays where it is. Without it in the list, there's no
+        // entry left offering a download that can't work.
+        guard model.bookmarkData == nil else {
+            removeCustomModel(model)
+            return
+        }
+
         Task { [weak self] in
             guard let self else {
                 return
@@ -209,13 +216,23 @@ final class AIModelsViewModel: ObservableObject {
         return true
     }
 
+    /// Downloads under way, so each can be stopped.
+    private var downloadTasks: [LLMModel.ID: Task<Void, Never>] = [:]
+
+    /// Stops a download. Starting it again carries on with what's missing.
+    func cancelDownload(_ model: LLMModel) {
+        downloadTasks[model.id]?.cancel()
+    }
+
     private func startDownload(_ model: LLMModel) {
         downloadStates[model.id] = .downloading(progress: 0)
 
-        Task { [weak self] in
+        downloadTasks[model.id] = Task { [weak self] in
             guard let self else {
                 return
             }
+
+            defer { downloadTasks[model.id] = nil }
 
             do {
                 switch model.provider {
@@ -242,7 +259,7 @@ final class AIModelsViewModel: ObservableObject {
                 }
                 downloadStates[model.id] = .downloaded
                 refresh()
-            } catch is CancellationError {
+            } catch where error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
                 downloadStates[model.id] = .notDownloaded
             } catch {
                 downloadStates[model.id] = .failed(error.localizedDescription)

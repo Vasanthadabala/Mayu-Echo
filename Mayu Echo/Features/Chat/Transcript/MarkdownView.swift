@@ -7,15 +7,57 @@ import SwiftUI
 struct MarkdownView: View {
     let text: String
 
+    /// Text blocks next to each other become one run, so they can be selected together. Code
+    /// and tables stand on their own.
+    enum Segment {
+        case text([MarkdownBlock])
+        case block(MarkdownBlock)
+
+        var first: MarkdownBlock {
+            switch self {
+            case .text(let blocks): return blocks[0]
+            case .block(let block): return block
+            }
+        }
+
+        var last: MarkdownBlock {
+            switch self {
+            case .text(let blocks): return blocks[blocks.count - 1]
+            case .block(let block): return block
+            }
+        }
+    }
+
+    static func segments(of blocks: [MarkdownBlock]) -> [Segment] {
+        var segments: [Segment] = []
+
+        for block in blocks {
+            if MarkdownText.isText(block), case .text(let run)? = segments.last {
+                segments[segments.count - 1] = .text(run + [block])
+            } else {
+                segments.append(MarkdownText.isText(block) ? .text([block]) : .block(block))
+            }
+        }
+
+        return segments
+    }
+
     var body: some View {
-        let blocks = MarkdownParser.parse(text)
+        let segments = Self.segments(of: MarkdownParser.parse(text))
 
         VStack(alignment: .leading, spacing: 0) {
             // Identified by position. Random IDs would rebuild every block on each update,
             // which also clears any text the user has selected.
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                MarkdownBlockView(block: block)
-                    .padding(.top, index == 0 ? 0 : spacing(before: block, after: blocks[index - 1]))
+            ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                Group {
+                    switch segment {
+                    case .text(let blocks):
+                        SelectableText(text: MarkdownText.attributedString(for: blocks) { spacing(before: $0, after: $1) })
+                    case .block(let block):
+                        MarkdownBlockView(block: block)
+                    }
+                }
+                .padding(.top, index == 0 ? 0 : spacing(before: segment.first, after: segments[index - 1].last))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

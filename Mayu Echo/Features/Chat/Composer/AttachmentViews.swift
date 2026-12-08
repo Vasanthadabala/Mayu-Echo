@@ -6,12 +6,24 @@ import SwiftUI
 struct AttachmentStrip: View {
     let attachments: [MessageAttachment]
     var remove: ((MessageAttachment) -> Void)?
+    @Environment(\.showImage) private var showImage
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(attachments) { attachment in
                     AttachmentChip(attachment: attachment)
+                        .contentShape(.rect)
+                        .onTapGesture {
+                            if attachment.kind == .image {
+                                showImage(attachment)
+                            }
+                        }
+                        .accessibilityAction {
+                            if attachment.kind == .image {
+                                showImage(attachment)
+                            }
+                        }
                         .overlay(alignment: .topTrailing) {
                             if let remove {
                                 Button {
@@ -24,6 +36,7 @@ struct AttachmentStrip: View {
                                 }
                                 .buttonStyle(.plain)
                                 .padding(3)
+                                .contentShape(.rect)
                                 .help("Remove \(attachment.name)")
                                 .accessibilityLabel("Remove \(attachment.name)")
                             }
@@ -31,6 +44,8 @@ struct AttachmentStrip: View {
                 }
             }
         }
+        // The arrow, not the text cursor, even right after typing in the message box below.
+        .pointerStyle(.default)
     }
 }
 

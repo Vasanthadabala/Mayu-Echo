@@ -16,6 +16,8 @@ actor MLXEngine: LLMEngine {
 
     /// MLX keeps freed buffers for reuse, with no limit by default, so each reply would leave
     /// gigabytes of them behind. Above this, it gives them back to the system instead.
+    /// (Measured on an M4: a 4B model reads prompts and writes just as fast with this limit
+    /// as with none.)
     private static let bufferCacheLimit = 256 * 1024 * 1024
 
     init() {
@@ -195,10 +197,13 @@ actor MLXEngine: LLMEngine {
 
             // MLX has no native tool API, so when tools are enabled we inject a textual
             // tool protocol and parse the reply for a tool call afterward.
-            let effectiveMessages = toolAccess.allowsTools
-                ? LocalToolProtocol.prepare(messages, access: toolAccess)
+            // The project's tools, or just drawing pictures in a chat without a project.
+            let offersTools = toolAccess.allowsTools || options.canGenerateImages || options.canBrowseWeb || !options.externalTools.isEmpty
+            let effectiveMessages = offersTools
+                ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, external: options.externalTools)
                 : messages
             let request = try makeChatRequest(from: effectiveMessages)
+            let template = await TemplateContext.make(for: options.intelligence, in: loadedContainer)
             let chatSession = ChatSession(
                 loadedContainer,
                 history: request.history,
@@ -207,12 +212,19 @@ actor MLXEngine: LLMEngine {
                         contextLength: model.workingContextLength,
                         requestedReply: options.maxTokens
                     ).reservedReply
-                )
+                ),
+                additionalContext: template.values
             )
             session = chatSession
 
             var filter = ToolAwareStreamFilter()
             var reachedLimit = false
+
+            // The prompt already opened the thinking block, so the reply only closes it. The
+            // opening tag goes back in front of the first token, so the thinking is shown as
+            // thinking and not as the answer. (Not before: then the wait for the prompt to be
+            // read would count as writing time.)
+            var thinkingOpenTag = template.thinkingOpenTag
 
             // The details, not just the text: MLX takes tool calls out of the text itself, and
             // only the details say whether the reply was cut off.
@@ -226,7 +238,7 @@ actor MLXEngine: LLMEngine {
                 // reading it waiting forever.
                 try Task.checkCancellation()
 
-                let text: String
+                var text: String
 
                 switch item {
                 case .chunk(let chunk):
@@ -240,16 +252,21 @@ actor MLXEngine: LLMEngine {
                     continue
                 }
 
+                if let openTag = thinkingOpenTag {
+                    text = openTag + text
+                    thinkingOpenTag = nil
+                }
+
                 // In tool mode, the filter holds back anything that might be a tool call so
                 // the raw block never flashes into the chat.
-                let visible = toolAccess.allowsTools ? filter.consume(text) : text
+                let visible = offersTools ? filter.consume(text) : text
 
                 if !visible.isEmpty {
                     continuation.yield(.token(visible))
                 }
             }
 
-            if toolAccess.allowsTools {
+            if offersTools {
                 continuation.finishToolAwareStream(&filter)
             }
 
@@ -362,6 +379,58 @@ actor MLXEngine: LLMEngine {
             return .assistant
         case .tool:
             return .tool
+        }
+    }
+}
+
+/// What a reply tells the model's chat template, and how the prompt the template makes ends.
+private nonisolated struct TemplateContext {
+    /// Extra values for the template, or nil to use its defaults.
+    let values: [String: any Sendable]?
+    /// The thinking tag the prompt ends with, when the template opens thinking for the model.
+    let thinkingOpenTag: String?
+
+    /// Asks for the thinking that `intelligence` describes. On a Mac, thinking takes most of a
+    /// reply's time (a 4B model spent 400 tokens thinking about a short story), so models
+    /// think only at High and above.
+    ///
+    /// Templates read only the values they know, so the rest are ignored. One that rejects a
+    /// value (Qwen3.8 allows only low, medium and xhigh) gets its defaults instead.
+    static func make(
+        for intelligence: LLMGenerationOptions.Intelligence,
+        in container: ModelContainer
+    ) async -> TemplateContext {
+        let preferred: [String: any Sendable] = switch intelligence {
+        case .low, .medium: ["enable_thinking": false]
+        case .high: ["reasoning_effort": "medium"]
+        case .max: ["reasoning_effort": "xhigh"]
+        }
+
+        for values in [preferred, nil] {
+            if let promptEnd = await promptEnd(with: values, in: container) {
+                return TemplateContext(
+                    values: values,
+                    thinkingOpenTag: ReasoningText.openTag(endingPrompt: promptEnd).map { $0 + "\n" }
+                )
+            }
+        }
+
+        return TemplateContext(values: nil, thinkingOpenTag: nil)
+    }
+
+    /// The end of the prompt for a short message, or nil if the template can't make one with
+    /// `values`.
+    private static func promptEnd(
+        with values: [String: any Sendable]?,
+        in container: ModelContainer
+    ) async -> String? {
+        try? await container.perform { context in
+            let tokens = try context.tokenizer.applyChatTemplate(
+                messages: [["role": "user", "content": "Hi"]],
+                tools: nil,
+                additionalContext: values
+            )
+            return context.tokenizer.decode(tokenIds: Array(tokens.suffix(8)), skipSpecialTokens: false)
         }
     }
 }

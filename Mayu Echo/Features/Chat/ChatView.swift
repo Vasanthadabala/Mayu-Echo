@@ -10,38 +10,193 @@ import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// One open chat, its agent, and any unsent text.
+/// One chat, its agent, and any unsent text.
 final class AgentSession {
-    /// Has its own API connection, so it can't cut off the other session's reply.
-    let viewModel = ChatSessionViewModel(engine: .forSession())
-    let agentStatus: AgentStatus
+    /// Has its own API connection, so it can't cut off another session's reply.
+    let viewModel: ChatSessionViewModel
     let draft = ComposerDraft()
 
-    init() {
-        agentStatus = AgentStatus(following: viewModel)
+    /// - Parameter models: What another session already knows about the models, so a new
+    ///   session doesn't read every model's files from disk again.
+    init(models: [LLMModel]? = nil) {
+        viewModel = ChatSessionViewModel(engine: .forSession(), models: models)
     }
 
-    /// When its window closes. A running turn holds the view model, so without this it would
-    /// keep streaming, editing files and running commands with no window to show or stop it.
+    /// Whether dropping it would lose something: a reply being written, messages waiting to
+    /// be sent, or text the user hasn't sent.
+    var hasWork: Bool {
+        viewModel.isGenerating || !viewModel.queuedPrompts.isEmpty || !draft.isEmpty
+    }
+
+    /// When it's dropped or its window closes. A running turn holds the view model, so without
+    /// this it would keep streaming, editing files and running commands with nothing to show
+    /// or stop it. Only idle sessions are dropped while the window is open.
     isolated deinit {
         viewModel.cancel()
+        viewModel.stopAllBackgroundCommands()
     }
 }
 
-/// Owns a window's two sessions, one for Chat and one for Code. Switching between them
-/// doesn't stop either one.
+/// A window's agents. Each chat that's open, or still has work, has its own session, so a
+/// reply keeps going while another chat, screen, or side of the sidebar is shown. A reply
+/// ends only when the user stops it, deletes its chat, or closes the window.
 ///
-/// They live here, not in the chat screen, so agents keep working while another screen is
-/// open. It publishes nothing itself, so streaming a reply doesn't redraw the sidebar.
+/// It publishes nothing itself, so streaming a reply doesn't redraw the window.
 final class WindowSessions: ObservableObject {
-    let chat = AgentSession()
-    let code = AgentSession()
+    /// What a session shows: a chat, or a blank page (keyed by its project in Code).
+    struct Key: Hashable {
+        let mode: SidebarMode
+        let itemID: PersistentIdentifier?
+    }
 
-    subscript(mode: SidebarMode) -> AgentSession {
+    let chatStatus = AgentStatus()
+    let codeStatus = AgentStatus()
+    private var sessions: [Key: AgentSession] = [:]
+    /// What each side of the sidebar showed last. Kept even when idle, so switching sides
+    /// comes back to the same session.
+    private var shown: [SidebarMode: Key] = [:]
+    private var isRemovalScheduled = false
+
+    func status(for mode: SidebarMode) -> AgentStatus {
         switch mode {
-        case .chat: return chat
-        case .code: return code
+        case .chat: return chatStatus
+        case .code: return codeStatus
         }
+    }
+
+    /// The session for `item`, made if there isn't one: a chat, a project's blank page, or
+    /// nil for a blank page in Chat.
+    ///
+    /// Called while the window is drawn, so it never stops or drops a session right away
+    /// (that saves the chat, which would redraw it again). Idle ones are dropped just after.
+    func session(for item: Item?, in mode: SidebarMode) -> AgentSession {
+        let key = Key(mode: mode, itemID: item?.persistentModelID)
+        followChatsStartedOnBlankPages()
+
+        if shown[mode] != key {
+            shown[mode] = key
+            scheduleRemovingIdleSessions()
+        }
+
+        if let session = sessions[key] {
+            return session
+        }
+
+        let session = AgentSession(models: sessions.values.first?.viewModel.availableModels)
+        sessions[key] = session
+        status(for: mode).follow(session.viewModel)
+        return session
+    }
+
+    /// The chat that the session last shown on `mode`'s side is in, if any.
+    func shownChatID(in mode: SidebarMode) -> PersistentIdentifier? {
+        shown[mode].flatMap { sessions[$0] }?.viewModel.activeChatID
+    }
+
+    /// Stops and drops the sessions of chats being deleted, so an agent can't keep writing
+    /// to them.
+    func end(chats ids: Set<PersistentIdentifier>, modelContext: ModelContext) {
+        for (key, session) in sessions {
+            let isDeleted = [key.itemID, session.viewModel.activeChatID]
+                .contains { $0.map(ids.contains) == true }
+
+            if isDeleted {
+                session.viewModel.configure(item: nil, modelContext: modelContext)
+                remove(key)
+            }
+        }
+    }
+
+    /// Stops and drops the sessions of chats deleted somewhere else, such as in another
+    /// window. Their agents would otherwise keep working with nothing to show or stop them.
+    func endDeletedChats() {
+        for (key, session) in sessions where session.viewModel.isChatDeleted {
+            session.viewModel.detachFromDeletedChat()
+            remove(key)
+        }
+    }
+
+    /// Passes on the settings that say what agents may do to every session, not only the
+    /// one on screen.
+    func applyPermissions(from settings: AppSettings) {
+        for session in sessions.values {
+            session.viewModel.applyPermissions(from: settings)
+        }
+    }
+
+    /// Sending on a blank page makes a chat. Its session carries on as that chat's.
+    private func followChatsStartedOnBlankPages() {
+        for (key, session) in sessions {
+            guard let chatID = session.viewModel.activeChatID, chatID != key.itemID else {
+                continue
+            }
+
+            let chatKey = Key(mode: key.mode, itemID: chatID)
+
+            guard sessions[chatKey] == nil else {
+                continue
+            }
+
+            sessions[key] = nil
+            sessions[chatKey] = session
+
+            if shown[key.mode] == key {
+                shown[key.mode] = chatKey
+            }
+        }
+    }
+
+    private func scheduleRemovingIdleSessions() {
+        guard !isRemovalScheduled else {
+            return
+        }
+
+        isRemovalScheduled = true
+
+        Task { @MainActor [weak self] in
+            self?.isRemovalScheduled = false
+            self?.removeIdleSessions()
+        }
+    }
+
+    /// Drops sessions nobody is looking at that have nothing left to do. A finished reply's
+    /// session goes the next time another chat is opened.
+    private func removeIdleSessions() {
+        let kept = Set(shown.values)
+
+        for (key, session) in sessions where !kept.contains(key) && !session.hasWork {
+            remove(key)
+        }
+    }
+
+    private func remove(_ key: Key) {
+        guard let session = sessions.removeValue(forKey: key) else {
+            return
+        }
+
+        status(for: key.mode).stopFollowing(session.viewModel)
+    }
+}
+
+/// Watches the settings that say what agents may do, and passes changes on to every session
+/// in the window. Its own view, so the rest of the window isn't redrawn for other settings.
+private struct PermissionSettingsObserver: View {
+    @EnvironmentObject private var appSettings: AppSettings
+    let sessions: WindowSessions
+
+    private var permissions: [String] {
+        [
+            "\(appSettings.allowTerminalCommands)",
+            "\(appSettings.allowWebAccess)",
+            "\(appSettings.requireTerminalConfirmation)",
+            "\(appSettings.allowParallelAgents)"
+        ] + appSettings.commandAllowlist
+    }
+
+    var body: some View {
+        Color.clear
+            .onChange(of: permissions) { sessions.applyPermissions(from: appSettings) }
+            .accessibilityHidden(true)
     }
 }
 
@@ -50,6 +205,8 @@ struct ChatView: View {
     @Environment(\.modelContext) private var modelContext
     @StateObject private var windowCommands = WindowCommandCenter()
     @StateObject private var sessions = WindowSessions()
+    /// The window's terminals, which keep running while their panel is hidden.
+    @StateObject private var terminals = TerminalSessions()
     @Query(sort: \Item.timestamp, order: .reverse) private var items: [Item]
     @Query private var folders: [ChatFolder]
     @State private var navigation = SidebarNavigation()
@@ -62,6 +219,11 @@ struct ChatView: View {
     @State private var fullyShown: Set<String> = []
     @State private var isPickingProject = false
     @State private var isSearchPresented = false
+    @State private var isSettingsPresented = false
+    /// A picture opened from the chat or the message box.
+    @State private var viewedImage: ViewedImage?
+    @State private var columnVisibility = NavigationSplitViewVisibility.all
+    @AppStorage(SettingsPane.storageKey, store: AppEnvironment.defaults) private var settingsPane = SettingsPane.appearance
     @State private var itemToDelete: Item?
     @State private var folderToDelete: ChatFolder?
 
@@ -74,13 +236,13 @@ struct ChatView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(
                 items: items,
                 folders: folders,
                 mode: mode,
                 selection: navigation.current.selection,
-                agentStatus: sessions[mode].agentStatus,
+                agentStatus: sessions.status(for: mode),
                 collapsed: collapsed,
                 fullyShown: $fullyShown,
                 currentProject: currentProject,
@@ -99,29 +261,35 @@ struct ChatView: View {
                     rename: rename,
                     delete: confirmDeletion,
                     move: move
-                ),
-                controls: { sidebarControls }
-            )
-            .mayuSplitColumn(minWidth: 220)
-            .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 400)
-        } detail: {
-            if navigation.current.selection == .models {
-                AIModelsView()
-            } else if mode == .code, projects.isEmpty {
-                OpenProjectView { isPickingProject = true }
-            } else {
-                ChatDetailView(
-                    viewModel: sessions[mode].viewModel,
-                    draft: sessions[mode].draft,
-                    item: selectedItem,
-                    projectTitle: currentProject?.title,
-                    placePicker: placePicker,
-                    ensureChat: ensureChat,
-                    openModels: { navigation.open(.models) }
                 )
-                // Each session has its own screen, so nothing from one shows in the other.
-                .id(mode)
+            )
+            // The sidebar button, the history buttons, and the mode switch share
+            // the sidebar's part of the title bar with the window buttons.
+            .toolbar(removing: .sidebarToggle)
+            .toolbar {
+                // A hidden sidebar's items would go to the overflow menu.
+                if columnVisibility != .detailOnly {
+                    ToolbarItem(placement: .automatic) {
+                        titleBarControls
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
             }
+            // Wide enough for those controls. Otherwise macOS moves them into the overflow
+            // menu at the other end of the window.
+            .mayuSplitColumn(minWidth: 280)
+            .navigationSplitViewColumnWidth(min: 280, ideal: 290, max: 400)
+        } detail: {
+            detail
+                // With the sidebar hidden, they move to the start of the title bar.
+                .toolbar {
+                    if columnVisibility == .detailOnly {
+                        ToolbarItem(placement: .navigation) {
+                            titleBarControls
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+                }
         }
         .frame(minWidth: 860, minHeight: 560)
         .overlay {
@@ -129,12 +297,41 @@ struct ChatView: View {
                 SearchPaletteOverlay(
                     items: items,
                     isPresented: $isSearchPresented,
-                    selectItem: open
+                    selectItem: open,
+                    findInChat: windowCommands.find
                 )
                 .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: isSearchPresented)
+        .animation(.mayuQuick, value: isSearchPresented)
+        .overlay {
+            if isSettingsPresented {
+                SettingsOverlay(
+                    pane: $settingsPane,
+                    isPresented: $isSettingsPresented,
+                    chatCount: items.count { !$0.isProject },
+                    deleteAllChats: deleteAllChats
+                )
+                    .transition(.opacity)
+            }
+        }
+        .animation(.mayuSmooth, value: isSettingsPresented)
+        .overlay {
+            if let viewedImage {
+                ImageViewerOverlay(item: viewedImage) { self.viewedImage = nil }
+                    .transition(.opacity)
+            }
+        }
+        .animation(.mayuSmooth, value: viewedImage?.id)
+        .environment(\.showImage, ShowImageAction { viewedImage = $0 })
+        .environment(\.showSettings, ShowSettingsAction { pane in
+            if let pane {
+                settingsPane = pane
+            }
+
+            isSearchPresented = false
+            isSettingsPresented = true
+        })
         .environmentObject(windowCommands)
         .background { WindowCommandRegistrar(center: windowCommands) }
         .onReceive(windowCommands.commands, perform: handle)
@@ -144,6 +341,10 @@ struct ChatView: View {
             }
         }
         .onChange(of: mode) { savedMode = mode }
+        // A chat may have been deleted in another window.
+        .onChange(of: items.count) { sessions.endDeletedChats() }
+        .background { PermissionSettingsObserver(sessions: sessions) }
+        .environmentObject(terminals)
         .onChange(of: currentProject?.projectPath) { _, path in
             if mode == .code, let path {
                 lastProjectPath = path
@@ -184,8 +385,40 @@ struct ChatView: View {
         }
     }
 
-    private var sidebarControls: some View {
-        HStack(spacing: 8) {
+    @ViewBuilder
+    private var detail: some View {
+        if navigation.current.selection == .models {
+            AIModelsView()
+        } else if mode == .code, projects.isEmpty {
+            OpenProjectView { isPickingProject = true }
+        } else {
+            let session = sessions.session(for: selectedItem, in: mode)
+
+            ChatDetailView(
+                viewModel: session.viewModel,
+                draft: session.draft,
+                item: selectedItem,
+                projectTitle: currentProject?.title,
+                placePicker: placePicker,
+                ensureChat: ensureChat,
+                openModels: { navigation.open(.models) }
+            )
+            // Each side has its own screen, so nothing from one shows in the other. Chats
+            // on the same side share it, so a project's panel stays open between them.
+            .id(mode)
+        }
+    }
+
+    /// The sidebar button, back and forward, and the Chat and Code switch, in one group so
+    /// macOS keeps them together beside the window buttons.
+    private var titleBarControls: some View {
+        HStack(spacing: 2) {
+            IconButton(
+                columnVisibility == .detailOnly ? "Show Sidebar (⌃⌘S)" : "Hide Sidebar (⌃⌘S)",
+                systemImage: "sidebar.left",
+                action: toggleSidebar
+            )
+
             SidebarHistoryButtons(
                 canGoBack: navigation.canGoBack(where: isAvailable),
                 canGoForward: navigation.canGoForward(where: isAvailable),
@@ -193,26 +426,38 @@ struct ChatView: View {
                 goForward: { navigation.goForward(where: isAvailable) }
             )
 
-            Spacer(minLength: 0)
-
             SidebarModeSwitch(
                 mode: mode,
-                chatStatus: sessions.chat.agentStatus,
-                codeStatus: sessions.code.agentStatus,
+                chatStatus: sessions.chatStatus,
+                codeStatus: sessions.codeStatus,
                 select: switchMode
             )
+            .padding(.leading, 8)
         }
-        // Lines the arrow up with the icons below it.
-        .padding(.leading, 5)
+    }
+
+    private func toggleSidebar() {
+        withAnimation(.mayuSmooth) {
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        }
     }
 
     private func handle(_ command: WindowCommand) {
+        // Settings covers the window, so anything else a shortcut does would happen unseen
+        // behind it. It closes first.
+        if isSettingsPresented, command != .showSettings, command != .stop {
+            isSettingsPresented = false
+        }
+
         switch command {
         case .newChat:
             isSearchPresented = false
             startNewChat()
         case .search:
             isSearchPresented.toggle()
+        case .showSettings:
+            isSearchPresented = false
+            isSettingsPresented = true
         case .showChat:
             isSearchPresented = false
             switchMode(to: .chat)
@@ -223,7 +468,7 @@ struct ChatView: View {
             navigation.goBack(where: isAvailable)
         case .goForward:
             navigation.goForward(where: isAvailable)
-        case .focusComposer, .toggleChanges, .toggleFiles:
+        case .focusComposer, .toggleChanges, .toggleFiles, .toggleDetails, .toggleTerminal:
             // These happen in the chat, so show it first.
             if navigation.current.selection == .models {
                 windowCommands.saveForNextChat(command)
@@ -233,7 +478,8 @@ struct ChatView: View {
             openChat(offsetBy: -1)
         case .nextChat:
             openChat(offsetBy: 1)
-        case .stop:
+        case .stop, .find, .copyLastReply:
+            // The chat on screen handles these.
             break
         }
     }
@@ -285,9 +531,9 @@ struct ChatView: View {
             ?? projects.first
     }
 
-    /// What this mode's session is working on, which may not be on screen.
+    /// The chat this side showed last, which may not be on screen.
     private var sessionSelection: SidebarSelection {
-        let item = sessions[mode].viewModel.activeChatID.flatMap { id in
+        let item = sessions.shownChatID(in: mode).flatMap { id in
             items.first { $0.persistentModelID == id }
         }
 
@@ -470,7 +716,7 @@ struct ChatView: View {
     }
 
     private func togglePin(_ chat: Item) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             chat.isPinned.toggle()
         }
 
@@ -501,7 +747,7 @@ struct ChatView: View {
             return
         }
 
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             chat.folder = folder
 
             // Pinned chats aren't listed in their folder, so it would look as if nothing
@@ -526,7 +772,7 @@ struct ChatView: View {
     }
 
     private func togglePin(_ folder: ChatFolder) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             folder.isPinned.toggle()
             collapsed.wrappedValue.remove((folder.isPinned ? SidebarSection.pinned : .folders).key)
         }
@@ -561,7 +807,7 @@ struct ChatView: View {
             navigation.replaceCurrent(with: .newChat(projectPath: nil))
         }
 
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             collapsed.wrappedValue.remove(folder.sidebarKey)
             modelContext.delete(folder)
             saveContext()
@@ -600,12 +846,12 @@ struct ChatView: View {
         let deleted = [item] + (item.isProject ? chats(in: item) : [])
         let deletedIDs = Set(deleted.map(\.persistentModelID))
 
-        // Stop first, so the agent can't keep writing to a chat that's being deleted. It
-        // may not be the mode that's open.
-        for session in [sessions.chat, sessions.code] {
-            if let activeID = session.viewModel.activeChatID, deletedIDs.contains(activeID) {
-                session.viewModel.configure(item: nil, modelContext: modelContext)
-            }
+        // Stop first, so no agent can keep writing to a chat that's being deleted. It may be
+        // working in the background, or on the other side of the sidebar.
+        sessions.end(chats: deletedIDs, modelContext: modelContext)
+
+        if item.isProject, let path = item.projectPath {
+            terminals.end(projectPath: path)
         }
 
         if navigation.current.selection != .models,
@@ -616,6 +862,22 @@ struct ChatView: View {
         }
 
         deleted.forEach(modelContext.delete)
+        saveContext()
+    }
+
+    /// From Settings › Privacy. Projects, folders, and files stay.
+    private func deleteAllChats() {
+        let chats = items.filter { !$0.isProject }
+        let ids = Set(chats.map(\.persistentModelID))
+
+        // Stop first, so no agent can keep writing to a chat that's being deleted.
+        sessions.end(chats: ids, modelContext: modelContext)
+
+        if case .chat = navigation.current.selection {
+            navigation.replaceCurrent(with: .newChat(projectPath: currentProject?.projectPath))
+        }
+
+        chats.forEach(modelContext.delete)
         saveContext()
     }
 

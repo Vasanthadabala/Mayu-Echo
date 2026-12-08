@@ -1,0 +1,1170 @@
+import AppKit
+import Combine
+import SwiftUI
+
+/// How the editor writes code with the chat's model.
+struct CodeAssistant {
+    /// What comes next at the cursor, or "" for nothing.
+    var complete: (CodeAssist.CompletionRequest) async throws -> String
+    /// New code for the request's lines.
+    var edit: (CodeAssist.EditRequest) async throws -> String
+    /// Why it can't use the model now, or nil if it can.
+    var busyReason: String?
+    /// The chat it writes with.
+    var owner: ObjectIdentifier?
+}
+
+/// Unsaved changes to files, kept while the app is open. Choosing another file, closing the
+/// editor, or switching chats never throws them away, and quitting asks about them.
+@MainActor
+final class EditorDrafts: ObservableObject {
+    static let shared = EditorDrafts()
+
+    struct Draft: Equatable {
+        /// What's in the editor.
+        var text: String
+        /// What was on disk when it was last opened or saved, to tell if the file changed since.
+        var base: String
+        /// The project folder's bookmark, for saving from outside the editor.
+        var bookmarkData: Data?
+    }
+
+    @Published private(set) var drafts: [String: Draft] = [:]
+
+    func draft(for path: String) -> Draft? {
+        drafts[path]
+    }
+
+    func set(_ draft: Draft?, for path: String) {
+        if drafts[path] != draft {
+            drafts[path] = draft
+        }
+    }
+
+    /// Saves every draft. Returns the paths that couldn't be saved.
+    @discardableResult
+    func saveAll() -> [String] {
+        var failed: [String] = []
+
+        for (path, draft) in drafts {
+            if CodeEditorController.write(draft.text, toPath: path, bookmarkData: draft.bookmarkData) == nil {
+                drafts[path] = nil
+            } else {
+                failed.append(path)
+            }
+        }
+
+        return failed
+    }
+
+    func discardAll() {
+        drafts = [:]
+    }
+}
+
+/// A file being edited in Files: its text view, saving, and writing code with the model.
+@MainActor
+final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate {
+    enum Content: Equatable {
+        case none
+        case loading
+        case editing
+        case unavailable
+    }
+
+    enum InlineEdit: Equatable {
+        case idle
+        /// The user is describing what to do with the marked lines.
+        case prompting
+        case generating
+        case reviewing(added: Int, removed: Int)
+    }
+
+    @Published private(set) var content: Content = .none
+    @Published private(set) var isDirty = false
+    /// Files with enormous lines, like minified ones, are shown cut short, so they can't be
+    /// edited.
+    @Published private(set) var isReadOnly = false
+    /// The file changed on disk while it had unsaved changes here.
+    @Published private(set) var changedOnDisk = false
+    @Published private(set) var inlineEdit: InlineEdit = .idle
+    /// What the user wants done to the marked lines (⌘K).
+    @Published var instruction = ""
+    @Published private(set) var inlineEditError: String?
+    /// Whether ⌘K writes new lines rather than changing some.
+    @Published private(set) var isInsertingCode = false
+    @Published private(set) var cursor = (line: 1, column: 1)
+    @Published private(set) var saveError: String?
+    /// Saving found the file changed on disk since it was opened.
+    @Published var isConfirmingOverwrite = false
+    /// Changes each time ⌘K wants the instruction field focused.
+    @Published private(set) var instructionFocusRequest = 0
+
+    var assistant: CodeAssistant?
+    var suggestsCode = true
+
+    private(set) var path: String?
+    private var projectPath = ""
+    private var bookmarkData: Data?
+    /// What's on disk, as last read or written.
+    private(set) var savedText = ""
+    private var savedModificationDate: Date?
+    private var lineEnding = "\n"
+    private var indentUnit = "    "
+    private var language = ""
+
+    let scrollView: NSScrollView
+    let textView: CodeTextView
+
+    /// Gray text after the cursor, until it's accepted with Tab or anything else is pressed.
+    private var suggestion: (range: NSRange, text: String)?
+    /// What's left of a suggestion the user is typing out letter by letter.
+    private var carryOver: String?
+    private var suggestionTask: Task<Void, Never>?
+    /// Where the suggestion being written is for.
+    private var suggestionLocation: Int?
+
+    /// The lines ⌘K works on, and whether they're new lines to write.
+    private var editTarget: NSRange?
+    private var review: Review?
+    private var editTask: Task<Void, Never>?
+
+    private struct Review {
+        let target: NSRange
+        let original: String
+        let replacement: String
+        /// The original and new lines, shown together.
+        let shown: NSRange
+    }
+
+    /// Each file's own undo steps, apart from the rest of the window's, like the message box's.
+    private let undoSteps = UndoManager()
+
+    /// Changes to the text that the user didn't make, like showing a suggestion.
+    private var isAdjusting = false
+    private var editVersion = 0
+    private var highlightWork: DispatchWorkItem?
+
+    nonisolated static let maximumBytes = 2_000_000
+    /// A line longer than this makes the file read-only, shown cut short.
+    nonisolated static let maximumLineLength = 3_000
+    static let suggestionDelay: Duration = .milliseconds(450)
+
+    private static let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    private static let boldFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
+    private static let italicFont = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+
+    override init() {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        layoutManager.allowsNonContiguousLayout = true
+        storage.addLayoutManager(layoutManager)
+
+        let container = NSTextContainer(size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        layoutManager.addTextContainer(container)
+
+        textView = CodeTextView(frame: .zero, textContainer: container)
+        scrollView = NSScrollView()
+
+        super.init()
+
+        textView.controller = self
+        textView.delegate = self
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.drawsBackground = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.smartInsertDeleteEnabled = false
+        textView.textContainerInset = NSSize(width: 6, height: 10)
+        textView.isHorizontallyResizable = true
+        textView.isVerticallyResizable = true
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width, .height]
+        textView.insertionPointColor = .labelColor
+        textView.typingAttributes = Self.baseAttributes
+        textView.setAccessibilityLabel("File contents")
+
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = textView
+    }
+
+    private static let baseAttributes: [NSAttributedString.Key: Any] = {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        paragraph.defaultTabInterval = 4 * ("0" as NSString).size(withAttributes: [.font: font]).width
+        paragraph.tabStops = []
+
+        return [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph]
+    }()
+
+    private static var ghostAttributes: [NSAttributedString.Key: Any] {
+        var attributes = baseAttributes
+        attributes[.foregroundColor] = NSColor(Color.mayuTertiary)
+        return attributes
+    }
+
+    // MARK: - Opening and saving
+
+    /// Shows a file, with any unsaved changes it had.
+    func open(path: String, projectPath: String, bookmarkData: Data?) async {
+        guard path != self.path else {
+            return
+        }
+
+        storeDraft()
+        resetEditing()
+
+        self.path = path
+        self.projectPath = projectPath
+        self.bookmarkData = bookmarkData
+        language = (path as NSString).pathExtension
+        content = .loading
+
+        let loaded = await Task.detached(priority: .userInitiated) {
+            Self.read(path: path, bookmarkData: bookmarkData)
+        }.value
+
+        // Another file may have been chosen meanwhile.
+        guard self.path == path else {
+            return
+        }
+
+        guard let loaded else {
+            setText("")
+            content = .unavailable
+            return
+        }
+
+        savedText = loaded.text
+        savedModificationDate = loaded.modified
+        lineEnding = loaded.text.contains("\r\n") ? "\r\n" : "\n"
+        indentUnit = CodeAssist.indentUnit(in: loaded.text)
+        isReadOnly = Self.hasLongLines(loaded.text)
+
+        if isReadOnly {
+            setText(Self.clippingLongLines(loaded.text))
+        } else if let draft = EditorDrafts.shared.draft(for: path) {
+            setText(draft.text)
+            changedOnDisk = draft.base != loaded.text
+        } else {
+            setText(loaded.text)
+        }
+
+        textView.isEditable = !isReadOnly
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        updateDirty()
+        updateCursor()
+        content = .editing
+    }
+
+    func close() {
+        storeDraft()
+        resetEditing()
+        path = nil
+        setText("")
+        content = .none
+    }
+
+    /// The text as the user sees it, without a suggestion or an edit being reviewed.
+    var text: String {
+        let shown = textView.string as NSString
+
+        if let suggestion, NSMaxRange(suggestion.range) <= shown.length {
+            return shown.replacingCharacters(in: suggestion.range, with: "")
+        }
+
+        if let review, NSMaxRange(review.shown) <= shown.length {
+            return shown.replacingCharacters(in: review.shown, with: review.original)
+        }
+
+        return shown as String
+    }
+
+    /// Writes the file. If it changed on disk since it was opened, asks first, unless
+    /// `overwriting`.
+    func save(overwriting: Bool = false) {
+        guard let path, content == .editing, !isReadOnly, review == nil, isDirty else {
+            return
+        }
+
+        dismissSuggestion()
+        saveError = nil
+
+        let disk = Self.read(path: path, bookmarkData: bookmarkData)
+
+        if !overwriting, let disk, disk.text != savedText {
+            isConfirmingOverwrite = true
+            return
+        }
+
+        let text = text
+
+        if let error = Self.write(text, toPath: path, bookmarkData: bookmarkData) {
+            saveError = error
+            return
+        }
+
+        savedText = text
+        savedModificationDate = Self.modificationDate(of: path, bookmarkData: bookmarkData)
+        changedOnDisk = false
+        updateDirty()
+        EditorDrafts.shared.set(nil, for: path)
+    }
+
+    /// Throws away the unsaved changes and shows what's on disk.
+    func revert() {
+        guard let path else {
+            return
+        }
+
+        resetEditing()
+
+        guard let disk = Self.read(path: path, bookmarkData: bookmarkData) else {
+            return
+        }
+
+        replaceText(with: disk.text, keepingPosition: true)
+        savedText = disk.text
+        savedModificationDate = disk.modified
+        changedOnDisk = false
+        EditorDrafts.shared.set(nil, for: path)
+        updateDirty()
+    }
+
+    /// Looks for a change on disk, such as the agent editing the file. Without unsaved changes
+    /// here, the editor shows the new version. With them, it says so and keeps them.
+    func checkDisk() async {
+        guard let path, content == .editing else {
+            return
+        }
+
+        let bookmark = bookmarkData
+        let modified = await Task.detached(priority: .utility) {
+            Self.modificationDate(of: path, bookmarkData: bookmark)
+        }.value
+
+        guard self.path == path, modified != savedModificationDate else {
+            return
+        }
+
+        let disk = await Task.detached(priority: .utility) {
+            Self.read(path: path, bookmarkData: bookmark)
+        }.value
+
+        guard self.path == path, let disk else {
+            return
+        }
+
+        savedModificationDate = disk.modified
+
+        guard disk.text != savedText else {
+            return
+        }
+
+        if isDirty || inlineEdit != .idle || isReadOnly {
+            if !isReadOnly {
+                changedOnDisk = true
+            }
+
+            return
+        }
+
+        dismissSuggestion()
+        replaceText(with: disk.text, keepingPosition: true)
+        savedText = disk.text
+        updateDirty()
+    }
+
+    /// Keeps the unsaved changes so they're there when the file is opened again.
+    func storeDraft() {
+        guard let path, !isReadOnly, content == .editing else {
+            return
+        }
+
+        let text = text
+        EditorDrafts.shared.set(
+            text == savedText ? nil : EditorDrafts.Draft(text: text, base: savedText, bookmarkData: bookmarkData),
+            for: path
+        )
+    }
+
+    private func resetEditing() {
+        suggestionTask?.cancel()
+        editTask?.cancel()
+        dismissSuggestion()
+
+        if review != nil {
+            rejectInlineEdit()
+        }
+
+        editTarget = nil
+        textView.lineTints = []
+        inlineEdit = .idle
+        inlineEditError = nil
+        instruction = ""
+        changedOnDisk = false
+        isConfirmingOverwrite = false
+        saveError = nil
+        isReadOnly = false
+    }
+
+    private func setText(_ text: String) {
+        isAdjusting = true
+        textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: Self.baseAttributes))
+        isAdjusting = false
+        undoSteps.removeAllActions()
+        editVersion += 1
+        highlight(force: true)
+    }
+
+    /// Puts in new text, keeping the cursor on about the same line and the view where it was.
+    private func replaceText(with text: String, keepingPosition: Bool) {
+        let selection = textView.selectedRange()
+        let visible = scrollView.contentView.bounds.origin
+
+        setText(text)
+
+        let length = (text as NSString).length
+        textView.setSelectedRange(NSRange(location: min(selection.location, length), length: 0))
+
+        if keepingPosition {
+            scrollView.contentView.scroll(to: visible)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    private func updateDirty() {
+        let isDirty = !isReadOnly && content != .unavailable && text != savedText
+
+        if self.isDirty != isDirty {
+            self.isDirty = isDirty
+        }
+    }
+
+    // MARK: - Reading and writing files
+
+    nonisolated static func read(path: String, bookmarkData: Data?) -> (text: String, modified: Date?)? {
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            guard let data = ProjectFileAccess.boundedData(atPath: path, maxBytes: maximumBytes),
+                  let text = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+
+            let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+            return (text, modified)
+        }
+    }
+
+    nonisolated static func modificationDate(of path: String, bookmarkData: Data?) -> Date? {
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        }
+    }
+
+    /// Writes in place, as the agent does, so it stays inside the project's sandbox access.
+    /// Returns what went wrong, or nil.
+    nonisolated static func write(_ text: String, toPath path: String, bookmarkData: Data?) -> String? {
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            do {
+                try Data(text.utf8).write(to: URL(fileURLWithPath: path), options: [])
+                return nil
+            } catch {
+                return "Couldn’t save: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    nonisolated static func hasLongLines(_ text: String) -> Bool {
+        text.utf8.count > maximumLineLength
+            && text.split(separator: "\n", omittingEmptySubsequences: false).contains { $0.utf8.count > maximumLineLength }
+    }
+
+    nonisolated static func clippingLongLines(_ text: String) -> String {
+        text.components(separatedBy: "\n")
+            .map { $0.count > maximumLineLength ? String($0.prefix(maximumLineLength)) + "…" : $0 }
+            .joined(separator: "\n")
+    }
+
+    // MARK: - Typing
+
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        undoSteps
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard !isAdjusting else {
+            return
+        }
+
+        editVersion += 1
+        updateDirty()
+        highlightSoon()
+
+        // Typing in the file while describing an edit abandons the edit: its lines may have moved.
+        if inlineEdit == .prompting {
+            cancelInlineEdit()
+        }
+
+        if let rest = carryOver {
+            carryOver = nil
+
+            if !rest.isEmpty {
+                showSuggestion(rest, at: textView.selectedRange().location)
+            }
+
+            return
+        }
+
+        suggestSoon()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        guard !isAdjusting else {
+            return
+        }
+
+        updateCursor()
+
+        // Moving the cursor away drops a suggestion for where it was.
+        if let suggestionLocation, textView.selectedRange() != NSRange(location: suggestionLocation, length: 0) {
+            suggestionTask?.cancel()
+            self.suggestionLocation = nil
+        }
+
+        if let suggestion, textView.selectedRange() != NSRange(location: suggestion.range.location, length: 0) {
+            dismissSuggestion()
+        }
+    }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        textView.typingAttributes = Self.baseAttributes
+        return !isReadOnly && review == nil && inlineEdit != .generating
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertTab(_:)):
+            if suggestion != nil {
+                acceptSuggestion()
+            } else {
+                textView.insertText(indentUnit, replacementRange: textView.selectedRange())
+            }
+
+            return true
+
+        case #selector(NSResponder.insertNewline(_:)):
+            insertNewlineKeepingIndentation()
+            return true
+
+        case #selector(NSResponder.cancelOperation(_:)):
+            // Instead of the system's list of word completions.
+            if suggestion != nil {
+                dismissSuggestion()
+            } else if case .reviewing = inlineEdit {
+                rejectInlineEdit()
+            } else if inlineEdit != .idle {
+                cancelInlineEdit()
+            }
+
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    /// A new line starts at the same indentation, one level more after an opening bracket.
+    private func insertNewlineKeepingIndentation() {
+        let selection = textView.selectedRange()
+        let text = textView.string as NSString
+        let lineStart = text.lineRange(for: NSRange(location: selection.location, length: 0)).location
+        let before = text.substring(with: NSRange(location: lineStart, length: selection.location - lineStart))
+        var indentation = String(before.prefix { $0 == " " || $0 == "\t" })
+
+        if let last = before.trimmingCharacters(in: .whitespaces).last, "{[(:".contains(last) {
+            indentation += indentUnit
+        }
+
+        textView.insertText(lineEnding + indentation, replacementRange: selection)
+    }
+
+    private func updateCursor() {
+        let text = textView.string as NSString
+        let location = min(textView.selectedRange().location, text.length)
+        var line = 1
+        var lineStart = 0
+
+        // Line by line up to the cursor. Fast enough for any file the editor opens.
+        while lineStart < location {
+            let end = NSMaxRange(text.lineRange(for: NSRange(location: lineStart, length: 0)))
+
+            guard end <= location, end > lineStart else {
+                break
+            }
+
+            line += 1
+            lineStart = end
+        }
+
+        let cursor = (line: line, column: location - lineStart + 1)
+
+        if self.cursor != cursor {
+            self.cursor = cursor
+        }
+    }
+
+    // MARK: - Keys
+
+    /// Keys typed in the text, before it handles them. True if handled here.
+    func handleKeyDown(_ event: NSEvent) -> Bool {
+        carryOver = nil
+
+        guard let suggestion else {
+            return false
+        }
+
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+        if event.keyCode == 48, modifiers.isEmpty {
+            acceptSuggestion()
+            return true
+        }
+
+        if event.keyCode == 53 {
+            dismissSuggestion()
+            return true
+        }
+
+        // Typing what the suggestion says keeps the rest of it on screen.
+        if modifiers.subtracting(.shift).isEmpty,
+           !textView.hasMarkedText(),
+           let typed = event.characters, typed.count == 1,
+           typed.first?.isNewline == false,
+           suggestion.text.hasPrefix(typed) {
+            carryOver = String(suggestion.text.dropFirst())
+        }
+
+        dismissSuggestion()
+        return false
+    }
+
+    func keyDownFinished() {
+        carryOver = nil
+    }
+
+    /// Shortcuts pressed while typing in the text. True if handled here.
+    func handleKeyEquivalent(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+
+        guard modifiers.contains(.command) || modifiers.contains(.control) else {
+            return false
+        }
+
+        if modifiers == .command {
+            switch key {
+            case "s":
+                save()
+                return true
+            case "k":
+                beginInlineEdit()
+                return true
+            case "f":
+                showFindBar()
+                return true
+            default:
+                break
+            }
+
+            if event.keyCode == 36 || event.keyCode == 76, case .reviewing = inlineEdit {
+                acceptInlineEdit()
+                return true
+            }
+        }
+
+        dismissSuggestion()
+
+        // The edit being reviewed isn't in the text yet, so undo and pasting wait for it.
+        if review != nil, modifiers.contains(.command), ["z", "x", "v"].contains(key) {
+            NSSound.beep()
+            return true
+        }
+
+        return false
+    }
+
+    /// Find and replace in the file.
+    func showFindBar() {
+        let item = NSMenuItem()
+        item.tag = NSTextFinder.Action.showFindInterface.rawValue
+        textView.performFindPanelAction(item)
+    }
+
+    // MARK: - Suggestions
+
+    private func suggestSoon() {
+        suggestionTask?.cancel()
+        suggestionLocation = nil
+
+        guard suggestsCode,
+              let assistant, assistant.busyReason == nil,
+              let path,
+              content == .editing, !isReadOnly,
+              inlineEdit == .idle, suggestion == nil,
+              textView.window?.firstResponder === textView,
+              !textView.hasMarkedText() else {
+            return
+        }
+
+        let selection = textView.selectedRange()
+
+        guard selection.length == 0 else {
+            return
+        }
+
+        let request = CodeAssist.completionRequest(
+            text: textView.string,
+            location: selection.location,
+            path: ProjectFileAccess.relativePath(path, projectRoot: projectPath)
+        )
+
+        guard CodeAssist.shouldSuggest(request) else {
+            return
+        }
+
+        let version = editVersion
+        suggestionLocation = selection.location
+
+        suggestionTask = Task { [weak self] in
+            // Only once typing pauses.
+            try? await Task.sleep(for: Self.suggestionDelay)
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            let suggestion = (try? await assistant.complete(request)) ?? ""
+
+            guard let self, !Task.isCancelled, self.editVersion == version, !suggestion.isEmpty else {
+                return
+            }
+
+            self.suggestionLocation = nil
+            self.showSuggestion(suggestion, at: selection.location)
+        }
+    }
+
+    func showSuggestion(_ text: String, at location: Int) {
+        guard suggestion == nil,
+              review == nil,
+              textView.selectedRange() == NSRange(location: location, length: 0),
+              let storage = textView.textStorage,
+              location <= storage.length else {
+            return
+        }
+
+        let text = lineEnding == "\r\n"
+            ? text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
+            : text
+
+        isAdjusting = true
+        storage.replaceCharacters(
+            in: NSRange(location: location, length: 0),
+            with: NSAttributedString(string: text, attributes: Self.ghostAttributes)
+        )
+        textView.setSelectedRange(NSRange(location: location, length: 0))
+        isAdjusting = false
+
+        suggestion = (NSRange(location: location, length: (text as NSString).length), text)
+    }
+
+    /// Takes the gray text away, leaving the text as the user wrote it.
+    func dismissSuggestion() {
+        guard let suggestion else {
+            return
+        }
+
+        self.suggestion = nil
+
+        guard let storage = textView.textStorage, NSMaxRange(suggestion.range) <= storage.length else {
+            return
+        }
+
+        isAdjusting = true
+        storage.deleteCharacters(in: suggestion.range)
+        textView.setSelectedRange(NSRange(location: suggestion.range.location, length: 0))
+        isAdjusting = false
+    }
+
+    /// Types the suggestion, so it can be undone like typing.
+    func acceptSuggestion() {
+        guard let suggestion else {
+            return
+        }
+
+        dismissSuggestion()
+        textView.insertText(suggestion.text, replacementRange: textView.selectedRange())
+    }
+
+    // MARK: - Edits (⌘K)
+
+    /// Marks the selected lines, or the cursor's place, and asks what to do with them.
+    func beginInlineEdit() {
+        guard content == .editing, !isReadOnly, review == nil, inlineEdit != .generating else {
+            return
+        }
+
+        suggestionTask?.cancel()
+        dismissSuggestion()
+
+        let text = textView.string as NSString
+        let selection = textView.selectedRange()
+        let target: NSRange
+        let isInserting: Bool
+
+        if selection.length > 0 {
+            // Whole lines. A selection ending at the start of a line doesn't take that line.
+            var lines = selection
+            if lines.length > 1, text.character(at: NSMaxRange(lines) - 1) == 10 {
+                lines.length -= 1
+            }
+
+            target = text.lineRange(for: lines)
+            isInserting = false
+        } else {
+            let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
+            let isBlank = text.substring(with: line).allSatisfy(\.isWhitespace)
+
+            // New code goes on a blank line, or after the cursor's line.
+            target = isBlank ? line : NSRange(location: NSMaxRange(line), length: 0)
+            isInserting = true
+        }
+
+        editTarget = target
+        isInsertingCode = isInserting
+        textView.lineTints = target.length > 0 ? [.init(range: target, kind: .target)] : []
+        inlineEditError = nil
+        inlineEdit = .prompting
+        instructionFocusRequest += 1
+    }
+
+    func submitInlineEdit() {
+        let instruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard inlineEdit == .prompting, !instruction.isEmpty, let target = editTarget, let path else {
+            return
+        }
+
+        guard let assistant else {
+            inlineEditError = "Choose a model for this chat first."
+            return
+        }
+
+        if let reason = assistant.busyReason {
+            inlineEditError = reason
+            return
+        }
+
+        let text = textView.string as NSString
+        let request = CodeAssist.EditRequest(
+            path: ProjectFileAccess.relativePath(path, projectRoot: projectPath),
+            before: text.substring(to: target.location),
+            selection: isInsertingCode ? "" : text.substring(with: target),
+            after: text.substring(from: NSMaxRange(target)),
+            instruction: instruction,
+            indentation: indentation(for: target)
+        )
+
+        inlineEditError = nil
+        inlineEdit = .generating
+        let version = editVersion
+
+        editTask = Task { [weak self] in
+            do {
+                let code = try await assistant.edit(request)
+
+                guard let self, !Task.isCancelled, self.inlineEdit == .generating else {
+                    return
+                }
+
+                guard self.editVersion == version else {
+                    self.inlineEditError = "The file changed while the edit was being written. Try again."
+                    self.inlineEdit = .prompting
+                    return
+                }
+
+                self.showReview(of: code, for: target)
+            } catch {
+                guard let self, !Task.isCancelled, self.inlineEdit == .generating else {
+                    return
+                }
+
+                self.inlineEditError = error.localizedDescription
+                self.inlineEdit = .prompting
+            }
+        }
+    }
+
+    /// The indentation new lines should have, going by the lines around them.
+    private func indentation(for target: NSRange) -> String {
+        let text = textView.string as NSString
+
+        if !isInsertingCode {
+            return CodeAssist.indentation(of: text.substring(with: target))
+        }
+
+        // A blank line's own indentation, if it has some.
+        if target.length > 0 {
+            let line = text.substring(with: target).trimmingCharacters(in: .newlines)
+
+            if !line.isEmpty {
+                return line
+            }
+        }
+
+        // Otherwise that of the line before, one level more after an opening bracket.
+        guard target.location > 0 else {
+            return ""
+        }
+
+        let previous = text.substring(with: text.lineRange(for: NSRange(location: target.location - 1, length: 0)))
+        var indentation = CodeAssist.indentation(of: previous)
+
+        if let last = previous.trimmingCharacters(in: .whitespacesAndNewlines).last, "{[(:".contains(last) {
+            indentation += indentUnit
+        }
+
+        return indentation
+    }
+
+    /// Shows the old and new lines together, tinted, in place of the old ones.
+    private func showReview(of code: String, for target: NSRange) {
+        guard let storage = textView.textStorage, NSMaxRange(target) <= storage.length else {
+            return
+        }
+
+        let original = (textView.string as NSString).substring(with: target)
+        var replacement = code
+
+        // At the end of a file that doesn't end with a line break, new lines need one first.
+        if isInsertingCode, target.length == 0, target.location == storage.length, target.location > 0,
+           !CodeAssist.endsWithLineBreak(textView.string) {
+            // A line break is one character, "\r\n" included.
+            replacement = lineEnding + String(CodeAssist.endsWithLineBreak(replacement) ? replacement.dropLast() : replacement[...])
+        }
+
+        guard replacement != original else {
+            inlineEditError = "The model didn’t change anything."
+            inlineEdit = .prompting
+            return
+        }
+
+        let lines = LineDiff.lines(from: original, to: replacement, context: 1_000_000)
+        var shown = ""
+        var tints: [CodeTextView.LineTint] = []
+        var counts = (added: 0, removed: 0)
+
+        for line in lines {
+            let kind: CodeTextView.LineTint.Kind?
+
+            switch line.kind {
+            case .added:
+                kind = .added
+                counts.added += 1
+            case .removed:
+                kind = .removed
+                counts.removed += 1
+            case .context:
+                kind = nil
+            default:
+                continue
+            }
+
+            let start = (shown as NSString).length + target.location
+            shown += line.content + lineEnding
+
+            if let kind {
+                tints.append(.init(range: NSRange(location: start, length: (line.content + lineEnding as NSString).length), kind: kind))
+            }
+        }
+
+        if !CodeAssist.endsWithLineBreak(original), !CodeAssist.endsWithLineBreak(replacement), shown.hasSuffix(lineEnding) {
+            shown = String(shown.dropLast())
+        }
+
+        isAdjusting = true
+        storage.replaceCharacters(in: target, with: NSAttributedString(string: shown, attributes: Self.baseAttributes))
+
+        // Lines being taken out are dimmed.
+        for tint in tints where tint.kind == .removed {
+            let range = NSIntersectionRange(tint.range, NSRange(location: 0, length: storage.length))
+            storage.addAttribute(.foregroundColor, value: NSColor(Color.mayuTertiary), range: range)
+        }
+
+        let shownRange = NSRange(location: target.location, length: (shown as NSString).length)
+        textView.setSelectedRange(NSRange(location: target.location, length: 0))
+        isAdjusting = false
+
+        review = Review(target: target, original: original, replacement: replacement, shown: shownRange)
+        textView.lineTints = tints
+        textView.scrollRangeToVisible(shownRange)
+        textView.window?.makeFirstResponder(textView)
+        inlineEdit = .reviewing(added: counts.added, removed: counts.removed)
+    }
+
+    /// Puts the new lines in, as one step that can be undone.
+    func acceptInlineEdit() {
+        guard let review, let storage = textView.textStorage else {
+            return
+        }
+
+        restoreOriginal(of: review)
+
+        if textView.shouldChangeText(in: review.target, replacementString: review.replacement) {
+            storage.replaceCharacters(
+                in: review.target,
+                with: NSAttributedString(string: review.replacement, attributes: Self.baseAttributes)
+            )
+            textView.didChangeText()
+            textView.undoManager?.setActionName("Edit with AI")
+        }
+
+        textView.setSelectedRange(NSRange(location: review.target.location, length: (review.replacement as NSString).length))
+        textView.scrollRangeToVisible(textView.selectedRange())
+        finishInlineEdit()
+    }
+
+    /// Leaves the lines as they were.
+    func rejectInlineEdit() {
+        guard let review else {
+            return
+        }
+
+        restoreOriginal(of: review)
+        textView.setSelectedRange(review.target)
+        finishInlineEdit()
+    }
+
+    /// Stops writing an edit, or stops asking for one.
+    func cancelInlineEdit() {
+        if case .reviewing = inlineEdit {
+            rejectInlineEdit()
+            return
+        }
+
+        editTask?.cancel()
+        editTask = nil
+        finishInlineEdit()
+    }
+
+    /// Stops the edit being written, so the instruction can be changed.
+    func stopGenerating() {
+        guard inlineEdit == .generating else {
+            return
+        }
+
+        editTask?.cancel()
+        editTask = nil
+        inlineEdit = .prompting
+        instructionFocusRequest += 1
+    }
+
+    private func restoreOriginal(of review: Review) {
+        isAdjusting = true
+        textView.textStorage?.replaceCharacters(
+            in: review.shown,
+            with: NSAttributedString(string: review.original, attributes: Self.baseAttributes)
+        )
+        isAdjusting = false
+        self.review = nil
+    }
+
+    private func finishInlineEdit() {
+        editTarget = nil
+        textView.lineTints = []
+        inlineEdit = .idle
+        inlineEditError = nil
+        instruction = ""
+        isInsertingCode = false
+        highlight(force: true)
+        textView.window?.makeFirstResponder(textView)
+    }
+
+    // MARK: - Highlighting
+
+    private func highlightSoon() {
+        highlightWork?.cancel()
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.highlight()
+            self?.storeDraft()
+        }
+
+        highlightWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    /// Styles keywords, strings and comments, as code in the chat is styled. Text that isn't
+    /// styled, being too long or in a language it doesn't know, is only reset when `force`d.
+    private func highlight(force: Bool = false) {
+        guard review == nil, let storage = textView.textStorage, !textView.hasMarkedText() else {
+            return
+        }
+
+        let whole = NSRange(location: 0, length: storage.length)
+        let tokens = SyntaxHighlighter.tokens(in: storage.string, language: language)
+
+        guard force || tokens.count > 1 || tokens.first?.kind != .plain else {
+            return
+        }
+        let secondary = NSColor(Color.mayuSecondary)
+        let tertiary = NSColor(Color.mayuTertiary)
+
+        storage.beginEditing()
+        storage.setAttributes(Self.baseAttributes, range: whole)
+
+        if tokens.count > 1 || tokens.first?.kind != .plain {
+            var location = 0
+
+            for token in tokens {
+                let length = (token.text as NSString).length
+                let range = NSRange(location: location, length: length)
+                location += length
+
+                switch token.kind {
+                case .plain:
+                    break
+                case .keyword:
+                    storage.addAttribute(.font, value: Self.boldFont, range: range)
+                case .string:
+                    storage.addAttribute(.foregroundColor, value: secondary, range: range)
+                case .comment:
+                    storage.addAttributes([.foregroundColor: tertiary, .font: Self.italicFont], range: range)
+                }
+            }
+        }
+
+        if let suggestion, NSMaxRange(suggestion.range) <= storage.length {
+            storage.setAttributes(Self.ghostAttributes, range: suggestion.range)
+        }
+
+        storage.endEditing()
+        textView.typingAttributes = Self.baseAttributes
+    }
+}

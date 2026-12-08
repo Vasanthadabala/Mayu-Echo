@@ -36,6 +36,14 @@ nonisolated enum ReasoningText {
         return Parts(reasoning: nil, answer: text)
     }
 
+    /// The thinking tag a prompt ends with, if any. Some chat templates (Qwen3.5 and later)
+    /// open the thinking block in the prompt, so the model's reply starts inside it and only
+    /// closes it.
+    static func openTag(endingPrompt promptEnd: String) -> String? {
+        let trimmed = promptEnd.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tags.first { trimmed.hasSuffix($0.0) }?.0
+    }
+
     private static func clean(_ text: Substring) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed

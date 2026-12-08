@@ -453,6 +453,6 @@ struct SidebarTests {
         #expect(status.activity(for: other) == nil)
 
         viewModel.cancel()
-        #expect(status.busyChat == nil)
+        #expect(status.busyChats.isEmpty)
     }
 }

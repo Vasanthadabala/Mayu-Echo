@@ -4,8 +4,6 @@ import SwiftUI
 /// It's hidden when there's nothing to show.
 struct StatusTray: View {
     @ObservedObject var viewModel: ChatSessionViewModel
-    let changes: ProjectChangesSnapshot
-    let reviewChanges: () -> Void
     let editQueuedPrompt: (QueuedPrompt) -> Void
 
     /// Lines the tray's bottom edge up with the straight part of the message box's top edge.
@@ -35,8 +33,22 @@ struct StatusTray: View {
                 // Tucks the bottom line under the message box's own outline.
                 .padding(.bottom, -1)
                 .padding(.horizontal, Self.inset)
+                .transition(.opacity)
             }
         }
+        .animation(.mayuSmooth, value: shownRows)
+    }
+
+    /// Which rows are showing, so they ease in and out instead of jumping.
+    private var shownRows: [Int] {
+        [
+            viewModel.turnError == nil ? 0 : 1,
+            viewModel.notice == nil ? 0 : 1,
+            viewModel.isCompacting ? 1 : 0,
+            viewModel.liveCommand == nil ? 0 : 1,
+            viewModel.canBuildPlan ? 1 : 0,
+            viewModel.queuedPrompts.count
+        ]
     }
 
     @ViewBuilder
@@ -66,10 +78,7 @@ struct StatusTray: View {
             LiveCommandRow(command: command, stop: viewModel.cancel)
         }
 
-        // Once everything is done, the list goes away.
-        if viewModel.todos.contains(where: { $0.status != .completed }) {
-            TodoRow(todos: viewModel.todos, isGenerating: viewModel.isGenerating)
-        }
+        // The agent's task list is in the conversation, above what it's doing now.
 
         if viewModel.canBuildPlan {
             TrayRow {
@@ -95,18 +104,7 @@ struct StatusTray: View {
             )
         }
 
-        if changes.hasChanges {
-            TrayRow {
-                Image(systemName: "plus.forwardslash.minus")
-                    .foregroundStyle(Color.mayuSecondary)
-                    .frame(width: 16)
-                Text(changes.fileCountDescription)
-                ChangeCounts(additions: changes.additions, deletions: changes.deletions)
-                Spacer(minLength: 8)
-                Button("Review", action: reviewChanges)
-                    .buttonStyle(.mayuQuiet)
-            }
-        }
+        // Changes are in the Details panel and the Changes tab, not here.
     }
 }
 
@@ -150,89 +148,6 @@ private struct TrayMessage<Actions: View>: View {
     }
 }
 
-/// The agent's task list. Collapsed, it shows progress and the current step.
-private struct TodoRow: View {
-    let todos: [AgentTodo]
-    let isGenerating: Bool
-    @State private var isExpanded = false
-
-    private var completedCount: Int {
-        todos.count { $0.status == .completed }
-    }
-
-    private var currentStep: String {
-        (todos.first { $0.status == .inProgress } ?? todos.first { $0.status == .pending })?.content ?? ""
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                TrayRow {
-                    ProgressRing(progress: Double(completedCount) / Double(max(todos.count, 1)))
-                        .frame(width: 14, height: 14)
-                        .frame(width: 16)
-
-                    Text(isExpanded ? "Tasks" : currentStep)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 8)
-
-                    Text("\(completedCount) of \(todos.count)")
-                        .foregroundStyle(Color.mayuSecondary)
-                        .monospacedDigit()
-
-                    DisclosureChevron(isExpanded: isExpanded)
-                        .frame(width: 24)
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Tasks, \(completedCount) of \(todos.count) done. Now: \(currentStep)")
-
-            if isExpanded {
-                FittingScrollView(maxHeight: 200) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ForEach(todos) { todo in
-                            row(todo)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
-                }
-            }
-        }
-    }
-
-    private func row(_ todo: AgentTodo) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol(for: todo.status))
-                .font(.system(size: 12))
-                .foregroundStyle(todo.status == .inProgress ? Color.primary : Color.mayuSecondary)
-                .symbolEffect(.pulse, isActive: todo.status == .inProgress && isGenerating)
-                .frame(width: 16)
-
-            Text(todo.content)
-                .font(.system(size: 13, weight: todo.status == .inProgress ? .medium : .regular))
-                .foregroundStyle(todo.status == .completed ? Color.mayuSecondary : Color.primary)
-                .strikethrough(todo.status == .completed)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func symbol(for status: AgentTodo.Status) -> String {
-        switch status {
-        case .completed: return "checkmark.circle.fill"
-        case .inProgress: return "circle.dotted.circle"
-        case .pending: return "circle"
-        }
-    }
-}
-
 private struct QueueRow: View {
     let prompts: [QueuedPrompt]
     let isGenerating: Bool
@@ -241,35 +156,126 @@ private struct QueueRow: View {
     let remove: (QueuedPrompt) -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(prompts) { prompt in
-                TrayRow {
-                    Image(systemName: prompt.attachments.isEmpty ? "clock" : "paperclip")
-                        .foregroundStyle(Color.mayuSecondary)
-                        .frame(width: 16)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text("Queued")
+                    .foregroundStyle(Color.mayuSecondary)
+                Text("\(prompts.count)")
+                    .foregroundStyle(Color.mayuTertiary)
+                    .monospacedDigit()
 
-                    Text(prompt.text.isEmpty ? "Attachments" : prompt.text)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 8)
 
-                    if prompt.id == prompts.first?.id {
-                        Text(isGenerating ? "Next" : "Waiting")
-                            .font(.mayuCaption)
-                            .foregroundStyle(Color.mayuTertiary)
-                    }
+                Text(summary)
+                    .font(.mayuCaption)
+                    .foregroundStyle(Color.mayuTertiary)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 14)
+            .padding(.top, 9)
+            .padding(.bottom, 3)
+            .accessibilityElement(children: .combine)
 
-                    IconButton(
-                        isGenerating ? "Stop the agent and send this now" : "Send now",
-                        systemImage: "arrow.up",
-                        size: 24
-                    ) {
-                        sendNow(prompt)
-                    }
-                    IconButton("Edit", systemImage: "pencil", size: 24) { edit(prompt) }
-                    IconButton("Remove", systemImage: "xmark", size: 24) { remove(prompt) }
-                }
+            ForEach(Array(prompts.enumerated()), id: \.element.id) { index, prompt in
+                QueuedPromptRow(
+                    number: index + 1,
+                    prompt: prompt,
+                    // The heading already says so when they all join.
+                    showsStepLabel: !allJoin,
+                    sendNowTitle: isGenerating ? "Send now, without stopping the agent" : "Send now",
+                    sendNow: { sendNow(prompt) },
+                    edit: { edit(prompt) },
+                    remove: { remove(prompt) }
+                )
             }
         }
+        .padding(.bottom, 6)
+    }
+
+    /// Whether every message joins the agent's work at its next step.
+    private var allJoin: Bool {
+        isGenerating && prompts.allSatisfy(\.sendsAtNextStep)
+    }
+
+    private var summary: String {
+        if !isGenerating {
+            return "Waiting to send"
+        }
+
+        return allJoin ? "The agent reads these at its next step" : "Sends when the agent finishes"
+    }
+}
+
+/// One queued message. Its buttons show when the pointer is over it, so the list stays calm.
+private struct QueuedPromptRow: View {
+    let number: Int
+    let prompt: QueuedPrompt
+    let showsStepLabel: Bool
+    let sendNowTitle: String
+    let sendNow: () -> Void
+    let edit: () -> Void
+    let remove: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("\(number)")
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Color.mayuSecondary)
+                .frame(width: 18, height: 18)
+                .background(Color.mayuFill, in: .circle)
+
+            Text(prompt.text.isEmpty ? "Attachments" : prompt.text)
+                .font(.mayuLabel)
+                .foregroundStyle(Color.mayuInk)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !prompt.attachments.isEmpty {
+                HStack(spacing: 3) {
+                    Image(systemName: "paperclip")
+                    Text("\(prompt.attachments.count)")
+                        .monospacedDigit()
+                }
+                .font(.mayuCaption)
+                .foregroundStyle(Color.mayuTertiary)
+            }
+
+            if prompt.sendsAtNextStep, showsStepLabel {
+                Text("Sends at the next step")
+                    .font(.mayuCaption)
+                    .foregroundStyle(Color.mayuSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            HStack(spacing: 2) {
+                if !prompt.sendsAtNextStep {
+                    IconButton(sendNowTitle, systemImage: "arrow.up", size: 24, action: sendNow)
+                }
+
+                IconButton("Edit", systemImage: "pencil", size: 24, action: edit)
+                IconButton("Remove", systemImage: "trash", size: 24, action: remove)
+            }
+            .opacity(isHovered ? 1 : 0)
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .frame(minHeight: 32)
+        .background(isHovered ? Color.mayuFill : .clear, in: .rect(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 4)
+        .contentShape(.rect)
+        .onHover { isHovered = $0 }
+        .animation(.mayuQuick, value: isHovered)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Queued message \(number): \(prompt.text.isEmpty ? "Attachments" : prompt.text)")
+        .accessibilityAction(named: sendNowTitle, sendNow)
+        .accessibilityAction(named: "Edit", edit)
+        .accessibilityAction(named: "Remove", remove)
     }
 }
 

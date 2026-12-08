@@ -7,7 +7,7 @@ import SwiftUI
 /// This isn't a `List`, so that rows can line up, and show buttons when the pointer is over
 /// them. The message box takes focus whenever a chat opens, which stopped the arrow keys
 /// working in a list anyway. The Chat menu has shortcuts for the previous and next chat.
-struct SidebarView<Controls: View>: View {
+struct SidebarView: View {
     let items: [Item]
     /// Only used in Chat.
     let folders: [ChatFolder]
@@ -29,9 +29,6 @@ struct SidebarView<Controls: View>: View {
     let rename: (Item, String) -> Void
     let delete: (Item) -> Void
     let folderActions: FolderActions
-    /// The history buttons and the mode switch. They aren't in the toolbar, because when the
-    /// sidebar is narrow, macOS moves toolbar items into a menu at the other end of the window.
-    @ViewBuilder let controls: Controls
 
     @State private var renamingID: PersistentIdentifier?
 
@@ -103,9 +100,6 @@ struct SidebarView<Controls: View>: View {
 
     private var header: some View {
         VStack(spacing: SidebarMetrics.rowSpacing) {
-            controls
-                .padding(.bottom, 8)
-
             SidebarActionRow(
                 title: "New",
                 systemImage: "plus",
@@ -152,7 +146,7 @@ struct SidebarView<Controls: View>: View {
             }
         }
         .padding(.horizontal, SidebarMetrics.edgePadding)
-        .padding(.top, 2)
+        .padding(.top, 6)
         .padding(.bottom, 4)
     }
 
@@ -276,7 +270,7 @@ struct SidebarView<Controls: View>: View {
     }
 
     private func toggle(_ key: String, in keys: Binding<Set<String>>) {
-        withAnimation(.easeOut(duration: 0.15)) {
+        withAnimation(.mayuSmooth) {
             keys.wrappedValue = keys.wrappedValue.symmetricDifference([key])
         }
     }

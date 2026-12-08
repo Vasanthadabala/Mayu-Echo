@@ -20,7 +20,49 @@ private struct MayuFloatingPanel: ViewModifier {
     }
 }
 
+/// Grows and rises a little as it appears. Fades only, when the system's "Reduce motion"
+/// setting is on.
+private struct MayuPopIn: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isShown = false
+
+    func body(content: Content) -> some View {
+        let isSettled = isShown || reduceMotion
+
+        content
+            .scaleEffect(isSettled ? 1 : 0.97)
+            .offset(y: isSettled ? 0 : 8)
+            .onAppear {
+                withAnimation(.mayuPanel) {
+                    isShown = true
+                }
+            }
+    }
+}
+
+/// Shrinks a little while pressed. Nothing moves when "Reduce motion" is on.
+private struct MayuPressFeedback: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isPressed: Bool
+    let scale: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isPressed && !reduceMotion ? scale : 1)
+            .animation(.mayuQuick, value: isPressed)
+    }
+}
+
 extension View {
+    /// For a panel that opens over the window. Put the fade on whatever shows it.
+    func mayuPopIn() -> some View {
+        modifier(MayuPopIn())
+    }
+
+    func mayuPressFeedback(_ isPressed: Bool, scale: CGFloat = 0.97) -> some View {
+        modifier(MayuPressFeedback(isPressed: isPressed, scale: scale))
+    }
+
     func mayuFloatingPanel(radius: CGFloat = MayuMetrics.cardRadius) -> some View {
         modifier(MayuFloatingPanel(radius: radius))
     }
@@ -53,9 +95,27 @@ extension View {
         )
     }
 
-    /// Centres content in the column shared by the conversation and the message box.
+    /// Centres content in the column shared by the conversation and the message box. It's
+    /// wider when the user chooses a wide conversation in Settings › Appearance.
     func mayuColumn(alignment: Alignment = .leading) -> some View {
-        frame(maxWidth: MayuMetrics.columnWidth, alignment: alignment)
+        modifier(MayuColumn(alignment: alignment))
+    }
+}
+
+/// Appearance choices that only change how things are drawn, so views read them directly.
+nonisolated enum AppearancePreferences {
+    static let wideConversationKey = "mayu.settings.wideConversation.v1"
+    static let showSuggestionsKey = "mayu.settings.showSuggestions.v1"
+    static let wideColumnWidth: CGFloat = 1_040
+}
+
+private struct MayuColumn: ViewModifier {
+    let alignment: Alignment
+    @AppStorage(AppearancePreferences.wideConversationKey, store: AppEnvironment.defaults) private var isWide = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: isWide ? AppearancePreferences.wideColumnWidth : MayuMetrics.columnWidth, alignment: alignment)
             .padding(.horizontal, MayuMetrics.columnPadding)
             .frame(maxWidth: .infinity)
     }

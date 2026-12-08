@@ -20,6 +20,23 @@ nonisolated enum APIProviderFormat: String, Codable, CaseIterable, Identifiable,
     }
 }
 
+/// A provider that needs more than a base URL and a key.
+nonisolated enum APIService: String, Codable, Hashable, Sendable {
+    /// The Gemini API, with a key from Google AI Studio.
+    case gemini
+    /// Vertex AI in a Google Cloud project, signed in as `GoogleCloudAuth` says.
+    case vertexAI
+}
+
+/// How a Vertex AI connection signs in.
+nonisolated enum GoogleCloudAuth: String, Codable, Hashable, Sendable {
+    /// A Vertex AI API key, sent as is in an `x-goog-api-key` header. Its OpenAI-compatible
+    /// endpoint doesn't take one as a bearer token.
+    case apiKey
+    /// A service account key, traded for short-lived access tokens (see `APICredentials`).
+    case serviceAccount
+}
+
 nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable {
     let id: String
     var name: String
@@ -28,6 +45,13 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
     var modelID: String
     /// The model's context window in tokens. Nil uses `LLMModel.defaultAPIContextLength`.
     var contextLength: Int?
+    /// Nil for any other server.
+    var service: APIService?
+    /// For Vertex AI: the Google Cloud project and location the base URL was made from.
+    var googleCloudProject: String?
+    var googleCloudLocation: String?
+    /// For Vertex AI. Nil is a service account key, the only way there was at first.
+    var googleCloudAuth: GoogleCloudAuth?
 
     init(
         id: String = UUID().uuidString,
@@ -35,7 +59,11 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
         baseURL: String,
         format: APIProviderFormat,
         modelID: String,
-        contextLength: Int? = nil
+        contextLength: Int? = nil,
+        service: APIService? = nil,
+        googleCloudProject: String? = nil,
+        googleCloudLocation: String? = nil,
+        googleCloudAuth: GoogleCloudAuth? = nil
     ) {
         self.id = id
         self.name = name
@@ -43,6 +71,10 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
         self.format = format
         self.modelID = modelID
         self.contextLength = contextLength
+        self.service = service
+        self.googleCloudProject = googleCloudProject
+        self.googleCloudLocation = googleCloudLocation
+        self.googleCloudAuth = googleCloudAuth
     }
 
     /// The context window, unless it's too small to be real. "1M" used to be saved as 1.
@@ -93,6 +125,67 @@ nonisolated extension APIProviderConfig {
     var isOpenRouter: Bool {
         normalizedBaseURL.contains("openrouter.ai")
     }
+
+    /// OpenAI's own API.
+    var isOpenAI: Bool {
+        URL(string: normalizedBaseURL)?.host?.lowercased() == "api.openai.com"
+    }
+
+    /// Anthropic's own API, rather than another server that works like it.
+    var isAnthropic: Bool {
+        URL(string: normalizedBaseURL)?.host?.lowercased() == "api.anthropic.com"
+    }
+
+    /// Gemini, through the Gemini API or Vertex AI, which needs its tool calls' signatures back.
+    var isGoogleGemini: Bool {
+        service != nil || URL(string: normalizedBaseURL)?.host?.lowercased().hasSuffix("googleapis.com") == true
+    }
+
+    /// Whether the saved secret is a Vertex AI API key, rather than a bearer credential.
+    var usesGoogleAPIKey: Bool {
+        service == .vertexAI && googleCloudAuth == .apiKey
+    }
+
+    /// The name a Vertex AI connection gets when the user doesn't type one: the model's own
+    /// name, such as "gemini-4-neon". The "Vertex AI" tag already says where it runs.
+    static func defaultVertexAIName(modelID: String) -> String {
+        let model = modelID.split(separator: "/").last.map(String.init) ?? ""
+        return model.isEmpty ? "Vertex AI" : model
+    }
+
+    /// Connections added before that were named "<model> (Vertex AI)". A name the user
+    /// typed is kept.
+    var withoutOldDefaultName: APIProviderConfig {
+        let oldDefault = "\(Self.defaultVertexAIName(modelID: modelID)) (Vertex AI)"
+
+        guard service == .vertexAI, name == oldDefault else {
+            return self
+        }
+
+        var config = self
+        config.name = Self.defaultVertexAIName(modelID: modelID)
+        return config
+    }
+
+    /// Who runs the server, for a tag beside the connection's name.
+    var providerTag: String? {
+        if isLocalServer {
+            return "On this Mac"
+        }
+
+        switch service {
+        case .gemini: return "Gemini"
+        case .vertexAI: return "Vertex AI"
+        case nil: break
+        }
+
+        switch URL(string: normalizedBaseURL)?.host?.lowercased() {
+        case "openrouter.ai": return "OpenRouter"
+        case "api.openai.com": return "OpenAI"
+        case "api.anthropic.com": return "Anthropic"
+        default: return nil
+        }
+    }
 }
 
 nonisolated enum APIProviderCatalog {
@@ -108,7 +201,7 @@ nonisolated enum APIProviderCatalog {
             return []
         }
 
-        return configs
+        return configs.map(\.withoutOldDefaultName)
     }
 
     static var allModels: [LLMModel] {

@@ -7,6 +7,8 @@ struct SidebarModeSwitch: View {
     @ObservedObject var chatStatus: AgentStatus
     @ObservedObject var codeStatus: AgentStatus
     let select: (SidebarMode) -> Void
+    /// The selection slides between the two buttons.
+    @Namespace private var selection
 
     var body: some View {
         HStack(spacing: 0) {
@@ -14,12 +16,14 @@ struct SidebarModeSwitch: View {
                 SidebarModeButton(
                     mode: option,
                     isSelected: option == mode,
-                    activity: option == mode ? nil : status(for: option).busyChat?.activity,
+                    selection: selection,
+                    activity: option == mode ? nil : status(for: option).activity,
                     action: { select(option) }
                 )
             }
         }
         .background(Color.mayuFill, in: .rect(cornerRadius: 8, style: .continuous))
+        .animation(.mayuSmooth, value: mode)
         .fixedSize()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Mode")
@@ -36,6 +40,7 @@ struct SidebarModeSwitch: View {
 private struct SidebarModeButton: View {
     let mode: SidebarMode
     let isSelected: Bool
+    let selection: Namespace.ID
     let activity: AgentStatus.Activity?
     let action: () -> Void
     @State private var isHovered = false
@@ -63,10 +68,12 @@ private struct SidebarModeButton: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(isSelected || isHovered ? Color.primary : Color.mayuSecondary)
                 .frame(width: 36, height: 28)
-                .background(isSelected ? Color.mayuFillStrong : .clear, in: shape)
-                .overlay {
+                .background {
                     if isSelected {
-                        shape.strokeBorder(Color.mayuOutline)
+                        shape
+                            .fill(Color.mayuFillStrong)
+                            .overlay { shape.strokeBorder(Color.mayuOutline) }
+                            .matchedGeometryEffect(id: "selection", in: selection)
                     }
                 }
                 .overlay(alignment: .topTrailing) {

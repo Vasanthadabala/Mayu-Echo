@@ -20,9 +20,11 @@ struct MessageComposer: View {
     @Binding var attachments: [MessageAttachment]
     @Binding var selectedModel: LLMModel
     let availableModels: [LLMModel]
+    /// The models at the top of the model menu.
+    var quickModels: [LLMModel] = []
     @Binding var generationOptions: LLMGenerationOptions
     @Binding var agentMode: AgentMode
-    let contextUsage: ContextWindowUsage
+    let context: ContextStatus
     let isGenerating: Bool
     let sendMessage: () -> Void
     let stopGeneration: () -> Void
@@ -36,6 +38,11 @@ struct MessageComposer: View {
     var focusRequest = 0
     /// Reports a file that couldn't be attached.
     var showNotice: (String) -> Void = { _ in }
+    /// What the user has sent in this chat, oldest first. ↑ in an empty message box brings
+    /// them back, as in a terminal.
+    var sentMessages: [String] = []
+    /// Where ↑ and ↓ are in `sentMessages`, while the message box shows one of them.
+    @State private var recalledIndex: Int?
     @State private var inputHeight = ChatInputTextView.minimumHeight
     @State private var mentionCandidates: [MentionCandidate] = []
     @State private var mentionRanking = MentionRankingCache()
@@ -44,6 +51,7 @@ struct MessageComposer: View {
     /// The text when the user pressed Escape. Suggestions stay hidden until it changes.
     @State private var dismissedText: String?
     @State private var isDropTargeted = false
+    @Environment(\.showSettings) private var showSettings
 
     private static let maximumAttachments = 8
 
@@ -58,16 +66,48 @@ struct MessageComposer: View {
     }
 
     var body: some View {
+        VStack(spacing: 4) {
+            messageBox
+            settingsRow
+        }
+        .onAppear(perform: loadMentionCandidates)
+        .onChange(of: projectPath) {
+            mentionCandidates = []
+            loadMentionCandidates()
+        }
+        .onChange(of: message) { oldValue, newValue in
+            highlightedIndex = 0
+
+            // Files and commands may have changed, so reload when a list is about to open.
+            if FileMentionParser.activeMention(in: oldValue) == nil,
+               FileMentionParser.activeMention(in: newValue) != nil {
+                loadMentionCandidates()
+            }
+
+            if oldValue.isEmpty, newValue == "/" {
+                refreshSlashCommands()
+            }
+        }
+    }
+
+    // MARK: - Layout
+
+    private var messageBox: some View {
         let suggestions = currentSuggestions
         let shape = RoundedRectangle(cornerRadius: MayuMetrics.panelRadius, style: .continuous)
 
-        VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             if !attachments.isEmpty {
                 attachmentArea
             }
 
-            textArea
-            controls
+            // The buttons stay on the last line as the message grows.
+            HStack(alignment: .bottom, spacing: 4) {
+                attachMenu
+                textArea
+                sendButton
+            }
+            .padding(8)
         }
         .background(Color.mayuRaised, in: shape)
         .overlay {
@@ -93,28 +133,8 @@ struct MessageComposer: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.1), value: suggestions.isEmpty)
-        .onAppear(perform: loadMentionCandidates)
-        .onChange(of: projectPath) {
-            mentionCandidates = []
-            loadMentionCandidates()
-        }
-        .onChange(of: message) { oldValue, newValue in
-            highlightedIndex = 0
-
-            // Files and commands may have changed, so reload when a list is about to open.
-            if FileMentionParser.activeMention(in: oldValue) == nil,
-               FileMentionParser.activeMention(in: newValue) != nil {
-                loadMentionCandidates()
-            }
-
-            if oldValue.isEmpty, newValue == "/" {
-                refreshSlashCommands()
-            }
-        }
+        .animation(.mayuQuick, value: suggestions.isEmpty)
     }
-
-    // MARK: - Layout
 
     private var attachmentArea: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -155,49 +175,93 @@ struct MessageComposer: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 4)
+        // Centres one line on the buttons beside it.
+        .padding(.vertical, 5)
     }
 
-    private var controls: some View {
+    private var attachMenu: some View {
+        Menu {
+            Button("Add Images…", systemImage: "photo", action: addPhotos)
+            Button("Add Files…", systemImage: "doc", action: addFiles)
+        } label: {
+            Label("Attach", systemImage: "plus")
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(IconButtonStyle(size: 30))
+        .fixedSize()
+        .help("Attach images or files")
+    }
+
+    /// The model, how hard it thinks, and the mode, under the message box.
+    private var settingsRow: some View {
         HStack(spacing: 2) {
-            Menu {
-                Button("Add Images…", systemImage: "photo", action: addPhotos)
-                Button("Add Files…", systemImage: "doc", action: addFiles)
-            } label: {
-                Label("Attach", systemImage: "plus")
-            }
-            .menuStyle(.button)
-            .menuIndicator(.hidden)
-            .buttonStyle(IconButtonStyle(size: 28))
-            .fixedSize()
-            .help("Attach images or files")
-
-            AgentModeMenu(selection: $agentMode)
-
-            Spacer(minLength: 8)
+            Spacer(minLength: 0)
 
             // Shows as much as fits, and drops the least important part first.
             ViewThatFits(in: .horizontal) {
-                ForEach(ModelMenu.Style.allCases, id: \.self) { style in
-                    ModelMenu(
-                        selectedModel: $selectedModel,
-                        intelligence: intelligenceSelection,
-                        models: availableModels.filter(\.isDownloaded),
-                        style: style,
-                        openModels: openModels
-                    )
+                ForEach(ModelChipStyle.allCases, id: \.self) { style in
+                    modelChip(style)
                 }
             }
 
-            ContextWindowButton(usage: contextUsage)
-                .padding(.trailing, 6)
+            modeChip
 
-            sendButton
+            ContextWindowButton(status: context)
         }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
+        .padding(.trailing, 4)
+    }
+
+    private func modelChip(_ style: ModelChipStyle) -> some View {
+        let readyModels = availableModels.filter(\.isDownloaded)
+        let isReady = readyModels.contains { $0.id == selectedModel.id }
+        let intelligence = generationOptions.intelligence
+
+        return ComposerMenuChip(
+            help: "\(selectedModel.displayName), \(intelligence.rawValue) intelligence",
+            accessibilityLabel: "Model: \(selectedModel.displayName), intelligence: \(intelligence.rawValue)"
+        ) {
+            ModelMenuBuilder.make(
+                selectedID: selectedModel.id,
+                quickModels: quickModels.filter { model in readyModels.contains { $0.id == model.id } },
+                readyModels: readyModels,
+                intelligence: intelligence,
+                actions: ModelMenuBuilder.Actions(
+                    choose: { selectedModel = $0 },
+                    setIntelligence: { generationOptions.applyIntelligencePreset($0) },
+                    manageModels: openModels
+                )
+            )
+        } label: {
+            HStack(spacing: 6) {
+                if style == .icon {
+                    Image(systemName: "cpu")
+                } else {
+                    Text(isReady ? selectedModel.compactDisplayName : "Choose a model")
+                }
+
+                if style == .nameAndIntelligence, isReady {
+                    Text(intelligence.rawValue)
+                        .foregroundStyle(Color.mayuTertiary)
+                }
+            }
+        }
+    }
+
+    private var modeChip: some View {
+        ComposerMenuChip(
+            help: "\(agentMode.subtitle). Press ⇧Tab to switch.",
+            accessibilityLabel: "Mode: \(agentMode.title)"
+        ) {
+            ModeMenuBuilder.make(
+                selection: agentMode,
+                choose: { agentMode = $0 },
+                openSettings: { showSettings(.agent) }
+            )
+        } label: {
+            Text(agentMode.title)
+        }
     }
 
     private var sendButton: some View {
@@ -210,9 +274,9 @@ struct MessageComposer: View {
                 .contentTransition(.symbolEffect(.replace))
                 .contentShape(.circle)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MayuPressStyle(scale: 0.9))
         .disabled(!isSendEnabled)
-        .animation(.easeOut(duration: 0.12), value: isSendEnabled)
+        .animation(.mayuQuick, value: isSendEnabled)
         .help(showsStop ? "Stop (⌘.)" : (isGenerating ? "Send when the agent finishes" : "Send"))
         .accessibilityLabel(showsStop ? "Stop" : (isGenerating ? "Queue message" : "Send"))
     }
@@ -233,14 +297,6 @@ struct MessageComposer: View {
         return projectPath == nil
             ? "Ask anything, or type / for commands"
             : "Ask anything. Type @ for files or / for commands"
-    }
-
-    private var intelligenceSelection: Binding<LLMGenerationOptions.Intelligence> {
-        Binding {
-            generationOptions.intelligence
-        } set: { intelligence in
-            generationOptions.applyIntelligencePreset(intelligence)
-        }
     }
 
     // MARK: - Suggestions
@@ -293,7 +349,7 @@ struct MessageComposer: View {
         let suggestions = currentSuggestions
 
         guard !suggestions.isEmpty else {
-            return false
+            return recall(key)
         }
 
         let index = min(highlightedIndex, suggestions.count - 1)
@@ -319,6 +375,41 @@ struct MessageComposer: View {
             break
         }
 
+        return true
+    }
+
+    /// ↑ in an empty message box shows the last message sent, and ↑ again the one before. ↓
+    /// comes back, ending with the empty box. Once the text is changed, the arrows move the
+    /// cursor as usual.
+    ///
+    /// - Returns: Whether the key was used here.
+    private func recall(_ key: ComposerKey) -> Bool {
+        guard key == .up || key == .down, !sentMessages.isEmpty else {
+            return false
+        }
+
+        // Still showing a recalled message, unchanged?
+        let shown = recalledIndex.flatMap { sentMessages.indices.contains($0) && sentMessages[$0] == message ? $0 : nil }
+
+        switch (key, shown) {
+        case (.up, nil):
+            guard message.isEmpty else {
+                return false
+            }
+
+            recalledIndex = sentMessages.count - 1
+        case (.up, let index?):
+            recalledIndex = max(index - 1, 0)
+        case (.down, let index?):
+            recalledIndex = index + 1 < sentMessages.count ? index + 1 : nil
+        default:
+            return false
+        }
+
+        let text = recalledIndex.map { sentMessages[$0] } ?? ""
+        message = text
+        // The text is one of the user's own, so don't open the command or file list for it.
+        dismissedText = text.isEmpty ? nil : text
         return true
     }
 
@@ -471,216 +562,11 @@ struct MessageComposer: View {
     }
 }
 
-// MARK: - Menus
-
-private struct MenuChipLabel: View {
-    let title: String?
-    var detail: String?
-    var systemImage: String?
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if let systemImage {
-                Image(systemName: systemImage)
-                    .font(.system(size: 11, weight: .medium))
-            }
-
-            if let title {
-                Text(title)
-            }
-
-            if let detail {
-                Text(detail)
-                    .foregroundStyle(Color.mayuTertiary)
-            }
-
-            Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(Color.mayuTertiary)
-        }
-    }
-}
-
-private struct AgentModeMenu: View {
-    @Binding var selection: AgentMode
-
-    var body: some View {
-        Menu {
-            Section("Read-only") {
-                items(AgentMode.allCases.filter(\.isReadOnly))
-            }
-
-            Section("Can make changes") {
-                items(AgentMode.allCases.filter { !$0.isReadOnly })
-            }
-        } label: {
-            MenuChipLabel(title: selection.title, systemImage: selection.iconName)
-        }
-        .menuStyle(.button)
-        .menuIndicator(.hidden)
-        .buttonStyle(.mayuQuiet)
-        .fixedSize()
-        .help("\(selection.subtitle). Press ⇧Tab to switch.")
-        .accessibilityLabel("Mode: \(selection.title)")
-    }
-
-    private func items(_ modes: [AgentMode]) -> some View {
-        ForEach(modes) { mode in
-            // A toggle shows the checkmark and still leaves room for the icon.
-            Toggle(isOn: Binding(
-                get: { selection == mode },
-                set: { _ in selection = mode }
-            )) {
-                Label(mode.title, systemImage: mode.iconName)
-                Text(mode.subtitle)
-            }
-        }
-    }
-}
-
-/// Chooses a model, grouped by engine, and how much effort it puts into replies.
-private struct ModelMenu: View {
-    @Binding var selectedModel: LLMModel
-    @Binding var intelligence: LLMGenerationOptions.Intelligence
-    /// Only models that are ready to use.
-    let models: [LLMModel]
-    let style: Style
-    let openModels: () -> Void
-
-    /// How much the button shows, from most to least.
-    enum Style: CaseIterable {
-        case nameAndIntelligence
-        case name
-        case icon
-    }
-
-    var body: some View {
-        Menu {
-            ForEach(LLMModel.Provider.allCases, id: \.self) { provider in
-                let providerModels = models.filter { $0.provider == provider }
-
-                if !providerModels.isEmpty {
-                    Section(provider.rawValue) {
-                        ForEach(providerModels) { model in
-                            Toggle(model.displayName, isOn: Binding(
-                                get: { selectedModel.id == model.id },
-                                set: { _ in selectedModel = model }
-                            ))
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Picker("Intelligence", selection: $intelligence) {
-                ForEach(LLMGenerationOptions.Intelligence.allCases, id: \.self) { level in
-                    Text(level.rawValue).tag(level)
-                }
-            }
-            .pickerStyle(.menu)
-
-            Button("Manage Models…", action: openModels)
-        } label: {
-            MenuChipLabel(
-                title: style == .icon ? nil : (isReady ? selectedModel.compactDisplayName : "Choose a model"),
-                detail: style == .nameAndIntelligence && isReady ? intelligence.rawValue : nil,
-                systemImage: style == .icon ? "cpu" : nil
-            )
-        }
-        .menuStyle(.button)
-        .menuIndicator(.hidden)
-        .buttonStyle(.mayuQuiet)
-        .fixedSize()
-        .help("\(selectedModel.displayName), \(intelligence.rawValue) intelligence")
-        .accessibilityLabel("Model: \(selectedModel.displayName), intelligence: \(intelligence.rawValue)")
-    }
-
-    private var isReady: Bool {
-        models.contains { $0.id == selectedModel.id }
-    }
-}
-
-private extension LLMModel {
-    /// Leaves out the parts of a name that are the same for nearly every model.
-    /// Also shortens very long names. Setting a maximum width instead would make the menu that
-    /// wide even for short names.
-    var compactDisplayName: String {
-        let name = [" Instruct 4-bit", " Instruct GGUF", " Instruct", " 4-bit", " GGUF"].reduce(displayName) {
-            $0.replacingOccurrences(of: $1, with: "")
-        }
-
-        return name.count > 30 ? "\(name.prefix(18))…\(name.suffix(10))" : name
-    }
-}
-
-// MARK: - Context window
-
-struct ContextWindowUsage: Equatable {
-    let usedTokens: Int
-    let maxTokens: Int
-
-    var fraction: Double {
-        maxTokens > 0 ? min(max(Double(usedTokens) / Double(maxTokens), 0), 1) : 0
-    }
-
-    var isNearlyFull: Bool {
-        fraction >= 0.85
-    }
-}
-
-private struct ContextWindowButton: View {
-    let usage: ContextWindowUsage
-    @State private var isShowingDetails = false
-
-    private var percentage: String {
-        usage.fraction.formatted(.percent.precision(.fractionLength(0)))
-    }
-
-    var body: some View {
-        Button {
-            isShowingDetails.toggle()
-        } label: {
-            ProgressRing(
-                progress: usage.fraction,
-                color: usage.isNearlyFull ? .mayuCaution : .mayuSecondary
-            )
-            .frame(width: 15, height: 15)
-            .frame(width: 28, height: 28)
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .help("\(percentage) of the context window used")
-        .accessibilityLabel("Context window, \(percentage) used")
-        .popover(isPresented: $isShowingDetails, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Context window")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text(percentage)
-                        .font(.mayuLabel)
-                        .monospacedDigit()
-                        .foregroundStyle(usage.isNearlyFull ? Color.mayuCaution : Color.mayuSecondary)
-                }
-
-                ProgressView(value: usage.fraction)
-                    .tint(usage.isNearlyFull ? .mayuCaution : .primary)
-
-                Text("About \(usage.usedTokens.formatted()) of \(usage.maxTokens.formatted()) tokens")
-                    .font(.mayuCaption)
-                    .monospacedDigit()
-                    .foregroundStyle(Color.mayuSecondary)
-
-                Text("When it’s full, the oldest messages are left out. Use /compact to summarize them instead.")
-                    .font(.mayuCaption)
-                    .foregroundStyle(Color.mayuSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(16)
-            .frame(width: 270)
-        }
-    }
+/// How much the model chip shows, from most to least.
+private enum ModelChipStyle: CaseIterable {
+    case nameAndIntelligence
+    case name
+    case icon
 }
 
 /// The last mention ranking. The message box redraws many times a second while a reply

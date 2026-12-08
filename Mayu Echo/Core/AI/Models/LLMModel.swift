@@ -81,6 +81,14 @@ nonisolated struct LLMModel: Identifiable, Codable, Hashable, Sendable {
 }
 
 nonisolated extension LLMModel {
+    /// The name without the parts that are the same for nearly every model ("4-bit",
+    /// "GGUF", "Instruct"). The row already says whether it's MLX or llama.cpp.
+    var shortDisplayName: String {
+        [" Instruct 4-bit", " Instruct GGUF", " Instruct", " 4-bit", " GGUF"].reduce(displayName) {
+            $0.replacingOccurrences(of: $1, with: "")
+        }
+    }
+
     /// Runs `body` with access to a model file the user added from elsewhere on disk, which the
     /// sandbox blocks after a relaunch. Other models need no access, so it just runs `body`.
     func withLocalFileAccess<T>(_ body: () throws -> T) rethrows -> T {
@@ -112,12 +120,13 @@ nonisolated extension LLMModel {
     private static let defaultLlamaCppContextLength = 8_192
 
     /// How much context a request can really use. API models use their full window. Models
-    /// on this Mac use what should fit in its memory.
+    /// on this Mac use the size chosen in Settings, or, on Auto, what should fit in its memory.
     var workingContextLength: Int {
-        workingContextLength(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        workingContextLength(physicalMemory: ProcessInfo.processInfo.physicalMemory, chosen: LocalContextSize.chosen)
     }
 
-    func workingContextLength(physicalMemory: UInt64) -> Int {
+    /// - Parameter chosen: The size chosen for models on this Mac, or nil for Auto.
+    func workingContextLength(physicalMemory: UInt64, chosen: Int? = nil) -> Int {
         let largest: Int
         let defaultLength: Int
 
@@ -134,50 +143,111 @@ nonisolated extension LLMModel {
 
         let supported = contextLength > 0 ? contextLength : .max
 
+        if let chosen {
+            return min(chosen, supported)
+        }
+
         return memory?.contextLength(upTo: min(largest, supported), physicalMemory: physicalMemory)
             ?? min(defaultLength, supported)
     }
 
-    static let qwen25Coder7BInstruct4Bit = LLMModel(
-        id: "qwen25-coder-7b-instruct-4bit",
-        displayName: "Qwen2.5 Coder 7B Instruct 4-bit",
-        repository: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+    // MLX runs the newest Qwen models. Each one is for a different amount of memory.
+
+    /// For Macs with 8 GB or more.
+    static let qwen35_4B4Bit = LLMModel(
+        id: "qwen35-4b-4bit",
+        displayName: "Qwen3.5 4B 4-bit",
+        repository: "mlx-community/Qwen3.5-4B-4bit"
+    )
+
+    /// For Macs with 16 GB or more.
+    static let qwen35_9B4Bit = LLMModel(
+        id: "qwen35-9b-4bit",
+        displayName: "Qwen3.5 9B 4-bit",
+        repository: "mlx-community/Qwen3.5-9B-4bit",
         isRecommendedForCoding: true
     )
 
-    static let qwen25Coder14BInstruct4Bit = LLMModel(
-        id: "qwen25-coder-14b-instruct-4bit",
-        displayName: "Qwen2.5 Coder 14B Instruct 4-bit",
-        repository: "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit",
+    /// For Macs with 32 GB or more. The best answers, but slower than the 35B, which uses
+    /// only 3B parameters for each token.
+    static let qwen38_27B4Bit = LLMModel(
+        id: "qwen38-27b-4bit",
+        displayName: "Qwen3.8 27B 4-bit",
+        repository: "mlx-community/Qwen3.8-27B-4bit",
+        isRecommendedForCoding: true
+    )
+
+    /// For Macs with 32 GB or more.
+    static let qwen36_35BA3B4Bit = LLMModel(
+        id: "qwen36-35b-a3b-4bit",
+        displayName: "Qwen3.6 35B-A3B 4-bit",
+        repository: "mlx-community/Qwen3.6-35B-A3B-4bit",
         isRecommendedForCoding: true
     )
 
     static let defaultMLXModels: [LLMModel] = [
-        .qwen25Coder7BInstruct4Bit,
-        .qwen25Coder14BInstruct4Bit
+        .qwen35_4B4Bit,
+        .qwen35_9B4Bit,
+        .qwen38_27B4Bit,
+        .qwen36_35BA3B4Bit
     ]
 
-    static let llamaCppLlama32 = LLMModel(
-        id: "llamacpp-llama-3-2-3b-instruct-gguf",
-        displayName: "Llama 3.2 3B Instruct GGUF",
+    // The llama.cpp built into LLM.swift predates Qwen3.5 and Gemma 4, so its models are
+    // from the Qwen3 family.
+
+    static let llamaCppQwen3_4B = LLMModel(
+        id: "llamacpp-qwen3-4b-instruct-2507-gguf",
+        displayName: "Qwen3 4B Instruct GGUF",
         provider: .llamaCpp,
-        repository: "bartowski/Llama-3.2-3B-Instruct-GGUF",
-        contextLength: 131_072,
-        isRecommendedForCoding: false
+        repository: "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        contextLength: 262_144
     )
 
-    static let llamaCppQwen25Coder = LLMModel(
-        id: "llamacpp-qwen2-5-coder-7b-instruct-gguf",
-        displayName: "Qwen2.5 Coder 7B Instruct GGUF",
+    static let llamaCppQwen3Coder30B = LLMModel(
+        id: "llamacpp-qwen3-coder-30b-a3b-instruct-gguf",
+        displayName: "Qwen3 Coder 30B-A3B GGUF",
         provider: .llamaCpp,
-        repository: "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
-        contextLength: 32_768,
+        repository: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        contextLength: 262_144,
         isRecommendedForCoding: true
     )
 
     static let defaultLlamaCppModels: [LLMModel] = [
-        .llamaCppLlama32,
-        .llamaCppQwen25Coder
+        .llamaCppQwen3_4B,
+        .llamaCppQwen3Coder30B
+    ]
+
+    /// Built-in models that newer ones replaced. Copies already on this Mac stay in the
+    /// library as added models (see `LLMModelCatalog.keepDownloadedRetiredModels`), so they
+    /// can still be used, or deleted to free the space.
+    static let retiredManagedModels: [LLMModel] = [
+        LLMModel(
+            id: "qwen25-coder-7b-instruct-4bit",
+            displayName: "Qwen2.5 Coder 7B Instruct 4-bit",
+            repository: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+            isRecommendedForCoding: true
+        ),
+        LLMModel(
+            id: "qwen25-coder-14b-instruct-4bit",
+            displayName: "Qwen2.5 Coder 14B Instruct 4-bit",
+            repository: "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit",
+            isRecommendedForCoding: true
+        ),
+        LLMModel(
+            id: "llamacpp-llama-3-2-3b-instruct-gguf",
+            displayName: "Llama 3.2 3B Instruct GGUF",
+            provider: .llamaCpp,
+            repository: "bartowski/Llama-3.2-3B-Instruct-GGUF",
+            contextLength: 131_072
+        ),
+        LLMModel(
+            id: "llamacpp-qwen2-5-coder-7b-instruct-gguf",
+            displayName: "Qwen2.5 Coder 7B Instruct GGUF",
+            provider: .llamaCpp,
+            repository: "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
+            contextLength: 32_768,
+            isRecommendedForCoding: true
+        )
     ]
 
     static let defaultManagedModels: [LLMModel] = defaultMLXModels + defaultLlamaCppModels
@@ -229,6 +299,25 @@ nonisolated enum LLMModelCatalog {
         }
 
         return models
+    }
+
+    /// Keeps retired built-in models that are on this Mac in the library, as added models.
+    /// Without this, they'd disappear from the list while their files still took up space.
+    /// Safe to run on every launch: it only adds what's downloaded and not already there.
+    ///
+    /// - Parameter isDownloaded: Whether a model's files are on this Mac.
+    static func keepDownloadedRetiredModels(isDownloaded: (LLMModel) -> Bool) {
+        var custom = customModels()
+        let missing = LLMModel.retiredManagedModels.filter { retired in
+            !custom.contains { $0.id == retired.id } && isDownloaded(retired)
+        }
+
+        guard !missing.isEmpty else {
+            return
+        }
+
+        custom.append(contentsOf: missing)
+        saveCustomModels(custom)
     }
 
     static func saveCustomModels(_ models: [LLMModel]) {
@@ -321,7 +410,7 @@ nonisolated enum HuggingFaceModelReferenceError: LocalizedError {
         case .emptyInput:
             return "Paste a Hugging Face model URL or repository id."
         case .invalidInput:
-            return "Use a Hugging Face model URL like https://huggingface.co/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit."
+            return "Use a Hugging Face model URL like https://huggingface.co/mlx-community/Qwen3.5-9B-4bit."
         }
     }
 }

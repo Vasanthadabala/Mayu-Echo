@@ -64,15 +64,23 @@ nonisolated enum CommandPolicy {
     private static let riskyPatterns: [(pattern: String, reason: String)] = [
         (#"(^|[\s;&|(`'"/])sudo\s"#, "Runs with administrator rights"),
         (#"(^|[\s;&|(`'"/])rm\s+(\S+\s+)*-{1,2}(\w*[rRf]|recursive|force)"#, "Deletes files permanently"),
+        // With a wildcard, one `rm` can delete many files.
+        (#"(^|[\s;&|(`'"/])rm\s+[^;&|]*[*?]"#, "Deletes files permanently"),
         (#"\bfind\b.*\s(-delete|-exec\s+rm)\b"#, "Deletes files permanently"),
+        (#"\brsync\b.*\s--(delete|remove-source-files)"#, "Deletes files permanently"),
         (#"\bxargs\b.*\brm\b"#, "Deletes files permanently"),
         (#"\bgit\b.*\bpush\b.*(\s--force|\s-\w*f\b|\s\+\S)"#, "Force-pushes and can overwrite remote history"),
+        (#"\bgit\b.*\bpush\b.*\s(--delete|-d|--mirror|--prune)\b"#, "Deletes branches on the remote"),
+        (#"\bgit\b.*\bpush\b\s+(\S+\s+)*:\S"#, "Deletes a branch on the remote"),
         (#"\bgit\b.*\breset\b.*--hard"#, "Discards uncommitted work"),
+        (#"\bgit\b.*\b(checkout|switch)\b.*\s(-f|--force|--discard-changes)\b"#, "Discards uncommitted work"),
         (#"\bgit\b.*\bclean\b.*\s-{1,2}(\w*f|force)"#, "Deletes untracked files"),
         (#"\bgit\b.*\b(checkout|restore)\b(\s+\S+)*\s+(--\s+)?\.(\s|$)"#, "Discards uncommitted work"),
         (#"\bgit\b.*\bbranch\b.*\s(-D|--delete\s+--force)\b"#, "Deletes a branch that may not be merged"),
         (#"\bgit\b.*\bstash\b\s+(drop|clear)\b"#, "Deletes stashed work"),
         (#"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|k|da)?sh\b"#, "Downloads a script and runs it"),
+        // sh -c "$(curl …)", bash <(curl …) and eval "$(curl …)".
+        (#"\b((ba|z|k|da)?sh|eval|source)\b.*(\$\(|`|<\()\s*(curl|wget)\b"#, "Downloads a script and runs it"),
         (#"\b(mkfs(\.\w+)?|newfs\w*)\b|\bdd\b.*\bof="#, "Can overwrite a disk"),
         (#"\bdiskutil\b.*\b(erase|partition|reformat|zero)\w*"#, "Can erase a disk"),
         (#">\s*/dev/(r?disk|sd)"#, "Can overwrite a disk"),
@@ -84,7 +92,8 @@ nonisolated enum CommandPolicy {
     ]
 
     private static let compiledPatterns: [(regex: NSRegularExpression, reason: String)] = riskyPatterns.compactMap { entry in
-        (try? NSRegularExpression(pattern: entry.pattern)).map { ($0, entry.reason) }
+        // A command can go over several lines, so `.` has to match line breaks too.
+        (try? NSRegularExpression(pattern: entry.pattern, options: [.dotMatchesLineSeparators])).map { ($0, entry.reason) }
     }
 
     /// Exposed so a test can prove every pattern compiles; a typo would otherwise silently

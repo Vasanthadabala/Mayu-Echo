@@ -9,18 +9,27 @@ struct ApprovalList: View {
 
     var body: some View {
         let editCount = viewModel.pendingProposals.count(where: \.isEdit)
+        // "Edits" would undersell it when accepting them all also deletes or moves a file.
+        let hasMoves = viewModel.pendingProposals.contains { proposal in
+            if case .move = proposal {
+                return true
+            }
+
+            return false
+        }
+        let noun = hasMoves ? "Changes" : "Edits"
 
         VStack(spacing: 8) {
             if editCount > 1 {
                 HStack(spacing: 8) {
-                    Text("\(editCount) edits to review")
+                    Text("\(editCount) \(noun.lowercased()) to review")
                         .font(.system(size: 13, weight: .semibold))
 
                     Spacer()
 
-                    Button("Reject All Edits") { viewModel.decideAllEdits(approved: false) }
+                    Button("Reject All \(noun)") { viewModel.decideAllEdits(approved: false) }
                         .buttonStyle(.mayuQuiet)
-                    Button("Accept All Edits") { viewModel.decideAllEdits(approved: true) }
+                    Button("Accept All \(noun)") { viewModel.decideAllEdits(approved: true) }
                         .buttonStyle(.mayuSecondary)
                 }
                 .padding(.leading, 4)
@@ -34,6 +43,13 @@ struct ApprovalList: View {
                             EditApprovalCard(
                                 proposal: edit,
                                 projectPath: projectPath,
+                                approve: { kept, hunks in viewModel.approve(proposal, keeping: kept, of: hunks) },
+                                reject: { viewModel.reject(proposal) }
+                            )
+                        case .move(let move):
+                            MoveApprovalCard(
+                                proposal: move,
+                                projectPath: projectPath,
                                 approve: { viewModel.approve(proposal) },
                                 reject: { viewModel.reject(proposal) }
                             )
@@ -43,6 +59,22 @@ struct ApprovalList: View {
                                 approve: { viewModel.approve(proposal) },
                                 reject: { viewModel.reject(proposal) },
                                 alwaysAllow: alwaysAllow(command, proposal)
+                            )
+                        case .question(let question):
+                            QuestionCard(
+                                proposal: question,
+                                answer: { choices, note in viewModel.answer(proposal, choices: choices, note: note) },
+                                skip: { viewModel.reject(proposal) }
+                            )
+                        case .external(let call):
+                            ExternalToolApprovalCard(
+                                proposal: call,
+                                approve: { viewModel.approve(proposal) },
+                                reject: { viewModel.reject(proposal) },
+                                alwaysAllow: {
+                                    MCPServerStore.alwaysAllow(tool: call.tool.toolName, onServer: call.tool.serverID)
+                                    viewModel.approve(proposal)
+                                }
                             )
                         }
                     }
@@ -105,16 +137,27 @@ private struct ApprovalCard<Details: View, Content: View, Actions: View>: View {
 }
 
 /// A proposed file edit. Nothing is written until it's accepted.
-private struct EditApprovalCard: View {
+struct EditApprovalCard: View {
     let proposal: ProjectFileEditProposal
     let projectPath: String?
-    let approve: () -> Void
+    /// Makes the parts that are kept. Keeping them all makes the whole edit.
+    let approve: (Set<LineDiff.Hunk.ID>, [LineDiff.Hunk]) -> Void
     let reject: () -> Void
     /// Nil until the diff is ready. Accept is off until then, because nobody should be asked
     /// to accept a change they can't see.
     @State private var lines: [ProjectDiffLine]?
+    /// Each place the edit touches, which can be kept or left out on its own.
+    @State private var hunks: [LineDiff.Hunk] = []
+    @State private var kept: Set<LineDiff.Hunk.ID> = []
 
     private nonisolated static let lineLimit = 400
+    /// Past this many, an edit is reviewed as a whole: too many parts to go through one by one.
+    private nonisolated static let hunkLimit = 30
+
+    /// Whether the edit is shown part by part, each with its own Keep switch.
+    private var isByPart: Bool {
+        hunks.count > 1
+    }
 
     var body: some View {
         ApprovalCard(
@@ -143,6 +186,14 @@ private struct EditApprovalCard: View {
                         .font(.mayuLabel)
                         .foregroundStyle(Color.mayuSecondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
+                } else if isByPart {
+                    FittingScrollView(maxHeight: 320) {
+                        VStack(spacing: 0) {
+                            ForEach(hunks) { hunk in
+                                HunkSection(hunk: hunk, isKept: isKept(hunk))
+                            }
+                        }
+                    }
                 } else {
                     FittingScrollView(maxHeight: 240) {
                         VStack(spacing: 0) {
@@ -156,30 +207,163 @@ private struct EditApprovalCard: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
         } actions: {
+            if isByPart {
+                Text("Keep only the parts you want.")
+                    .font(.mayuCaption)
+                    .foregroundStyle(Color.mayuTertiary)
+                    .padding(.leading, 6)
+            }
+
             Spacer()
 
             Button("Reject", action: reject)
                 .buttonStyle(.mayuSecondary)
-            Button("Accept", action: approve)
+            Button(acceptTitle) { approve(kept, hunks) }
                 .buttonStyle(.mayuPrimary)
-                .disabled(lines == nil)
+                .disabled(lines == nil || (isByPart && kept.isEmpty))
         }
         .task(id: proposal.id) {
             let proposal = proposal
 
-            lines = await Task.detached(priority: .userInitiated) {
-                LineDiff.lines(
-                    from: proposal.originalContent,
-                    to: proposal.proposedContent,
-                    limit: Self.lineLimit
-                )
+            let (diff, parts) = await Task.detached(priority: .userInitiated) {
+                let diff = LineDiff.lines(from: proposal.originalContent, to: proposal.proposedContent, limit: Self.lineLimit)
+                // A new file is one part.
+                let parts = proposal.originalContent == nil
+                    ? []
+                    : LineDiff.hunks(from: proposal.originalContent, to: proposal.proposedContent)
+                return (diff, parts.count <= Self.hunkLimit ? parts : [])
             }.value
+
+            hunks = parts
+            kept = Set(parts.map(\.id))
+            lines = diff
         }
+    }
+
+    private func isKept(_ hunk: LineDiff.Hunk) -> Binding<Bool> {
+        Binding {
+            kept.contains(hunk.id)
+        } set: { isKept in
+            if isKept {
+                kept.insert(hunk.id)
+            } else {
+                kept.remove(hunk.id)
+            }
+        }
+    }
+
+    private var acceptTitle: String {
+        isByPart && kept.count < hunks.count ? "Accept \(kept.count) of \(hunks.count)" : "Accept"
     }
 
     private var displayPath: String {
         projectPath.map { ProjectFileAccess.relativePath(proposal.path, projectRoot: $0) }
             ?? (proposal.path as NSString).lastPathComponent
+    }
+}
+
+/// One part of an edit: where it is, a switch to keep it, and its lines.
+private struct HunkSection: View {
+    let hunk: LineDiff.Hunk
+    @Binding var isKept: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(hunk.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.mayuSecondary)
+
+                Spacer()
+
+                Button {
+                    withAnimation(.mayuQuick) {
+                        isKept.toggle()
+                    }
+                } label: {
+                    Label(isKept ? "Keep" : "Skip", systemImage: isKept ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(isKept ? Color.primary : Color.mayuTertiary)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .help(isKept ? "Leave this part out" : "Keep this part")
+                .accessibilityLabel("Keep \(hunk.title)")
+                .accessibilityValue(isKept ? "Kept" : "Left out")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(Color.mayuFill)
+
+            VStack(spacing: 0) {
+                DiffRows(lines: hunk.diffLines)
+            }
+            .padding(.vertical, 4)
+            .opacity(isKept ? 1 : 0.4)
+        }
+    }
+}
+
+/// A file the agent wants to delete or move. Nothing happens until it's accepted.
+private struct MoveApprovalCard: View {
+    let proposal: ProjectFileMoveProposal
+    let projectPath: String?
+    let approve: () -> Void
+    let reject: () -> Void
+
+    var body: some View {
+        let action = FileMoveWording(from: relative(proposal.path), to: proposal.destination.map(relative))
+
+        ApprovalCard(title: action.verb, systemImage: action.systemImage) {
+            Text(action.destinationName.map { "\(action.sourceName) to \($0)" } ?? action.sourceName)
+                .font(.mayuCodeSmall)
+                .foregroundStyle(Color.mayuSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 8)
+        } content: {
+            // Whole paths, on as many lines as they need: a name alone could be any folder's.
+            VStack(alignment: .leading, spacing: 6) {
+                if let destination = proposal.destination {
+                    pathRow("From", proposal.path)
+                    pathRow("To", destination)
+                } else {
+                    pathRow("File", proposal.path)
+
+                    Text("It will be moved to the Trash.")
+                        .font(.mayuLabel)
+                        .foregroundStyle(Color.mayuSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+        } actions: {
+            Spacer()
+
+            Button("Reject", action: reject)
+                .buttonStyle(.mayuSecondary)
+            Button(action.verb, action: approve)
+                .buttonStyle(.mayuPrimary)
+        }
+    }
+
+    private func pathRow(_ label: String, _ path: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.mayuLabel)
+                .foregroundStyle(Color.mayuSecondary)
+                .frame(width: 36, alignment: .leading)
+
+            Text(relative(path))
+                .font(.mayuCodeSmall)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func relative(_ path: String) -> String {
+        projectPath.map { ProjectFileAccess.relativePath(path, projectRoot: $0) } ?? path
     }
 }
 
@@ -192,7 +376,7 @@ private struct CommandApprovalCard: View {
     let alwaysAllow: (() -> Void)?
 
     var body: some View {
-        ApprovalCard(title: "Run command", systemImage: "terminal") {
+        ApprovalCard(title: proposal.runsInBackground ? "Run in background" : "Run command", systemImage: "terminal") {
             Spacer(minLength: 8)
 
             if let risk = proposal.riskReason {
@@ -225,6 +409,220 @@ private struct CommandApprovalCard: View {
             Button("Run", action: approve)
                 // Doesn't look like the obvious choice when the command is risky.
                 .buttonStyle(MayuButtonStyle(kind: proposal.riskReason == nil ? .primary : .destructive))
+        }
+    }
+}
+
+/// The agent's question: a button for each choice, a field to answer in your own words, and
+/// Skip, as in Claude.
+struct QuestionCard: View {
+    let proposal: QuestionProposal
+    let answer: ([String], String) -> Void
+    let skip: () -> Void
+    @State private var picked: [String] = []
+    @State private var note = ""
+    @FocusState private var isNoteFocused: Bool
+
+    private var question: UserQuestions.Question {
+        proposal.question
+    }
+
+    private var canSend: Bool {
+        !picked.isEmpty || !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                Image(systemName: "questionmark.bubble")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.mayuSecondary)
+
+                Text(question.text)
+                    .font(.system(size: 14, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 13)
+            .padding(.bottom, 8)
+
+            VStack(spacing: 2) {
+                ForEach(Array(question.options.enumerated()), id: \.element.id) { index, option in
+                    QuestionOptionRow(
+                        number: index + 1,
+                        option: option,
+                        allowsSeveral: question.allowsSeveral,
+                        isPicked: picked.contains(option.label)
+                    ) {
+                        pick(option)
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+
+            TextField("Or write your own answer", text: $note, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .lineLimit(1...4)
+                .focused($isNoteFocused)
+                .onSubmit(send)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.mayuFill, in: .rect(cornerRadius: MayuMetrics.smallRadius, style: .continuous))
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+
+            HStack(spacing: 8) {
+                Text(question.allowsSeveral ? "Pick any that apply." : "Pick one, or write your own.")
+                    .font(.mayuCaption)
+                    .foregroundStyle(Color.mayuTertiary)
+                    .padding(.leading, 6)
+
+                Spacer()
+
+                Button("Skip", action: skip)
+                    .buttonStyle(.mayuQuiet)
+                    .help("Let the agent carry on with its best judgment")
+                Button("Send", action: send)
+                    .buttonStyle(.mayuPrimary)
+                    .disabled(!canSend)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            .padding(8)
+            .padding(.top, 4)
+        }
+        .mayuCard(fill: .mayuRaised, stroke: .mayuOutline)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Question: \(question.text)")
+    }
+
+    private func pick(_ option: UserQuestions.Question.Option) {
+        if question.allowsSeveral {
+            if let index = picked.firstIndex(of: option.label) {
+                picked.remove(at: index)
+            } else {
+                picked.append(option.label)
+            }
+        } else if picked == [option.label] {
+            picked = []
+        } else {
+            picked = [option.label]
+
+            // One choice and nothing written: that's the answer.
+            if note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                send()
+            }
+        }
+    }
+
+    private func send() {
+        guard canSend else {
+            return
+        }
+
+        // In the order they're listed, not the order they were clicked.
+        let ordered = question.options.map(\.label).filter(picked.contains)
+        answer(ordered, note)
+    }
+}
+
+private struct QuestionOptionRow: View {
+    let number: Int
+    let option: UserQuestions.Question.Option
+    let allowsSeveral: Bool
+    let isPicked: Bool
+    let pick: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: pick) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("\(number)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(isPicked ? Color.mayuOnInk : Color.mayuSecondary)
+                    .frame(width: 20, height: 20)
+                    .background(isPicked ? Color.mayuInk : Color.mayuFill, in: allowsSeveral ? AnyShape(.rect(cornerRadius: 5)) : AnyShape(.circle))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.label)
+                        .font(.system(size: 13.5, weight: isPicked ? .semibold : .regular))
+
+                    if let detail = option.detail {
+                        Text(detail)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Color.mayuSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(
+                isPicked ? Color.mayuFillStrong : (isHovered ? Color.mayuFill : .clear),
+                in: .rect(cornerRadius: MayuMetrics.smallRadius, style: .continuous)
+            )
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.mayuQuick, value: isHovered)
+        .accessibilityAddTraits(isPicked ? .isSelected : [])
+    }
+}
+
+/// A call to a tool on one of the user's MCP servers, with exactly what it will be sent.
+private struct ExternalToolApprovalCard: View {
+    let proposal: ExternalToolProposal
+    let approve: () -> Void
+    let reject: () -> Void
+    let alwaysAllow: () -> Void
+
+    /// The arguments, laid out to read, or as they came if they aren't JSON.
+    private var arguments: String {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(proposal.argumentsJSON.utf8)),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return proposal.argumentsJSON
+        }
+
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    var body: some View {
+        ApprovalCard(title: "Use \(proposal.tool.toolName)", systemImage: "puzzlepiece.extension") {
+            Text("on \(proposal.tool.serverName)")
+                .font(.system(size: 12.5))
+                .foregroundStyle(Color.mayuSecondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+        } content: {
+            ScrollView {
+                Text(arguments.isEmpty || arguments == "{}" ? "No arguments" : arguments)
+                    .font(.mayuCodeSmall)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .frame(maxHeight: 220)
+            .fixedSize(horizontal: false, vertical: true)
+            .background { Color.mayuCode }
+        } actions: {
+            Button("Always Allow", action: alwaysAllow)
+                .buttonStyle(.mayuQuiet)
+                .help("Run this tool now, and don’t ask about it again. You can change this in Settings → MCP servers.")
+
+            Spacer()
+
+            Button("Reject", action: reject)
+                .buttonStyle(.mayuSecondary)
+            Button("Allow", action: approve)
+                .buttonStyle(.mayuPrimary)
         }
     }
 }
