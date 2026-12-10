@@ -780,8 +780,8 @@ struct ChatView: View {
         saveContext()
     }
 
-    /// Asks first, unless the folder is empty and nothing would move. Ignored while already
-    /// asking, so the question and its button are always about the same folder.
+    /// Asks first, unless the folder is empty and no chat would go with it. Ignored while
+    /// already asking, so the question and its button are always about the same folder.
     private func confirmDeletion(of folder: ChatFolder) {
         guard folderToDelete == nil else {
             return
@@ -798,17 +798,29 @@ struct ChatView: View {
         let count = folder.chats.count
 
         return count == 1
-            ? "Its chat won’t be deleted. It will move out of the folder."
-            : "Its \(count) chats won’t be deleted. They’ll move out of the folder."
+            ? "This also deletes its chat and all its messages. You can’t undo this."
+            : "This also deletes its \(count) chats and all their messages. You can’t undo this."
     }
 
+    /// Deletes the folder and the chats in it.
     private func delete(_ folder: ChatFolder) {
-        if navigation.current.selection == .newChatInFolder(folder.persistentModelID) {
+        let chats = folder.chats
+        let chatIDs = Set(chats.map(\.persistentModelID))
+
+        // Stop first, so no agent can keep writing to a chat that's being deleted.
+        sessions.end(chats: chatIDs, modelContext: modelContext)
+
+        let isShowingIt = navigation.current.selection == .newChatInFolder(folder.persistentModelID)
+            || (navigation.current.selection != .models
+                && selectedItem.map { chatIDs.contains($0.persistentModelID) } == true)
+
+        if isShowingIt {
             navigation.replaceCurrent(with: .newChat(projectPath: nil))
         }
 
         withAnimation(.mayuSmooth) {
             collapsed.wrappedValue.remove(folder.sidebarKey)
+            chats.forEach(modelContext.delete)
             modelContext.delete(folder)
             saveContext()
         }

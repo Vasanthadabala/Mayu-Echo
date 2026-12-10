@@ -137,7 +137,7 @@ struct AssistantMessageView: View, Equatable {
         // The model's thinking is never shown, only that it's thinking.
         let answer = ReasoningText.split(message.content).answer
         // Some models send blank lines before the answer. Keep the indicator up until then.
-        let hasAnswer = !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAnswer = WorkingRow.hasAnswer(message)
 
         VStack(alignment: .leading, spacing: 10) {
             if hasAnswer {

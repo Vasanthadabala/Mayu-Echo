@@ -84,12 +84,12 @@ nonisolated final class HuggingFaceModelDownloader {
 
     func download(
         model: LLMModel,
-        progress: @MainActor @escaping (Double) -> Void
+        progress: @MainActor @escaping (DownloadProgress) -> Void
     ) async throws -> URL {
         let directory = localDirectory(for: model)
 
         if fileManager.fileExists(atPath: completionMarkerURL(for: model).path) {
-            await progress(1)
+            await progress(.finished)
             return directory
         }
 
@@ -104,11 +104,12 @@ nonisolated final class HuggingFaceModelDownloader {
         }
 
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-        await progress(0.02)
+        await progress(DownloadProgress(fraction: 0.02))
 
         let totalDownloadSize = files.reduce(Int64(0)) { partialResult, file in
             partialResult + file.progressSize
         }
+        recordTotalSize(totalDownloadSize, in: directory)
         var completedDownloadSize: Int64 = 0
 
         for file in files {
@@ -118,7 +119,7 @@ nonisolated final class HuggingFaceModelDownloader {
             let destinationURL = localFileURL(for: filename, in: directory)
             if fileManager.fileExists(atPath: destinationURL.path) {
                 completedDownloadSize += file.progressSize
-                await progress(progressValue(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
+                await progress(downloadProgress(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
                 continue
             }
 
@@ -136,7 +137,7 @@ nonisolated final class HuggingFaceModelDownloader {
                 expectedSize: file.size
             ) {
                 completedDownloadSize += file.progressSize
-                await progress(progressValue(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
+                await progress(downloadProgress(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
                 continue
             }
 
@@ -148,7 +149,7 @@ nonisolated final class HuggingFaceModelDownloader {
             ) { downloadedBytes in
                 Task { @MainActor in
                     progress(
-                        self.progressValue(
+                        self.downloadProgress(
                             completedBytes: completedSizeBeforeFile + min(downloadedBytes, file.progressSize),
                             totalBytes: totalDownloadSize
                         )
@@ -157,12 +158,97 @@ nonisolated final class HuggingFaceModelDownloader {
             }
             try validate(response: response, filename: filename)
             completedDownloadSize += file.progressSize
-            await progress(progressValue(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
+            await progress(downloadProgress(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
         }
 
         try writeManifest(info: info, model: model, files: files.map(\.filename), directory: directory)
-        await progress(1)
+        await progress(DownloadProgress(fraction: 1, completedBytes: totalDownloadSize, totalBytes: totalDownloadSize))
         return directory
+    }
+
+    // MARK: - Stopped downloads
+
+    /// What a download that was stopped left on disk, or nil if it left nothing worth showing.
+    /// The total is known once a download has started since this was added.
+    func partialDownload(of model: LLMModel) -> DownloadProgress? {
+        guard model.bookmarkData == nil, let (directory, marker) = downloadLocation(for: model),
+              fileManager.fileExists(atPath: directory.path),
+              !fileManager.fileExists(atPath: marker.path) else {
+            return nil
+        }
+
+        let bytes = filesSize(in: directory)
+
+        // A few small files, like its settings, aren't worth offering to resume or delete.
+        guard bytes >= Self.smallestPartialDownload else {
+            return nil
+        }
+
+        let total = (try? String(contentsOf: directory.appendingPathComponent(Self.sizeFileName), encoding: .utf8))
+            .flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { $0 > 0 ? $0 : nil }
+
+        return DownloadProgress(
+            fraction: total.map { min(Double(bytes) / Double($0), 1) } ?? 0,
+            completedBytes: bytes,
+            totalBytes: total
+        )
+    }
+
+    /// Deletes what a stopped download left. A finished download is left alone.
+    func deletePartialDownload(of model: LLMModel) throws {
+        guard model.bookmarkData == nil, let (directory, marker) = downloadLocation(for: model),
+              fileManager.fileExists(atPath: directory.path),
+              !fileManager.fileExists(atPath: marker.path) else {
+            return
+        }
+
+        try fileManager.removeItem(at: directory)
+    }
+
+    /// Less than this is only a model's small files, not part of its weights.
+    static let smallestPartialDownload: Int64 = 1_000_000
+    /// Holds a download's total size, so a stopped one can say how much of it is there.
+    private static let sizeFileName = ".download-size"
+
+    private func downloadLocation(for model: LLMModel) -> (directory: URL, marker: URL)? {
+        switch model.provider {
+        case .mlx:
+            return (localDirectory(for: model), completionMarkerURL(for: model))
+        case .llamaCpp:
+            return (ggufDirectory(for: model), ggufCompletionMarkerURL(for: model))
+        case .api:
+            return nil
+        }
+    }
+
+    private func recordTotalSize(_ bytes: Int64?, in directory: URL) {
+        guard let bytes, bytes > 0 else {
+            return
+        }
+
+        try? Data(String(bytes).utf8).write(to: directory.appendingPathComponent(Self.sizeFileName), options: .atomic)
+    }
+
+    /// Every file in the folder, partly downloaded ones included.
+    private func filesSize(in directory: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey]
+
+        guard let files = fileManager.enumerator(at: directory, includingPropertiesForKeys: keys) else {
+            return 0
+        }
+
+        var total: Int64 = 0
+
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else {
+                continue
+            }
+
+            total += Int64(values.fileSize ?? 0)
+        }
+
+        return total
     }
 
     func deleteDownloadedModel(_ model: LLMModel) throws {
@@ -234,15 +320,15 @@ nonisolated final class HuggingFaceModelDownloader {
 
     func downloadGGUF(
         model: LLMModel,
-        progress: @MainActor @escaping (Double) -> Void
+        progress: @MainActor @escaping (DownloadProgress) -> Void
     ) async throws -> URL {
         if fileManager.fileExists(atPath: ggufCompletionMarkerURL(for: model).path),
            let existing = ggufFileURL(for: model) {
-            await progress(1)
+            await progress(.finished)
             return existing
         }
 
-        await progress(0.01)
+        await progress(DownloadProgress(fraction: 0.01))
 
         let info = try await fetchModelInfo(repository: model.repository)
         let candidates = info.siblings.filter { sibling in
@@ -259,6 +345,7 @@ nonisolated final class HuggingFaceModelDownloader {
 
         let destinationURL = directory.appendingPathComponent(chosen.rfilename)
         let expectedSize = chosen.downloadSize
+        recordTotalSize(expectedSize, in: directory)
 
         let partialURL = partialFileURL(for: destinationURL)
         // A partial file that already has every byte (the app quit before moving it) only needs
@@ -278,9 +365,13 @@ nonisolated final class HuggingFaceModelDownloader {
                 expectedSize: expectedSize
             ) { downloadedBytes in
                 Task { @MainActor in
-                    progress(self.progressValue(
+                    progress(DownloadProgress(
+                        fraction: self.progressValue(
+                            completedBytes: downloadedBytes,
+                            totalBytes: expectedSize ?? max(downloadedBytes, 1)
+                        ),
                         completedBytes: downloadedBytes,
-                        totalBytes: expectedSize ?? max(downloadedBytes, 1)
+                        totalBytes: expectedSize
                     ))
                 }
             }
@@ -289,7 +380,7 @@ nonisolated final class HuggingFaceModelDownloader {
         }
 
         try Data().write(to: ggufCompletionMarkerURL(for: model), options: .atomic)
-        await progress(1)
+        await progress(DownloadProgress(fraction: 1, completedBytes: expectedSize ?? 0, totalBytes: expectedSize))
         return destinationURL
     }
 
@@ -462,6 +553,14 @@ nonisolated final class HuggingFaceModelDownloader {
         return (attributes[.size] as? NSNumber)?.int64Value ?? 0
     }
 
+    private func downloadProgress(completedBytes: Int64, totalBytes: Int64) -> DownloadProgress {
+        DownloadProgress(
+            fraction: progressValue(completedBytes: completedBytes, totalBytes: totalBytes),
+            completedBytes: completedBytes,
+            totalBytes: totalBytes
+        )
+    }
+
     private func progressValue(completedBytes: Int64, totalBytes: Int64) -> Double {
         guard totalBytes > 0 else {
             return 1
@@ -601,6 +700,33 @@ private nonisolated final class ActiveDownloads: @unchecked Sendable {
 
     func end(_ path: String) {
         lock.withLock { _ = paths.remove(path) }
+    }
+}
+
+/// How far a download has got: the share done, and how many bytes of how many.
+nonisolated struct DownloadProgress: Equatable, Sendable {
+    /// From 0 to 1.
+    var fraction: Double
+    var completedBytes: Int64 = 0
+    /// Nil until the size is known.
+    var totalBytes: Int64?
+
+    static let finished = DownloadProgress(fraction: 1)
+
+    /// "3.4 GB of 15.4 GB downloaded", or "3.4 GB downloaded" without the total, for a
+    /// download that was stopped.
+    var stoppedText: String {
+        sizeText.map { "\($0) downloaded" } ?? "\(completedBytes.formatted(ByteCountFormatStyle(style: .file))) downloaded"
+    }
+
+    /// "1.2 GB of 15.4 GB", or nil before the size is known.
+    var sizeText: String? {
+        guard let totalBytes, totalBytes > 1 else {
+            return nil
+        }
+
+        let style = ByteCountFormatStyle(style: .file)
+        return "\(min(completedBytes, totalBytes).formatted(style)) of \(totalBytes.formatted(style))"
     }
 }
 

@@ -47,7 +47,7 @@ nonisolated enum ConversationHistory {
             case .command:
                 // The instructions already include whatever the user typed after the command.
                 result.content = "I ran the \(attachment.name) command. Its instructions are:\n\n\(text)"
-            case .image:
+            case .image, .document:
                 break
             }
         }

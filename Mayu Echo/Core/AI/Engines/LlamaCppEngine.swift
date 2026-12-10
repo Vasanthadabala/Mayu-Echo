@@ -259,10 +259,20 @@ actor LlamaCppEngine: LLMEngine {
 
             let filterBox = FilterBox()
             // The library has no reply limit, so count the tokens. It sends one at a time.
-            let replyLimit = TokenBudget(
-                contextLength: clampedContextLength(for: downloader.ggufModelWithLocalStatus(model)),
-                requestedReply: options.maxTokens
-            ).reservedReply
+            // LLM.swift can't end a reply's thinking and carry on, so any thinking shares the
+            // level's limit with the answer. (The GGUF models Mayu offers don't think.) The
+            // window is fixed when the model loads, so the reply gets only the part kept for it.
+            let contextLength = clampedContextLength(for: downloader.ggufModelWithLocalStatus(model))
+            let replyLimit = LocalReplyLimits(
+                intelligence: options.intelligence,
+                limitsThinking: false,
+                longestReply: options.maxTokens,
+                contextLength: contextLength,
+                available: TokenBudget(
+                    contextLength: contextLength,
+                    requestedReply: options.maxTokens
+                ).reservedReply
+            ).answer
             let stopFlag = self.stopFlag
 
             await withTaskCancellationHandler {

@@ -262,7 +262,9 @@ struct SidebarTests {
         }
     }
 
-    @Test func deletingAFolderKeepsItsChats() throws {
+    /// The store itself never deletes a folder's chats with it. Delete Folder in the sidebar
+    /// deletes them first, on purpose, after asking.
+    @Test func theStoreKeepsAFoldersChatsIfOnlyTheFolderIsDeleted() throws {
         let chats = [try chat("a"), try chat("b", isPinned: true)]
         container.mainContext.insert(ChatMessageRecord(message: LLMMessage(role: .user, content: "Keep me"), chat: chats[0]))
         let work = try folder("Work", chats: chats)

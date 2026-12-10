@@ -69,7 +69,8 @@ struct TasksSection: View {
                 .padding(.top, 4)
 
             if !tasks.finishedThisTurn.isEmpty {
-                FinishedGroup(tasks: tasks.finishedThisTurn, expandedIDs: $expandedIDs)
+                // Just the list here. The Background tasks panel opens each one.
+                FinishedGroup(tasks: tasks.finishedThisTurn, expandedIDs: $expandedIDs, opensRows: false)
                     .padding(.top, 2)
             }
         }
@@ -102,8 +103,8 @@ struct TasksPanel: View {
     }
 }
 
-/// What the Background tasks panel lists: the running work as cards, then what's waiting and
-/// what has finished.
+/// What the Background tasks panel lists: what's running, then what's waiting and what has
+/// finished. Running and finished rows look alike, each opening to show more.
 struct TasksPanelContent: View {
     let list: ChatTaskList
     @Binding var expandedIDs: Set<String>
@@ -121,12 +122,12 @@ struct TasksPanelContent: View {
                     StopAllButton(stop: list.stop)
                 }
 
-                VStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(tasks.running) { task in
                         BackgroundTaskRow(
                             task: task,
                             isExpanded: expansion(of: task.id, in: $expandedIDs),
-                            isCard: true,
+                            isInPanel: true,
                             stop: { list.stopTask(task) }
                         )
                     }
@@ -150,6 +151,8 @@ struct TasksPanelContent: View {
 private struct FinishedGroup: View {
     let tasks: [ChatTasks.Finished]
     @Binding var expandedIDs: Set<String>
+    /// Whether each row opens to show its output or report. In the details card, they don't.
+    var opensRows = true
     @State private var isExpanded = false
 
     private static let shownCount = 50
@@ -194,14 +197,14 @@ private struct FinishedGroup: View {
 
             if isExpanded {
                 ForEach(tasks.prefix(Self.shownCount)) { task in
-                    FinishedTaskRow(task: task, isExpanded: expansion(of: task.id, in: $expandedIDs))
+                    FinishedTaskRow(task: task, isExpanded: expansion(of: task.id, in: $expandedIDs), opens: opensRows)
                 }
 
                 if tasks.count > Self.shownCount {
                     Text("and \(tasks.count - Self.shownCount) earlier")
                         .font(.mayuCaption)
                         .foregroundStyle(Color.mayuTertiary)
-                        .padding(.leading, 16)
+                        .padding(.leading, opensRows ? 16 : 0)
                 }
             }
         }
@@ -277,15 +280,15 @@ private struct StopAllButton: View {
 private struct BackgroundTaskRow: View {
     let task: ChatTasks.Running
     @Binding var isExpanded: Bool
-    /// In the Background tasks panel, each one is a card with an arrow after its name. In the
-    /// details card, it's a line with an icon.
-    var isCard = false
+    /// In the Background tasks panel, it looks like a finished row, with a chevron before its
+    /// name. In the details card, it has an icon instead.
+    var isInPanel = false
     let stop: () -> Void
     @State private var isHovered = false
 
     var body: some View {
-        if isCard {
-            card
+        if isInPanel {
+            panelRow
         } else {
             line
         }
@@ -334,26 +337,23 @@ private struct BackgroundTaskRow: View {
         }
     }
 
-    private var card: some View {
+    private var panelRow: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Button {
                     isExpanded.toggle()
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        DisclosureChevron(isExpanded: isExpanded)
+                            .frame(width: 10)
+
                         title
-                            .layoutPriority(1)
 
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color.mayuTertiary)
-                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                            .accessibilityHidden(true)
-
-                        Spacer(minLength: 8)
+                        Spacer(minLength: 6)
 
                         trailing
                     }
+                    .frame(minHeight: 26)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
@@ -363,31 +363,22 @@ private struct BackgroundTaskRow: View {
 
                 stopButton
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 8)
-            .frame(minHeight: 44)
 
             if isExpanded {
-                Hairline()
-
                 details
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(10)
+                    .background(Color.mayuFill, in: .rect(cornerRadius: 8, style: .continuous))
+                    .padding(.leading, 18)
+                    .padding(.bottom, 4)
                     .transition(.opacity)
             }
         }
-        .background(
-            isHovered || isExpanded ? Color.mayuFillStrong : Color.mayuFill,
-            in: .rect(cornerRadius: 10, style: .continuous)
-        )
-        .onHover { isHovered = $0 }
-        .animation(.mayuQuick, value: isHovered)
     }
 
     private var title: some View {
         Text(task.title)
-            .font(task.kind == .command ? .mayuCodeSmall : .system(size: isCard ? 13.5 : 13))
-            .foregroundStyle(Color.primary)
+            .font(task.kind == .command ? .mayuCodeSmall : .system(size: isInPanel ? 12.5 : 13))
+            .foregroundStyle(isInPanel ? Color.mayuInk : Color.primary)
             .lineLimit(1)
             .truncationMode(.tail)
     }
@@ -396,7 +387,7 @@ private struct BackgroundTaskRow: View {
         IconButton(
             task.id.hasPrefix(ChatTasks.backgroundTaskPrefix) ? "Stop this command" : "Stop the agent's work (⌘.)",
             systemImage: "stop.fill",
-            size: isCard ? 24 : 20,
+            size: 20,
             action: stop
         )
     }
@@ -438,7 +429,7 @@ private struct BackgroundTaskRow: View {
             // Counts up while it runs.
             TimelineView(.periodic(from: startedAt, by: 1)) { context in
                 Text(ElapsedTime.text(from: startedAt, to: context.date))
-                    .font(.system(size: 12.5))
+                    .font(.system(size: isInPanel ? 12 : 12.5))
                     .monospacedDigit()
                     .foregroundStyle(Color.mayuTertiary)
                     .fixedSize()
@@ -476,44 +467,29 @@ private struct BackgroundTaskIcon: View {
 private struct FinishedTaskRow: View {
     let task: ChatTasks.Finished
     @Binding var isExpanded: Bool
+    /// Whether it opens to show the output or report, with a chevron before its name.
+    var opens = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                isExpanded.toggle()
-            } label: {
-                HStack(spacing: 8) {
-                    DisclosureChevron(isExpanded: isExpanded)
-                        .frame(width: 10)
-
-                    Text(task.title)
-                        .font(task.kind == .command ? .mayuCodeSmall : .system(size: 12.5))
-                        .foregroundStyle(task.status == .succeeded ? Color.mayuInk : Color.mayuSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 6)
-
-                    if let label = task.status.label {
-                        Text(label)
-                            .foregroundStyle(task.status == .failed ? Color.mayuRemoved : Color.mayuTertiary)
-                            .fixedSize()
-                    } else if let duration = task.duration {
-                        Text(duration)
-                            .monospacedDigit()
-                            .foregroundStyle(Color.mayuTertiary)
-                            .fixedSize()
+            Group {
+                if opens {
+                    Button {
+                        isExpanded.toggle()
+                    } label: {
+                        line
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    line
+                        .help(task.title)
+                        .accessibilityElement(children: .ignore)
                 }
-                .font(.system(size: 12))
-                .frame(minHeight: 26)
-                .contentShape(.rect)
             }
-            .buttonStyle(.plain)
             .accessibilityLabel(task.title)
             .accessibilityValue([task.status.label, task.duration].compactMap(\.self).joined(separator: ", "))
 
-            if isExpanded {
+            if opens, isExpanded {
                 Group {
                     switch task.kind {
                     case .command:
@@ -530,6 +506,38 @@ private struct FinishedTaskRow: View {
                     .transition(.opacity)
             }
         }
+    }
+
+    /// Its name, then how it ended or how long it took.
+    private var line: some View {
+        HStack(spacing: 8) {
+            if opens {
+                DisclosureChevron(isExpanded: isExpanded)
+                    .frame(width: 10)
+            }
+
+            Text(task.title)
+                .font(task.kind == .command ? .mayuCodeSmall : .system(size: 12.5))
+                .foregroundStyle(task.status == .succeeded ? Color.mayuInk : Color.mayuSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 6)
+
+            if let label = task.status.label {
+                Text(label)
+                    .foregroundStyle(task.status == .failed ? Color.mayuRemoved : Color.mayuTertiary)
+                    .fixedSize()
+            } else if let duration = task.duration {
+                Text(duration)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.mayuTertiary)
+                    .fixedSize()
+            }
+        }
+        .font(.system(size: 12))
+        .frame(minHeight: 26)
+        .contentShape(.rect)
     }
 }
 

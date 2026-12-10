@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import SwiftData
 import Testing
 @testable import Mayu_Echo
@@ -137,6 +138,8 @@ final class ScriptedProvider: URLProtocol, @unchecked Sendable {
         case events([String])
         /// Never finishes, like a model that's still thinking.
         case hang
+        /// Sends these events, then never finishes, like a model partway through a reply.
+        case hangAfter([String])
         /// Sends these events, then loses the connection, as a network can while a model thinks.
         case dropConnection([String])
     }
@@ -217,6 +220,11 @@ final class ScriptedProvider: URLProtocol, @unchecked Sendable {
             }])])
         case .hang:
             sendHeaders(200)
+        case .hangAfter(let events):
+            // Without a type, URLSession holds back the start of a response to guess one, so
+            // text from a reply that hasn't finished would never arrive.
+            sendHeaders(200, contentType: "text/event-stream")
+            client?.urlProtocol(self, didLoad: Data(events.map { "data: \($0)\n\n" }.joined().utf8))
         case .dropConnection(let events):
             sendHeaders(200)
             client?.urlProtocol(self, didLoad: Data(events.map { "data: \($0)\n\n" }.joined().utf8))
@@ -234,9 +242,14 @@ final class ScriptedProvider: URLProtocol, @unchecked Sendable {
         String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
     }
 
-    private func sendHeaders(_ status: Int) {
+    private func sendHeaders(_ status: Int, contentType: String? = nil) {
         guard let url = request.url,
-              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
+              let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: nil,
+                headerFields: contentType.map { ["Content-Type": $0] }
+              ) else {
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -975,6 +988,130 @@ struct AgentTests {
         #expect(messages[(index + 1)...].map(\.content).filter { !$0.isEmpty } == ["Read it, and checked b too."])
         #expect(session.viewModel.queuedPrompts.isEmpty)
         #expect(ScriptedProvider.requests.count == 2)
+    }
+
+    /// Send now doesn't wait for a long think to end: the reply is cut short, and the step
+    /// starts again with the message, which the agent is told cut it short.
+    @Test func sendNowCutsAThinkingReplyShort() async throws {
+        let session = try Session(mode: .ask, script: [.hang, .text("Drew three kinds.")])
+        session.viewModel.send("Draw a man eating steak")
+        session.viewModel.send("Make 3 different types")
+        try await session.wait("the request") { ScriptedProvider.requests.count == 1 }
+        try await session.wait("the reply to start") { session.viewModel.canInterruptReply }
+
+        session.viewModel.sendQueuedPromptNow(session.viewModel.queuedPrompts[0])
+        try await session.wait("the reply") { session.lastReply == "Drew three kinds." && !session.viewModel.isGenerating }
+
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.viewModel.queuedPrompts.isEmpty)
+        // The reply that was only thinking is gone; the message comes before the new one.
+        #expect(session.viewModel.messages.map(\.content) == ["Draw a man eating steak", "Make 3 different types", "Drew three kinds."])
+
+        let second = ScriptedProvider.messages(inRequest: 1)
+        let joined = try #require(second.last?["content"] as? String)
+        #expect(second.last?["role"] as? String == "user")
+        #expect(joined.contains("Make 3 different types"))
+        #expect(joined.contains("cut your last reply short"))
+        #expect(ScriptedProvider.requests.count == 2)
+    }
+
+    /// What the reply had written before it was cut short stays, and the model is sent it.
+    @Test func sendNowKeepsWhatTheReplyHadWritten() async throws {
+        let session = try Session(mode: .ask, script: [
+            // A whole line: models that write tools as text have a line's end held back.
+            .hangAfter([ScriptedProvider.delta(["content": "I'll draw one steak dinner.\n"])]),
+            .text("Three kinds, then.")
+        ])
+        session.viewModel.send("Draw a steak dinner")
+        session.viewModel.send("Make 3 different types")
+        try await session.wait("the partial reply") { session.lastReply?.hasPrefix("I'll draw one steak dinner.") == true }
+
+        session.viewModel.sendQueuedPromptNow(session.viewModel.queuedPrompts[0])
+        try await session.wait("the reply") { session.lastReply == "Three kinds, then." && !session.viewModel.isGenerating }
+
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.viewModel.messages.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) } == [
+            "Draw a steak dinner", "I'll draw one steak dinner.", "Make 3 different types", "Three kinds, then."
+        ])
+
+        let second = ScriptedProvider.messages(inRequest: 1)
+        #expect(Array(second.compactMap { $0["role"] as? String }.suffix(2)) == ["assistant", "user"])
+        #expect((second.dropLast().last?["content"] as? String) == "I'll draw one steak dinner.")
+        #expect(!session.viewModel.canInterruptReply)
+    }
+
+    /// Return while the reply is only thinking starts it again with both messages, so the
+    /// answer takes the second into account: one ant-and-lion joke, not a joke and then another.
+    @Test func returnWhileTheReplyIsThinkingStartsItAgain() async throws {
+        let session = try Session(mode: .ask, script: [.hang, .text("An ant and a lion walk into a bar.")])
+        session.viewModel.send("Tell me a joke in 10 lines")
+        try await session.wait("the reply to start") { session.viewModel.isReplyStillThinking }
+
+        session.viewModel.send("It should be about an ant and a lion")
+        try await session.wait("the reply") { session.lastReply == "An ant and a lion walk into a bar." && !session.viewModel.isGenerating }
+
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.viewModel.queuedPrompts.isEmpty)
+        #expect(session.viewModel.messages.map(\.content) == [
+            "Tell me a joke in 10 lines", "It should be about an ant and a lion", "An ant and a lion walk into a bar."
+        ])
+        #expect(ScriptedProvider.requests.count == 2)
+
+        let second = ScriptedProvider.messages(inRequest: 1)
+        #expect(second.compactMap { $0["content"] as? String }.contains { $0.contains("Tell me a joke in 10 lines") })
+        #expect((second.last?["content"] as? String)?.contains("about an ant and a lion") == true)
+    }
+
+    /// Once the reply has words on screen, Return waits as before: nothing the user is
+    /// reading disappears.
+    @Test func returnAfterTheReplyHasWordsWaits() async throws {
+        let session = try Session(mode: .ask, script: [
+            .hangAfter([ScriptedProvider.delta(["content": "Here's one about a guy at a job interview.\n"])])
+        ])
+        session.viewModel.send("Tell me a joke")
+        try await session.wait("the partial reply") { session.lastReply?.hasPrefix("Here's one") == true }
+        #expect(!session.viewModel.isReplyStillThinking)
+
+        session.viewModel.send("About an ant and a lion")
+        try await Task.sleep(for: .milliseconds(300))
+
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["About an ant and a lion"])
+        #expect(session.lastReply?.hasPrefix("Here's one") == true)
+        #expect(ScriptedProvider.requests.count == 1)
+
+        session.viewModel.cancel()
+    }
+
+    /// The agent makes a document, even in Ask mode: it shows in the chat, and the model is
+    /// told it's there instead of being sent it.
+    @Test func theAgentMakesADocument() async throws {
+        let session = try Session(mode: .ask, script: [
+            .tools([(DocumentTools.toolName, ["title": "Project Summary", "content": "## Overview\n\nA movie app.\n\n| A | B |\n| - | - |\n| 1 | 2 |"])]),
+            .text("Here's the summary.")
+        ])
+        session.viewModel.send("Make a PDF summary of the project")
+        try await session.finish()
+
+        #expect(session.viewModel.turnError == nil)
+        let result = try #require(session.viewModel.messages.first { $0.role == .tool })
+        let document = try #require(result.attachments?.first)
+        #expect(document.kind == .document)
+        #expect(document.name == "Project Summary.pdf")
+        #expect(PDFDocument(data: document.data)?.string?.contains("A movie app.") == true)
+        #expect(result.content.hasPrefix("Created “Project Summary.pdf”"))
+        #expect(session.lastReply == "Here's the summary.")
+
+        // The second request has the result's text, not the file.
+        let second = ScriptedProvider.messages(inRequest: 1)
+        let tool = try #require(second.last { $0["role"] as? String == "tool" })
+        #expect((tool["content"] as? String)?.hasPrefix("Created") == true)
+        #expect(ScriptedProvider.requests.first.map { Self.offers(DocumentTools.toolName, in: $0) } == true)
+    }
+
+    private static func offers(_ tool: String, in request: [String: Any]) -> Bool {
+        (request["tools"] as? [[String: Any]] ?? []).contains { entry in
+            (entry["function"] as? [String: Any])?["name"] as? String == tool
+        }
     }
 
     /// If the agent finishes before its next step, the message is simply the next one sent.

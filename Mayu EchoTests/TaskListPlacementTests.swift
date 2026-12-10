@@ -16,11 +16,33 @@ struct TaskListPlacementTests {
         #expect(TaskListPlacement.placement(in: items, isGenerating: true) == .inGroup("activity-1"))
     }
 
-    @Test func whileAReplyIsWrittenItGoesAboveIt() {
-        let reply = LLMMessage(role: .assistant, content: "Here's what I found")
+    @Test func whileAReplyIsThinkingItGoesAboveIt() {
+        let reply = LLMMessage(role: .assistant, content: "")
         let items: [TranscriptItem] = [.message(question), .activity(step), .message(reply)]
 
         #expect(TaskListPlacement.placement(in: items, isGenerating: true) == .before(reply.id.uuidString))
+    }
+
+    @Test func onceTheReplyHasWordsItGoesAboveTheWorkingRow() {
+        let reply = LLMMessage(role: .assistant, content: "I'll split the scan across six helpers.")
+        let items: [TranscriptItem] = [.message(question), .activity(step), .message(reply)]
+
+        #expect(WorkingRow.isShown(after: items, isGenerating: true, isWaitingForUser: false))
+        #expect(TaskListPlacement.placement(in: items, isGenerating: true) == .after(reply.id.uuidString))
+    }
+
+    @Test func theWorkingRowFillsOnlyTheGaps() {
+        let thinking = LLMMessage(role: .assistant, content: "<think>Planning</think>\n\n")
+        let reply = LLMMessage(role: .assistant, content: "Mapping the project.")
+
+        // "Thinking" or a running step already says so.
+        #expect(!WorkingRow.isShown(after: [.message(question), .message(thinking)], isGenerating: true, isWaitingForUser: false))
+        #expect(!WorkingRow.isShown(after: [.message(question), .activity(step)], isGenerating: true, isWaitingForUser: false))
+        // A message sent while the agent works, before it picks it up.
+        #expect(WorkingRow.isShown(after: [.message(reply), .message(question)], isGenerating: true, isWaitingForUser: false))
+        // Waiting for the user, or done.
+        #expect(!WorkingRow.isShown(after: [.message(question), .message(reply)], isGenerating: true, isWaitingForUser: true))
+        #expect(!WorkingRow.isShown(after: [.message(question), .message(reply)], isGenerating: false, isWaitingForUser: false))
     }
 
     @Test func onceTheAgentStopsItGoesAtTheEnd() {

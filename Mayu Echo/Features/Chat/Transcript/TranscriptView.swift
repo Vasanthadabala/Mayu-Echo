@@ -62,7 +62,12 @@ struct TranscriptView: View {
                 progress: Self.stepProgress(helpers: viewModel.subAgents)
             )
             : nil
-        let taskPlacement = taskList == nil ? nil : TaskListPlacement.placement(in: items, isGenerating: isGenerating)
+        // Waiting for an approval or an answer isn't working.
+        let isWaitingForUser = !viewModel.pendingProposals.isEmpty
+        let showsWorkingRow = WorkingRow.isShown(after: items, isGenerating: isGenerating, isWaitingForUser: isWaitingForUser)
+        let taskPlacement = taskList == nil
+            ? nil
+            : TaskListPlacement.placement(in: items, isGenerating: isGenerating, isWaitingForUser: isWaitingForUser)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -124,8 +129,8 @@ struct TranscriptView: View {
                                     TerminalResultView(message: message)
                                 }
 
-                            case .images(let message):
-                                GeneratedImagesView(message: message)
+                            case .images(let message, let prompt):
+                                GeneratedImagesView(message: message, prompt: prompt)
                                     .equatable()
                             }
                         }
@@ -143,6 +148,11 @@ struct TranscriptView: View {
                         }
                     }
                     .padding(.top, index == 0 ? 0 : spacing(before: item, after: items[index - 1]))
+                }
+
+                if showsWorkingRow {
+                    LiveStatusRow(title: "Working")
+                        .padding(.top, 12)
                 }
             }
             .scrollTargetLayout()

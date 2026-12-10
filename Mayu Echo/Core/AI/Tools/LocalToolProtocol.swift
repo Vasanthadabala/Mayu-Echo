@@ -171,8 +171,8 @@ nonisolated enum LocalToolProtocol {
             if let tagRange, fenceRange.map({ tagRange.lowerBound < $0.lowerBound }) ?? true {
                 let parsed = parseTaggedCall(in: text, openTag: tagRange)
 
-                if let call = parsed.call {
-                    calls.append(call)
+                if !parsed.calls.isEmpty {
+                    calls += parsed.calls
                     firstCallStart = firstCallStart ?? tagRange.lowerBound
                 }
 
@@ -180,8 +180,8 @@ nonisolated enum LocalToolProtocol {
             } else if let fenceRange {
                 let parsed = parseFencedCall(in: text, openFence: fenceRange)
 
-                if let call = parsed.call {
-                    calls.append(call)
+                if !parsed.calls.isEmpty {
+                    calls += parsed.calls
                     firstCallStart = firstCallStart ?? fenceRange.lowerBound
                 }
 
@@ -204,29 +204,29 @@ nonisolated enum LocalToolProtocol {
     private static func parseTaggedCall(
         in text: String,
         openTag tagRange: Range<String.Index>
-    ) -> (call: ToolCallRequest?, end: String.Index) {
+    ) -> (calls: [ToolCallRequest], end: String.Index) {
         // Models often stop before writing the closing tag, so the end of the text counts too.
         let closeRange = text.range(of: closeTag, range: tagRange.upperBound..<text.endIndex)
         let body = text[tagRange.upperBound..<(closeRange?.lowerBound ?? text.endIndex)]
 
-        return (toolCall(fromJSON: String(body), requireKnownTool: false), closeRange?.upperBound ?? text.endIndex)
+        return (toolCalls(fromJSON: String(body), requireKnownTool: false), closeRange?.upperBound ?? text.endIndex)
     }
 
     private static func parseFencedCall(
         in text: String,
         openFence: Range<String.Index>
-    ) -> (call: ToolCallRequest?, end: String.Index) {
+    ) -> (calls: [ToolCallRequest], end: String.Index) {
         guard let firstClose = text.range(of: fence, range: openFence.upperBound..<text.endIndex) else {
             // Models often stop just before the closing fence, so treat the end of the text as
             // one. A reply that was cut off isn't complete JSON, so it won't parse as a call.
             let (info, bodyStart) = fenceInfo(in: text, from: openFence.upperBound, limit: text.endIndex)
 
             guard mayContainToolCall(fenceInfo: info) else {
-                return (nil, text.endIndex)
+                return ([], text.endIndex)
             }
 
             return (
-                toolCall(fromJSON: String(text[bodyStart...]), requireKnownTool: info != fenceTag),
+                toolCalls(fromJSON: String(text[bodyStart...]), requireKnownTool: info != fenceTag),
                 text.endIndex
             )
         }
@@ -234,7 +234,7 @@ nonisolated enum LocalToolProtocol {
         let (info, bodyStart) = fenceInfo(in: text, from: openFence.upperBound, limit: firstClose.lowerBound)
 
         guard mayContainToolCall(fenceInfo: info) else {
-            return (nil, firstClose.upperBound)
+            return ([], firstClose.upperBound)
         }
 
         // Only a block explicitly tagged `tool_call` may name an unknown tool. Otherwise any
@@ -247,9 +247,10 @@ nonisolated enum LocalToolProtocol {
 
         while let candidate = close {
             let body = String(text[bodyStart..<candidate.lowerBound])
+            let calls = toolCalls(fromJSON: body, requireKnownTool: !isExplicit)
 
-            if let call = toolCall(fromJSON: body, requireKnownTool: !isExplicit) {
-                return (call, candidate.upperBound)
+            if !calls.isEmpty {
+                return (calls, candidate.upperBound)
             }
 
             guard isExplicit else {
@@ -259,7 +260,7 @@ nonisolated enum LocalToolProtocol {
             close = text.range(of: fence, range: candidate.upperBound..<text.endIndex)
         }
 
-        return (nil, firstClose.upperBound)
+        return ([], firstClose.upperBound)
     }
 
     /// Splits off a fence's language tag, unless the JSON starts on that same line.
@@ -279,14 +280,89 @@ nonisolated enum LocalToolProtocol {
         return (firstLine.trimmingCharacters(in: .whitespaces).lowercased(), lineEnd)
     }
 
-    private static func toolCall(fromJSON text: String, requireKnownTool: Bool) -> ToolCallRequest? {
+    /// The calls in a block: one JSON object, a list of them, or several one after another,
+    /// such as one a line. Models often put several calls in one block.
+    private static func toolCalls(fromJSON text: String, requireKnownTool: Bool) -> [ToolCallRequest] {
         let json = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
-              let name = firstValue(in: object, keys: ["name", "tool", "function", "action"]) as? String,
-              !requireKnownTool || ProjectAgentTools.isKnownTool(name) || name == ImageGeneration.toolName
-                || WebAccess.toolNames.contains(name) || name == SubAgents.toolName
-                || ExternalToolSpec.isExternal(name) || name == UserQuestions.toolName else {
+        if let value = try? JSONSerialization.jsonObject(with: Data(json.utf8)) {
+            let objects = (value as? [Any])?.compactMap { $0 as? [String: Any] } ?? [value as? [String: Any]].compactMap(\.self)
+            return objects.compactMap { toolCall(from: $0, requireKnownTool: requireKnownTool) }
+        }
+
+        let pieces = topLevelObjects(in: json)
+
+        // All of it has to be calls. Otherwise it's something else, like a JSON sample.
+        guard pieces.count > 1 else {
+            return []
+        }
+
+        let calls = pieces.compactMap { piece in
+            ((try? JSONSerialization.jsonObject(with: Data(piece.utf8))) as? [String: Any])
+                .flatMap { toolCall(from: $0, requireKnownTool: requireKnownTool) }
+        }
+
+        return calls.count == pieces.count ? calls : []
+    }
+
+    /// The `{…}` objects written one after another, found by matching braces outside strings.
+    /// Text between them, like commas or new lines, is skipped.
+    static func topLevelObjects(in text: String) -> [String] {
+        var objects: [String] = []
+        var depth = 0
+        var isInString = false
+        var isEscaped = false
+        var start: String.Index?
+
+        for index in text.indices {
+            let character = text[index]
+
+            if isInString {
+                if isEscaped {
+                    isEscaped = false
+                } else if character == "\\" {
+                    isEscaped = true
+                } else if character == "\"" {
+                    isInString = false
+                }
+
+                continue
+            }
+
+            switch character {
+            case "\"" where depth > 0:
+                isInString = true
+            case "{":
+                if depth == 0 {
+                    start = index
+                }
+                depth += 1
+            case "}" where depth > 0:
+                depth -= 1
+                if depth == 0, let begin = start {
+                    objects.append(String(text[begin...index]))
+                    start = nil
+                }
+            default:
+                break
+            }
+        }
+
+        return objects
+    }
+
+    /// Whether a block that isn't tagged `tool_call` may call this, so a JSON sample that
+    /// happens to have a "name" isn't taken for a call.
+    static func isOfferedTool(_ name: String) -> Bool {
+        ProjectAgentTools.isKnownTool(name) || name == ImageGeneration.toolName
+            || WebAccess.toolNames.contains(name) || name == SubAgents.toolName
+            || ExternalToolSpec.isExternal(name) || name == UserQuestions.toolName
+            || name == DocumentTools.toolName
+    }
+
+    private static func toolCall(from object: [String: Any], requireKnownTool: Bool) -> ToolCallRequest? {
+        guard let name = firstValue(in: object, keys: ["name", "tool", "function", "action"]) as? String,
+              !requireKnownTool || isOfferedTool(name) else {
             return nil
         }
 

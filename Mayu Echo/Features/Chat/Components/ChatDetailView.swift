@@ -595,6 +595,8 @@ struct ChatDetailView: View {
             review(edit)
         case .picture(let attachment):
             PictureFiles.open(attachment)
+        case .document(let attachment):
+            DocumentFiles.open(attachment)
         }
     }
 

@@ -10,6 +10,9 @@ nonisolated struct MessageAttachment: Identifiable, Codable, Hashable, Sendable 
         /// The expanded prompt behind a `/command`. The user's own text stays readable in
         /// the transcript while the model still receives the full instructions.
         case command
+        /// A document the agent made with `create_document`, like a PDF. It stays in the chat
+        /// and isn't sent back to the model.
+        case document
     }
 
     let id: UUID
@@ -35,7 +38,7 @@ nonisolated struct MessageAttachment: Identifiable, Codable, Hashable, Sendable 
     }
 
     var textContent: String? {
-        kind == .image ? nil : String(data: data, encoding: .utf8)
+        kind == .image || kind == .document ? nil : String(data: data, encoding: .utf8)
     }
 
     var base64: String {

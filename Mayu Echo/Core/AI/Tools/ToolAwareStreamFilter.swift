@@ -9,13 +9,20 @@ nonisolated struct ToolAwareStreamFilter {
     private(set) var fullText = ""
     /// Text not shown yet, because it might be (the start of) a tool call.
     private var held = ""
-    private var state = State.prose
+    private var state = State.start
+    /// How much of `fullText` is the model's thinking, which never holds a tool call.
+    private var thinkingLength = 0
     /// How many characters were added to the end of `held` since a candidate was last searched
     /// for its closing fence, or nil if it hasn't been searched yet. Only that part needs
     /// searching again, so a long candidate isn't rescanned on every token.
     private var unsearchedCount: Int?
 
     private enum State {
+        /// At the very start, until it's clear whether the reply opens with thinking.
+        case start
+        /// Inside the model's thinking. It's shown as thinking, not as the answer, and a code
+        /// fence in it must not throw off where the answer's blocks start and end.
+        case thinking(close: String)
         case prose
         /// Inside an ordinary code block, which streams normally until its closing fence.
         case codeBlock
@@ -37,7 +44,16 @@ nonisolated struct ToolAwareStreamFilter {
 
     /// Call when generation ends. Returns the remaining text to show and any tool calls.
     mutating func finish() -> (text: String, calls: [ToolCallRequest]) {
-        if let parsed = LocalToolProtocol.parseToolCalls(in: fullText) {
+        // Only the answer can call a tool: thinking often talks about the calls it'll make.
+        let answer = String(fullText.dropFirst(thinkingLength))
+
+        if case .thinking = state {
+            let remainder = held
+            held = ""
+            return (remainder, [])
+        }
+
+        if let parsed = LocalToolProtocol.parseToolCalls(in: answer) {
             // Held text belongs to the call, except for any prose in front of it.
             let remainder = LocalToolProtocol.parseToolCalls(in: held).map(\.precedingText) ?? ""
             held = ""
@@ -57,6 +73,36 @@ nonisolated struct ToolAwareStreamFilter {
             switch state {
             case .toolCall:
                 return output
+
+            case .start:
+                let trimmed = held.drop(while: \.isWhitespace)
+
+                guard !trimmed.isEmpty else {
+                    return output
+                }
+
+                if let (_, close) = ReasoningText.tags.first(where: { trimmed.hasPrefix($0.0) }) {
+                    state = .thinking(close: close)
+                } else if ReasoningText.tags.contains(where: { $0.0.hasPrefix(trimmed) }) {
+                    // Maybe the start of a thinking tag, split between tokens.
+                    return output
+                } else {
+                    state = .prose
+                }
+
+            case .thinking(let close):
+                guard let end = held.range(of: close) else {
+                    let released = releaseAllButPartialMarker(close)
+                    thinkingLength += released.count
+                    output += released
+                    return output
+                }
+
+                let thinking = held[..<end.upperBound]
+                thinkingLength += thinking.count
+                output += thinking
+                held.removeSubrange(..<end.upperBound)
+                state = .prose
 
             case .prose:
                 guard let marker = nextMarker() else {

@@ -22,7 +22,11 @@ nonisolated enum TaskListPlacement: Equatable, Sendable {
     case after(String)
 
     /// Nil when there's nothing to put it next to.
-    static func placement(in items: [TranscriptItem], isGenerating: Bool) -> TaskListPlacement? {
+    static func placement(
+        in items: [TranscriptItem],
+        isGenerating: Bool,
+        isWaitingForUser: Bool = false
+    ) -> TaskListPlacement? {
         guard let last = items.last else {
             return nil
         }
@@ -35,10 +39,43 @@ nonisolated enum TaskListPlacement: Equatable, Sendable {
         case .activity(let group):
             return .inGroup(group.id)
         case .message(let message) where message.role == .assistant:
-            return .before(last.id)
+            // Above "Thinking" while the reply has no words yet. Once it has, the working row
+            // under it shows what the agent is doing, so the list goes just above that.
+            return WorkingRow.isShown(after: items, isGenerating: isGenerating, isWaitingForUser: isWaitingForUser)
+                ? .after(last.id)
+                : .before(last.id)
         case .message, .terminal, .images:
             return .after(last.id)
         }
+    }
+}
+
+/// The row at the end of the conversation that says the agent is working, with how long and
+/// how many tokens. It fills the gaps where nothing else says so: after the reply has words
+/// but the agent carries on, like while it writes its next step's arguments.
+nonisolated enum WorkingRow {
+    /// Whether it's shown: the agent is busy, isn't waiting for the user, and nothing at the
+    /// end already shows that it's working.
+    static func isShown(after items: [TranscriptItem], isGenerating: Bool, isWaitingForUser: Bool) -> Bool {
+        guard isGenerating, !isWaitingForUser, let last = items.last else {
+            return false
+        }
+
+        switch last {
+        case .activity:
+            // Its own row says what's happening: the step that's running, or "Thinking".
+            return false
+        case .message(let message) where message.role == .assistant:
+            // A reply without words yet shows "Thinking" itself.
+            return hasAnswer(message)
+        case .message, .terminal, .images:
+            return true
+        }
+    }
+
+    /// Whether the reply has words to show, not only thinking or blank lines.
+    static func hasAnswer(_ message: LLMMessage) -> Bool {
+        !ReasoningText.split(message.content).answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 

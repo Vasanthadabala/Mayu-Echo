@@ -767,7 +767,7 @@ private struct ResponseSettings: View {
 
             SettingsSection(
                 "Fine-tuning",
-                footer: "Reply length includes the model’s thinking. If your model allows less, its own limit is used. Models on this Mac use up to a quarter of their context. Some models that think ignore temperature and Top P."
+                footer: "Reply length includes the model’s thinking. If your model allows less, its own limit is used. Models on this Mac think for up to 4K, 6K or 8K tokens at Medium, High and Max, then answer in up to 8K. With a 128K context window, they think for up to 4K, 8K or 12K and answer in up to 16K. Some models that think ignore temperature and Top P."
             ) {
                 SettingsRow("Maximum reply length", detail: "The longest reply, thinking included.") {
                     Picker("Maximum reply length", selection: $appSettings.generationOptions.maxTokens) {
@@ -984,14 +984,17 @@ private struct ContextSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsSection(
-                "Models on this Mac",
+                "Size",
                 footer: LocalContextSize.note(
                     for: models,
                     chosen: appSettings.localContextSize,
                     physicalMemory: ProcessInfo.processInfo.physicalMemory
                 )
             ) {
-                SettingsRow("Context window", detail: "How much a model can keep in mind at once. Auto picks the most that fits in memory, up to 32K.") {
+                SettingsRow(
+                    "Context window",
+                    detail: "For models on this Mac, how much they can keep in mind at once. Auto uses the most the model supports and this Mac’s memory allows, up to 32K (16K for GGUF models)."
+                ) {
                     Picker("Context window", selection: $appSettings.localContextSize) {
                         Text("Auto").tag(Int?.none)
 
@@ -1001,11 +1004,24 @@ private struct ContextSettings: View {
                     }
                     .settingsMenu()
                 }
+
+                SettingsRow(
+                    "Project overview size",
+                    detail: "The most the project’s file list, rules and Git status can take, in tokens. They only get the room your chat leaves."
+                ) {
+                    Picker("Project overview size", selection: $appSettings.contextTokenBudget) {
+                        ForEach(AppSettings.projectOverviewSizes, id: \.self) { size in
+                            Text(LocalContextSize.label(size)).tag(size)
+                        }
+                    }
+                    .settingsMenu()
+                }
+                .disabled(!appSettings.includeProjectContext)
             }
 
             SettingsSection(
                 "Project",
-                footer: "The overview is sent with each message so the agent knows the project. It only gets the room your chat leaves, up to this size. The agent still opens any file it needs, so this doesn’t limit how much it can read. To include your changes, type @diff in a message."
+                footer: "The overview is sent with each message so the agent knows the project. The agent still opens any file it needs, so its size doesn’t limit how much it can read. To include your changes, type @diff in a message."
             ) {
                 SettingsToggleRow(
                     "Include the project",
@@ -1017,16 +1033,6 @@ private struct ContextSettings: View {
                     detail: "Add the branch, the names of changed files, and recent commits.",
                     isOn: $appSettings.includeGitChanges
                 )
-                .disabled(!appSettings.includeProjectContext)
-
-                SettingsRow("Project overview size", detail: "The most the file list, rules and Git status can take, in tokens.") {
-                    Picker("Project overview size", selection: $appSettings.contextTokenBudget) {
-                        ForEach(AppSettings.projectOverviewSizes, id: \.self) { size in
-                            Text(LocalContextSize.label(size)).tag(size)
-                        }
-                    }
-                    .settingsMenu()
-                }
                 .disabled(!appSettings.includeProjectContext)
             }
 

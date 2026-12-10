@@ -9,6 +9,8 @@ final class AIModelsViewModel: ObservableObject {
 
     @Published private(set) var models: [LLMModel]
     @Published private(set) var downloadStates: [LLMModel.ID: ModelDownloadState] = [:]
+    /// What stopped downloads left on disk, so they can be resumed or deleted.
+    @Published private(set) var partialDownloads: [LLMModel.ID: DownloadProgress] = [:]
     @Published private(set) var addModelError: String?
 
     private let downloader: HuggingFaceModelDownloader
@@ -25,10 +27,46 @@ final class AIModelsViewModel: ObservableObject {
         self.models = (models ?? LLMModelCatalog.allModels).map {
             Self.resolvedModel($0, downloader: resolvedDownloader)
         }
+        refreshPartialDownloads()
     }
 
     func state(for model: LLMModel) -> ModelDownloadState {
-        downloadStates[model.id] ?? (model.isDownloaded ? .downloaded : .notDownloaded)
+        if let state = downloadStates[model.id] {
+            return state
+        }
+
+        if model.isDownloaded {
+            return .downloaded
+        }
+
+        return partialDownloads[model.id].map(ModelDownloadState.stopped) ?? .notDownloaded
+    }
+
+    /// Looks on disk for what stopped downloads left.
+    func refreshPartialDownloads() {
+        var found: [LLMModel.ID: DownloadProgress] = [:]
+
+        for model in models where !model.isDownloaded && model.provider != .api {
+            found[model.id] = downloader.partialDownload(of: model)
+        }
+
+        if partialDownloads != found {
+            partialDownloads = found
+        }
+    }
+
+    /// Deletes what a stopped download left, freeing its space.
+    func deletePartialDownload(_ model: LLMModel) {
+        guard case .stopped = state(for: model) else {
+            return
+        }
+
+        do {
+            try downloader.deletePartialDownload(of: model)
+            partialDownloads[model.id] = nil
+        } catch {
+            downloadStates[model.id] = .failed(error.localizedDescription)
+        }
     }
 
     func refresh() {
@@ -52,6 +90,7 @@ final class AIModelsViewModel: ObservableObject {
                 merged[index].isLoaded = await engine.isLoaded(merged[index])
             }
             models = merged
+            refreshPartialDownloads()
         }
     }
 
@@ -225,7 +264,8 @@ final class AIModelsViewModel: ObservableObject {
     }
 
     private func startDownload(_ model: LLMModel) {
-        downloadStates[model.id] = .downloading(progress: 0)
+        downloadStates[model.id] = .downloading(partialDownloads[model.id] ?? DownloadProgress(fraction: 0))
+        partialDownloads[model.id] = nil
 
         downloadTasks[model.id] = Task { [weak self] in
             guard let self else {
@@ -260,25 +300,28 @@ final class AIModelsViewModel: ObservableObject {
                 downloadStates[model.id] = .downloaded
                 refresh()
             } catch where error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                downloadStates[model.id] = .notDownloaded
+                // What arrived stays, so it can be resumed or deleted.
+                downloadStates[model.id] = nil
+                partialDownloads[model.id] = downloader.partialDownload(of: model)
             } catch {
                 downloadStates[model.id] = .failed(error.localizedDescription)
             }
         }
     }
 
-    /// The screen shows whole percents, so only publish when that changes. Ignores updates
-    /// that arrive after the download has finished.
-    private func updateDownloadProgress(_ progress: Double, for modelID: LLMModel.ID) {
+    /// The screen shows whole percents and sizes to a tenth, so only publish when what it
+    /// shows changes. Ignores updates that arrive after the download has finished.
+    private func updateDownloadProgress(_ progress: DownloadProgress, for modelID: LLMModel.ID) {
         guard case .downloading(let current) = downloadStates[modelID] else {
             return
         }
 
-        guard Int(current * 100) != Int(progress * 100) else {
+        guard Int(current.fraction * 100) != Int(progress.fraction * 100)
+                || current.sizeText != progress.sizeText else {
             return
         }
 
-        downloadStates[modelID] = .downloading(progress: progress)
+        downloadStates[modelID] = .downloading(progress)
     }
 
     private func markDownloaded(
@@ -356,7 +399,9 @@ final class AIModelsViewModel: ObservableObject {
 
 enum ModelDownloadState: Equatable {
     case notDownloaded
-    case downloading(progress: Double)
+    case downloading(DownloadProgress)
+    /// A download was stopped partway. What arrived is on disk, to resume or delete.
+    case stopped(DownloadProgress)
     case loading
     case unloading
     case downloaded

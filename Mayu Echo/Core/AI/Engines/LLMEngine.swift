@@ -52,6 +52,9 @@ nonisolated enum LLMStreamEvent: Sendable, Hashable {
     case providerReply(ProviderReply)
     /// The reply was cut off because it reached the response token limit.
     case reachedTokenLimit
+    /// The model's thinking reached its limit, so it was ended and the model answered from
+    /// what it had.
+    case thinkingReachedLimit
     case completed
 }
 
