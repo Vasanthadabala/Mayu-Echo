@@ -1,8 +1,9 @@
 import Foundation
 
 /// How much a model on this Mac can keep in mind at once, chosen in Settings › Context. Auto
-/// picks the most that fits in memory, up to 32K. A size chosen by hand is used as it is,
-/// even if it might not fit, since the person chose it.
+/// uses the most the model supports and memory allows, up to 32K (16K for GGUF models): a
+/// bigger window makes every reply slower to start. A size chosen by hand is used as it is,
+/// up to what the model supports, even if it might not fit, since the person chose it.
 nonisolated enum LocalContextSize {
     static let key = "mayu.settings.localContextSize.v1"
     static let choices = [8_192, 16_384, 32_768, 65_536, 131_072]
@@ -22,22 +23,14 @@ nonisolated enum LocalContextSize {
         "\(size / 1_024)K"
     }
 
-    /// What the choice means for the models downloaded on this Mac, shown under the picker.
-    /// Nil if there's nothing worth saying.
+    /// A warning about a size chosen by hand, shown under the picker. Nil for Auto, which
+    /// always fits, and when there's nothing to warn about.
     static func note(for models: [LLMModel], chosen: Int?, physicalMemory: UInt64) -> String? {
-        let local = models.filter { $0.provider != .api && $0.isDownloaded }
-
         guard let chosen else {
-            guard !local.isEmpty else {
-                return nil
-            }
-
-            let sizes = local.map { model in
-                "\(model.displayName) \(label(model.workingContextLength(physicalMemory: physicalMemory, chosen: nil)))"
-            }
-            return "On this Mac, Auto gives \(sizes.formatted(.list(type: .and)))."
+            return nil
         }
 
+        let local = models.filter { $0.provider != .api && $0.isDownloaded }
         var sentences: [String] = []
         let tooBig = local.filter { model in
             let size = model.workingContextLength(physicalMemory: physicalMemory, chosen: chosen)

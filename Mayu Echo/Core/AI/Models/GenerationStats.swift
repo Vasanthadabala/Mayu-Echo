@@ -36,6 +36,9 @@ nonisolated struct GenerationStats: Hashable, Sendable {
     /// if the provider doesn't say.
     var cachedInputTokens: Int?
     var cacheWriteTokens: Int?
+    /// The model's thinking reached its limit, so Mayu ended it and the model answered from
+    /// what it had.
+    var thinkingReachedLimit = false
 
     /// Speed while actually generating. The wait for the first token (prompt processing or
     /// network) is excluded so it doesn't make the model look slower than it is.
@@ -58,6 +61,10 @@ nonisolated struct GenerationStats: Hashable, Sendable {
 
         parts.append("\(isEstimated ? "~" : "")\(outputTokens.formatted()) tokens")
         parts.append(String(format: "%.1fs", totalDuration))
+
+        if thinkingReachedLimit {
+            parts.append("Thinking reached its limit")
+        }
 
         return parts.joined(separator: " · ")
     }
@@ -83,6 +90,10 @@ nonisolated struct GenerationStats: Hashable, Sendable {
 
         if isEstimated {
             lines.append("Token count is estimated. This provider didn't report usage.")
+        }
+
+        if thinkingReachedLimit {
+            lines.append("The model's thinking reached the limit for this Intelligence level, so it answered from the thinking it had done. A higher level allows more.")
         }
 
         return lines.joined(separator: "\n")

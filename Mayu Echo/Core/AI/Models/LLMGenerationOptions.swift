@@ -18,6 +18,9 @@ nonisolated struct LLMGenerationOptions: Codable, Hashable, Sendable {
     /// Tools from the user's MCP servers, offered in this turn. Read when the turn starts, so
     /// they aren't saved.
     var externalTools: [ExternalToolSpec] = []
+    /// Whether a model on this Mac may think first. Off for quick requests the app makes
+    /// itself, like code suggestions, which thinking would only make late. Not saved.
+    var allowsThinking = true
 
     private enum CodingKeys: String, CodingKey {
         case temperature, topP, maxTokens, repetitionPenalty, intelligence

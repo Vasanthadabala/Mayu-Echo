@@ -98,6 +98,7 @@ struct StatusTray: View {
             QueueRow(
                 prompts: viewModel.queuedPrompts,
                 isGenerating: viewModel.isGenerating,
+                canInterrupt: viewModel.canInterruptReply,
                 sendNow: viewModel.sendQueuedPromptNow,
                 edit: editQueuedPrompt,
                 remove: viewModel.removeQueuedPrompt
@@ -151,6 +152,9 @@ private struct TrayMessage<Actions: View>: View {
 private struct QueueRow: View {
     let prompts: [QueuedPrompt]
     let isGenerating: Bool
+    /// The model is thinking or writing, so Send now cuts that short rather than waiting for
+    /// a step that's running.
+    let canInterrupt: Bool
     let sendNow: (QueuedPrompt) -> Void
     let edit: (QueuedPrompt) -> Void
     let remove: (QueuedPrompt) -> Void
@@ -183,7 +187,7 @@ private struct QueueRow: View {
                     prompt: prompt,
                     // The heading already says so when they all join.
                     showsStepLabel: !allJoin,
-                    sendNowTitle: isGenerating ? "Send now, without stopping the agent" : "Send now",
+                    sendNowTitle: sendNowTitle,
                     sendNow: { sendNow(prompt) },
                     edit: { edit(prompt) },
                     remove: { remove(prompt) }
@@ -191,6 +195,16 @@ private struct QueueRow: View {
             }
         }
         .padding(.bottom, 6)
+    }
+
+    private var sendNowTitle: String {
+        guard isGenerating else {
+            return "Send now"
+        }
+
+        return canInterrupt
+            ? "Send now: the agent stops writing and reads it right away"
+            : "Send now: the agent reads it when the step it’s on finishes"
     }
 
     /// Whether every message joins the agent's work at its next step.

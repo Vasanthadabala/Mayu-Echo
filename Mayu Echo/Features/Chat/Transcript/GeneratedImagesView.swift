@@ -2,26 +2,105 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Pictures the image model drew, shown in the chat with
-/// buttons to save, copy, and open each one.
+/// What the agent made, shown in the chat: pictures the image model drew, with buttons to
+/// save, copy and open each one, and documents, each as a card.
 struct GeneratedImagesView: View, Equatable {
     let message: LLMMessage
+    /// What the picture was asked to be.
+    var prompt: String?
 
     private var images: [MessageAttachment] {
         (message.attachments ?? []).filter { $0.kind == .image }
     }
 
+    private var documents: [MessageAttachment] {
+        (message.attachments ?? []).filter { $0.kind == .document }
+    }
+
+    /// The image model that drew it, by name, if the result says.
+    private var model: String? {
+        ImageGeneration.model(inResult: message.content).map(ImageGeneration.displayName(of:))
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(images) { image in
-                GeneratedImageView(attachment: image)
+                VStack(alignment: .leading, spacing: 6) {
+                    GeneratedImageView(attachment: image)
+
+                    if model != nil || prompt != nil {
+                        PictureAbout(model: model, prompt: prompt)
+                    }
+                }
+            }
+
+            ForEach(documents) { document in
+                DocumentCard(attachment: document)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.message.id == rhs.message.id && lhs.message.attachments?.map(\.id) == rhs.message.attachments?.map(\.id)
+        lhs.message.id == rhs.message.id
+            && lhs.message.attachments?.map(\.id) == rhs.message.attachments?.map(\.id)
+            && lhs.prompt == rhs.prompt
+    }
+}
+
+/// "About this picture ›" under a picture, which opens to say which model drew it and what
+/// it was asked to draw.
+private struct PictureAbout: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let model: String?
+    let prompt: String?
+    @State private var isExpanded = false
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(reduceMotion ? nil : .mayuSmooth) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("About this picture")
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                }
+                .font(.system(size: 12.5))
+                .foregroundStyle(isHovered || isExpanded ? Color.mayuSecondary : Color.mayuTertiary)
+                .frame(minHeight: 22)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let model {
+                        Text("Drawn using \(model)")
+                            .foregroundStyle(Color.mayuSecondary)
+                    }
+
+                    if let prompt {
+                        Text("“\(prompt)”")
+                            .foregroundStyle(Color.mayuTertiary)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .font(.system(size: 12.5))
+                .textSelection(.enabled)
+                .frame(maxWidth: 560, alignment: .leading)
+                .transition(.opacity)
+            }
+        }
     }
 }
 

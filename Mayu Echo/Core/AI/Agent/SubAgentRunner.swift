@@ -99,7 +99,7 @@ nonisolated struct SubAgentRunner: Sendable {
                                 calls = toolCalls
                             case .providerReply(let reply):
                                 providerReply = reply
-                            case .usage, .toolCallProgress, .reachedTokenLimit, .completed:
+                            case .usage, .toolCallProgress, .reachedTokenLimit, .thinkingReachedLimit, .completed:
                                 break
                             }
                         }

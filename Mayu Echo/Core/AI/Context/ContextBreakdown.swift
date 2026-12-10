@@ -105,12 +105,13 @@ nonisolated struct RequestOverhead: Equatable, Sendable {
     }
 }
 
-/// Files the agent wrote and pictures it drew in a chat.
+/// Files the agent wrote, pictures it drew and documents it made in a chat.
 nonisolated struct ChatOutput: Identifiable, Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         /// The latest edit, which Review opens.
         case file(path: String, latestEdit: LLMMessage, isNew: Bool)
         case picture(MessageAttachment)
+        case document(MessageAttachment)
     }
 
     let id: String
@@ -119,7 +120,7 @@ nonisolated struct ChatOutput: Identifiable, Equatable, Sendable {
     var name: String {
         switch kind {
         case .file(let path, _, _): return (path as NSString).lastPathComponent
-        case .picture(let attachment): return attachment.name
+        case .picture(let attachment), .document(let attachment): return attachment.name
         }
     }
 
@@ -151,6 +152,10 @@ nonisolated struct ChatOutput: Identifiable, Equatable, Sendable {
                 for image in (message.attachments ?? []) where image.kind == .image {
                     outputs.append(ChatOutput(id: image.id.uuidString, kind: .picture(image)))
                 }
+            }
+
+            for document in (message.attachments ?? []) where message.role == .tool && document.kind == .document {
+                outputs.append(ChatOutput(id: document.id.uuidString, kind: .document(document)))
             }
         }
 

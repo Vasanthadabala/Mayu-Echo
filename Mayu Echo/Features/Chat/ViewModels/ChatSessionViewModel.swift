@@ -58,6 +58,10 @@ struct ExternalToolProposal: Identifiable {
     let argumentsJSON: String
 }
 
+/// What the model asked for in one step: its tools, and anything the provider needs back with
+/// their results.
+typealias StepReply = (calls: [ToolCallRequest], providerReply: ProviderReply?)
+
 /// A message written while the agent was busy. It joins the work at the agent's next step,
 /// or is sent when the agent finishes.
 struct QueuedPrompt: Identifiable, Equatable {
@@ -254,6 +258,13 @@ final class ChatSessionViewModel: ObservableObject {
     /// Identifies the current turn. Work that finishes after the user stops or switches chats
     /// no longer matches, so it's discarded instead of landing in the wrong conversation.
     private var currentTurnID: UUID?
+    /// The model's reply to one step, while it's being written, so Send now can cut it short.
+    @Published private var replyInProgress: Task<StepReply, Error>?
+    /// Send now cut the reply short.
+    private var isReplyInterrupted = false
+    /// The reply being written has started asking for a step, like an edit, so it's past
+    /// thinking.
+    private var isReplyAskingForStep = false
     private let maxToolLoopIterations = AgentLoopGuard.stepLimit
     /// A smaller request budget after a big request dropped, kept for the rest of that turn
     /// so each later step doesn't fail the same way first.
@@ -372,7 +383,9 @@ final class ChatSessionViewModel: ObservableObject {
 
     /// Sends a message. While the agent is busy, it joins the work at the agent's next step,
     /// as in Claude Code, and the agent decides whether it's about the work at hand or a
-    /// request for after it. Commands like /clear or `$ ls` wait until the agent finishes.
+    /// request for after it. A reply that's only been thinking so far starts again with it
+    /// instead, since it's most likely a correction, and nothing on screen is lost. Commands
+    /// like /clear or `$ ls` wait until the agent finishes.
     func send(_ text: String, attachments: [MessageAttachment] = []) {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -384,6 +397,10 @@ final class ChatSessionViewModel: ObservableObject {
             var queued = QueuedPrompt(text: prompt, attachments: attachments)
             queued.sendsAtNextStep = canJoinTurn(queued)
             queuedPrompts.append(queued)
+
+            if queued.sendsAtNextStep, isReplyStillThinking {
+                interruptReplyInProgress()
+            }
         } else {
             dispatch(prompt, attachments: attachments)
         }
@@ -414,10 +431,11 @@ final class ChatSessionViewModel: ObservableObject {
         queuedPrompts.removeAll { $0.id == prompt.id }
     }
 
-    /// Sends a queued message now. The agent isn't stopped, so no work is lost: as in Claude
-    /// Code, the message joins the work at the agent's next step, once the step it's on is
-    /// done, and the agent reads it before carrying on. If the agent finishes first, or the
-    /// message is a command that can't join a turn, it goes first when the turn ends.
+    /// Sends a queued message now. While the model is thinking or writing, that reply is cut
+    /// short and the step starts again with the message, so the agent reads it right away.
+    /// Nothing that's done is lost: what the reply had written stays, and a step that's
+    /// running, like a command or helper agents, isn't cut. Its message joins the next step.
+    /// A command that can't join a turn goes first when the turn ends.
     func sendQueuedPromptNow(_ prompt: QueuedPrompt) {
         guard let index = queuedPrompts.firstIndex(where: { $0.id == prompt.id }) else {
             return
@@ -435,6 +453,42 @@ final class ChatSessionViewModel: ObservableObject {
         // After any already waiting for the next step, ahead of the rest.
         let position = queuedPrompts.firstIndex { !$0.sendsAtNextStep } ?? queuedPrompts.count
         queuedPrompts.insert(marked, at: position)
+
+        if canJoinTurn(marked) {
+            interruptReplyInProgress()
+        }
+    }
+
+    /// Whether Send now would cut the model's reply short, rather than wait for the step
+    /// that's running.
+    var canInterruptReply: Bool {
+        replyInProgress != nil
+    }
+
+    /// Whether the reply being written is still only thinking: no words on screen, and no
+    /// step it has started asking for. A message sent now starts it again.
+    var isReplyStillThinking: Bool {
+        guard replyInProgress != nil, !isReplyAskingForStep else {
+            return false
+        }
+
+        guard let id = currentAssistantMessageID,
+              let reply = messages.first(where: { $0.id == id }) else {
+            return true
+        }
+
+        return !WorkingRow.hasAnswer(reply)
+    }
+
+    /// Cuts the reply being written short, so the step starts again with the messages sent for
+    /// it. While tools run there's no reply to cut, and the messages join the next step.
+    private func interruptReplyInProgress() {
+        guard let replyInProgress else {
+            return
+        }
+
+        isReplyInterrupted = true
+        replyInProgress.cancel()
     }
 
     /// With nothing running, no message waits for a next step: after Stop, an error, or a
@@ -457,7 +511,7 @@ final class ChatSessionViewModel: ObservableObject {
 
     /// Adds the messages sent for the agent's next step to the chat and to the request, so
     /// the agent reads them before its next reply.
-    private func deliverMessagesForNextStep(_ turn: inout AgentTurn) {
+    private func deliverMessagesForNextStep(_ turn: inout AgentTurn, afterInterruption: Bool = false) {
         let ready = queuedPrompts.filter { $0.sendsAtNextStep && canJoinTurn($0) }
 
         guard !ready.isEmpty else {
@@ -478,7 +532,7 @@ final class ChatSessionViewModel: ObservableObject {
             // The chat shows the message as written. The request says when it arrived, so the
             // agent can tell whether it changes the work or comes after it.
             var request = message
-            request.content = Self.messageSentDuringWork(prompt.text)
+            request.content = Self.messageSentDuringWork(prompt.text, cutReplyShort: afterInterruption)
             turn.requestMessages += ConversationHistory.prepared(from: [request], supportsImages: turn.model.provider == .api)
 
             if !FileMentionParser.mentions(in: prompt.text).isEmpty,
@@ -524,9 +578,11 @@ final class ChatSessionViewModel: ObservableObject {
     }
 
     /// A message that joined the agent's work, as the agent reads it.
-    static func messageSentDuringWork(_ text: String) -> String {
+    ///
+    /// - Parameter cutReplyShort: The user sent it now, which cut the agent's reply short.
+    static func messageSentDuringWork(_ text: String, cutReplyShort: Bool = false) -> String {
         """
-        The user sent this while you were working:
+        The user sent this while you were working\(cutReplyShort ? ", which cut your last reply short" : ""):
 
         \(text.isEmpty ? "(attachments only)" : text)
 
@@ -1209,8 +1265,11 @@ final class ChatSessionViewModel: ObservableObject {
                     instructions.mode.toolAccess == .full || tool.isReadOnly
                 }
                 instructions.connectedServers = Array(Set(serverTools.map(\.serverName))).sorted()
-                // The agent can ask the user to decide something, in a chat with a project.
-                readyTurn.options.externalTools = (turn.toolAccess.allowsTools ? [UserQuestions.spec] : []) + serverTools
+                // The agent can ask the user to decide something, in a chat with a project, and
+                // make documents in any chat.
+                readyTurn.options.externalTools = (turn.toolAccess.allowsTools ? [UserQuestions.spec] : [])
+                    + [DocumentTools.spec]
+                    + serverTools
 
                 guard self.isCurrent(turnID) else {
                     return
@@ -1325,7 +1384,20 @@ final class ChatSessionViewModel: ObservableObject {
                 return
             }
 
-            let (calls, providerReply) = try await streamReplyRetrying(for: turn, into: assistantID)
+            guard let (calls, providerReply) = try await streamStep(for: turn, into: assistantID) else {
+                // Send now cut the reply short. The step starts again with the new message.
+                guard isCurrent(turn.id) else {
+                    return
+                }
+
+                keepInterruptedReply(assistantID, in: &turn)
+
+                guard prepareNextIteration(&turn, afterInterruption: true) else {
+                    return
+                }
+
+                continue
+            }
 
             guard isCurrent(turn.id) else {
                 return
@@ -1400,7 +1472,9 @@ final class ChatSessionViewModel: ObservableObject {
 
     /// Adds the next reply, or ends the turn if the agent has reached its step limit. Messages
     /// the user sent for this step go in first.
-    private func prepareNextIteration(_ turn: inout AgentTurn) -> Bool {
+    ///
+    /// - Parameter afterInterruption: Send now cut the last reply short to make way for them.
+    private func prepareNextIteration(_ turn: inout AgentTurn, afterInterruption: Bool = false) -> Bool {
         turn.iteration += 1
 
         guard turn.iteration < maxToolLoopIterations else {
@@ -1409,10 +1483,75 @@ final class ChatSessionViewModel: ObservableObject {
             return false
         }
 
-        deliverMessagesForNextStep(&turn)
+        deliverMessagesForNextStep(&turn, afterInterruption: afterInterruption)
         appendAssistantPlaceholder()
         saveContext()
         return true
+    }
+
+    /// Streams one step's reply in a task of its own, so Send now can cut it short without
+    /// stopping the turn. Returns nil if it did.
+    private func streamStep(for turn: AgentTurn, into assistantID: LLMMessage.ID) async throws -> StepReply? {
+        isReplyInterrupted = false
+        isReplyAskingForStep = false
+
+        let request = Task { [turn] in
+            try await self.streamReplyRetrying(for: turn, into: assistantID)
+        }
+
+        replyInProgress = request
+        defer { replyInProgress = nil }
+
+        let result: Result<StepReply, Error>
+
+        do {
+            // Stop stops this reply too.
+            result = .success(try await withTaskCancellationHandler {
+                try await request.value
+            } onCancel: {
+                request.cancel()
+            })
+        } catch {
+            result = .failure(error)
+        }
+
+        if isReplyInterrupted {
+            isReplyInterrupted = false
+
+            if !Task.isCancelled {
+                return nil
+            }
+        }
+
+        return try result.get()
+    }
+
+    /// What's left of a reply Send now cut short. Words it had written stay in the chat, and
+    /// the model is sent them so it knows where it was. Thinking alone isn't kept, and
+    /// neither is a step it hadn't finished asking for.
+    private func keepInterruptedReply(_ assistantID: LLMMessage.ID, in turn: inout AgentTurn) {
+        liveEditPreview = nil
+        currentAssistantMessageID = nil
+
+        guard let index = messages.firstIndex(where: { $0.id == assistantID }) else {
+            return
+        }
+
+        let answer = ReasoningText.split(messages[index].content).answer
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if answer.isEmpty {
+            removeMessages(from: index)
+        } else {
+            var reply = assistantMessageForRequest(assistantID)
+            reply.content = answer
+            reply.reasoning = nil
+            reply.toolCalls = nil
+            reply.providerReply = nil
+            turn.requestMessages.append(reply)
+        }
+
+        saveContext()
     }
 
     /// Streams one reply, and tries it again if the connection drops, as Try Again would.
@@ -1571,6 +1710,7 @@ final class ChatSessionViewModel: ObservableObject {
         var usage: TokenUsage?
         var calls: [ToolCallRequest] = []
         var providerReply: ProviderReply?
+        var thinkingReachedLimit = false
 
         func flush() {
             guard !pendingText.isEmpty || !pendingReasoning.isEmpty else {
@@ -1627,6 +1767,7 @@ final class ChatSessionViewModel: ObservableObject {
 
                 case .toolCallProgress(_, let name, let argumentsJSON):
                     firstOutputDate = firstOutputDate ?? Date()
+                    isReplyAskingForStep = true
 
                     // Reading the partial JSON gets slower as it grows, so limit how often.
                     if Date().timeIntervalSince(lastUpdate) >= Self.streamUpdateInterval {
@@ -1636,6 +1777,7 @@ final class ChatSessionViewModel: ObservableObject {
                     }
 
                 case .toolCalls(let toolCalls):
+                    isReplyAskingForStep = true
                     calls = toolCalls
                     outputLength += toolCalls.reduce(0) { $0 + $1.argumentsJSON.utf8.count }
                     countOutput(toolCalls.reduce(0) { $0 + $1.argumentsJSON.count })
@@ -1647,7 +1789,13 @@ final class ChatSessionViewModel: ObservableObject {
                     usage = usage?.merging(newUsage) ?? newUsage
 
                 case .reachedTokenLimit:
-                    notice = "The reply reached its length limit and may be incomplete. Send “continue”, or raise Maximum reply length in Settings → Responses if your model allows more."
+                    // Models on this Mac answer in up to 8K whatever the maximum is set to.
+                    notice = turn.model.provider == .api
+                        ? "The reply reached its length limit and may be incomplete. Send “continue”, or raise Maximum reply length in Settings → Responses if your model allows more."
+                        : "The reply reached its length limit and may be incomplete. Send “continue” to have the model carry on."
+
+                case .thinkingReachedLimit:
+                    thinkingReachedLimit = true
 
                 case .completed:
                     break
@@ -1679,7 +1827,8 @@ final class ChatSessionViewModel: ObservableObject {
                 timeToFirstToken: firstOutputDate.timeIntervalSince(startDate),
                 totalDuration: Date().timeIntervalSince(startDate),
                 cachedInputTokens: usage?.cachedInputTokens,
-                cacheWriteTokens: usage?.cacheWriteTokens
+                cacheWriteTokens: usage?.cacheWriteTokens,
+                thinkingReachedLimit: thinkingReachedLimit
             )
         }
 
@@ -1778,6 +1927,14 @@ final class ChatSessionViewModel: ObservableObject {
                     addToolResult(UserQuestions.invalidText, callID: call.id, to: &turn)
                 }
 
+                continue
+            }
+
+            // A document for the user. It doesn't touch the project, so it works in any chat
+            // and any mode.
+            if call.name == DocumentTools.toolName {
+                let made = Self.makeDocument(for: call)
+                addToolResult(made.result, callID: call.id, attachments: made.document.map { [$0] }, to: &turn)
                 continue
             }
 
@@ -1904,6 +2061,32 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         return undecided
+    }
+
+    // MARK: - Documents
+
+    /// Makes the document a `create_document` call asks for: what the model is told, and the
+    /// document to show in the chat, unless it couldn't be made.
+    static func makeDocument(for call: ToolCallRequest) -> (result: String, document: MessageAttachment?) {
+        switch DocumentTools.parse(argumentsJSON: call.argumentsJSON) {
+        case .failure(let error):
+            return (error.message, nil)
+        case .success(let request):
+            do {
+                let rendered = try DocumentRenderer.render(request)
+                let name = DocumentTools.fileName(for: request.title, format: request.format)
+                let result = DocumentTools.resultText(
+                    fileName: name,
+                    format: request.format,
+                    pageCount: rendered.pageCount,
+                    byteCount: rendered.data.count
+                )
+
+                return (result, MessageAttachment(kind: .document, name: name, mimeType: request.format.mimeType, data: rendered.data))
+            } catch {
+                return ("Error: \(error.localizedDescription)", nil)
+            }
+        }
     }
 
     // MARK: - Background commands
@@ -2082,7 +2265,7 @@ final class ChatSessionViewModel: ObservableObject {
         _ text: String,
         callID: String,
         edit: AppliedFileEdit? = nil,
-        images: [MessageAttachment]? = nil,
+        attachments: [MessageAttachment]? = nil,
         to turn: inout AgentTurn
     ) {
         let toolMessage = LLMMessage(
@@ -2095,7 +2278,7 @@ final class ChatSessionViewModel: ObservableObject {
             diffProposedContent: edit?.newContent,
             diffPath: edit?.path,
             diffMovedFromPath: edit?.movedFrom,
-            attachments: images
+            attachments: attachments
         )
 
         appendMessage(toolMessage)
@@ -2145,7 +2328,7 @@ final class ChatSessionViewModel: ObservableObject {
                 addToolResult(
                     ImageGeneration.resultText(for: drawing, request: request),
                     callID: call.id,
-                    images: drawing.images,
+                    attachments: drawing.images,
                     to: &turn
                 )
                 return
@@ -2896,6 +3079,8 @@ final class ChatSessionViewModel: ObservableObject {
 
         var options = generationOptions
         options.intelligence = .low
+        // A suggestion that comes after a long think is too late to be useful.
+        options.allowsThinking = false
         // Enough for a few lines, and any brief thinking first.
         options.maxTokens = min(options.maxTokens, 2_048)
 

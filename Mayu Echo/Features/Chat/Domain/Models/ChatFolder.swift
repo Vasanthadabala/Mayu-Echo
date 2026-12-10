@@ -12,7 +12,8 @@ final class ChatFolder {
     var uuid: UUID = UUID()
     var name: String = "New folder"
     var isPinned: Bool = false
-    /// Deleting a folder keeps its chats.
+    /// Deleting a folder from the sidebar deletes its chats too (see `ChatView`). The rule
+    /// only matters for a folder deleted some other way: its chats are kept.
     @Relationship(deleteRule: .nullify, inverse: \Item.folder)
     var chats: [Item] = []
 

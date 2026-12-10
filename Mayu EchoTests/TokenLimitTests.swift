@@ -19,6 +19,13 @@ struct TokenBudgetTests {
         #expect(budget.reply(afterInput: budget.input) == 32_000)
         #expect(TokenBudget(contextLength: 1_000_000, requestedReply: 128_000).reply(afterInput: 500_000) == 128_000)
         #expect(TokenBudget(contextLength: 128_000, requestedReply: 4_096).reply(afterInput: 0) == 4_096)
+
+        // A model on this Mac with a 32K window: a new chat leaves most of it for the reply,
+        // a long one still gets a quarter, and Low's own limit holds either way.
+        let local = TokenBudget(contextLength: 32_768, requestedReply: 32_768)
+        #expect(local.reply(afterInput: 2_000) == 28_220)
+        #expect(local.reply(afterInput: 20_000) == 8_192)
+        #expect(TokenBudget(contextLength: 32_768, requestedReply: 8_192).reply(afterInput: 2_000) == 8_192)
     }
 
     @Test(arguments: [2_048, 4_096, 8_192, 32_768, 128_000, 200_000, 1_000_000])
@@ -70,6 +77,104 @@ struct TokenBudgetTests {
         old.contextLength = 1
         #expect(old.asLLMModel.workingContextLength == LLMModel.defaultAPIContextLength)
         #expect(APIProviderDraft(editing: old).contextLength == "")
+    }
+}
+
+// MARK: - Thinking and answer on this Mac
+
+struct LocalReplyLimitsTests {
+    private func limits(
+        _ level: LLMGenerationOptions.Intelligence,
+        limitsThinking: Bool = true,
+        longestReply: Int? = nil,
+        window: Int = 32_768,
+        available: Int
+    ) -> LocalReplyLimits {
+        LocalReplyLimits(
+            intelligence: level,
+            limitsThinking: limitsThinking,
+            longestReply: longestReply ?? level.generationPreset.maxTokens,
+            contextLength: window,
+            available: available
+        )
+    }
+
+    /// In a new chat with a 32K window, each level thinks up to its own limit and always
+    /// has 8K for the answer. Low doesn't think.
+    @Test func eachLevelThinksForItsOwnLimit() {
+        #expect(limits(.low, available: 28_220) == LocalReplyLimits(thinking: nil, answer: 8_192))
+        #expect(limits(.medium, available: 28_220) == LocalReplyLimits(thinking: 4_096, answer: 8_192))
+        #expect(limits(.high, available: 28_220) == LocalReplyLimits(thinking: 6_144, answer: 8_192))
+        #expect(limits(.max, available: 28_220) == LocalReplyLimits(thinking: 8_192, answer: 8_192))
+    }
+
+    /// A 64K window follows the same limits as 32K.
+    @Test func a64KWindowKeepsThe32KLimits() {
+        #expect(limits(.medium, window: 65_536, available: 60_000) == LocalReplyLimits(thinking: 4_096, answer: 8_192))
+        #expect(limits(.high, window: 65_536, available: 60_000) == LocalReplyLimits(thinking: 6_144, answer: 8_192))
+        #expect(limits(.max, window: 65_536, available: 60_000) == LocalReplyLimits(thinking: 8_192, answer: 8_192))
+        #expect(limits(.medium, limitsThinking: false, window: 65_536, available: 60_000) == LocalReplyLimits(thinking: nil, answer: 12_288))
+    }
+
+    /// A 128K window doubles the answer from Medium up, and lets High and Max think longer.
+    /// Low stays at 8K. Its quarter for the reply is 32K, so even a long chat keeps all of it.
+    @Test func a128KWindowAllowsLongerReplies() {
+        for window in [131_072, 128_000] {
+            #expect(limits(.low, window: window, available: 120_000) == LocalReplyLimits(thinking: nil, answer: 8_192))
+            #expect(limits(.medium, window: window, available: 120_000) == LocalReplyLimits(thinking: 4_096, answer: 16_384))
+            #expect(limits(.high, window: window, available: 120_000) == LocalReplyLimits(thinking: 8_192, answer: 16_384))
+            #expect(limits(.max, window: window, available: 120_000) == LocalReplyLimits(thinking: 12_288, answer: 16_384))
+        }
+
+        #expect(limits(.max, window: 131_072, available: 32_768) == LocalReplyLimits(thinking: 12_288, answer: 16_384))
+        #expect(limits(.low, limitsThinking: false, window: 131_072, available: 120_000) == LocalReplyLimits(thinking: nil, answer: 8_192))
+        #expect(limits(.medium, limitsThinking: false, window: 131_072, available: 120_000) == LocalReplyLimits(thinking: nil, answer: 20_480))
+        #expect(limits(.max, limitsThinking: false, window: 131_072, available: 120_000) == LocalReplyLimits(thinking: nil, answer: 28_672))
+    }
+
+    /// When a long chat leaves only the quarter kept for the reply, the thinking gives way
+    /// first, and never takes more than half.
+    @Test func aLongChatShortensTheThinkingFirst() {
+        #expect(limits(.max, available: 8_192) == LocalReplyLimits(thinking: 4_096, answer: 4_096))
+        #expect(limits(.max, available: 12_000) == LocalReplyLimits(thinking: 6_000, answer: 6_000))
+        #expect(limits(.max, available: 20_000) == LocalReplyLimits(thinking: 8_192, answer: 8_192))
+        #expect(limits(.max, available: 14_000) == LocalReplyLimits(thinking: 7_000, answer: 7_000))
+        #expect(limits(.medium, available: 10_000) == LocalReplyLimits(thinking: 4_096, answer: 5_904))
+    }
+
+    /// A shorter maximum reply length chosen in Settings, or by the app for a quick request,
+    /// still leaves room for an answer.
+    @Test func aShorterMaximumStillLeavesAnAnswer() {
+        #expect(limits(.max, longestReply: 4_096, available: 28_220) == LocalReplyLimits(thinking: 2_048, answer: 2_048))
+        #expect(limits(.low, longestReply: 2_048, available: 28_220) == LocalReplyLimits(thinking: nil, answer: 2_048))
+    }
+
+    /// Without a separate thinking limit (llama.cpp, or a prompt that doesn't open thinking),
+    /// any thinking shares the level's limit with the answer.
+    @Test func withoutAThinkingLimitThinkingSharesTheReply() {
+        #expect(limits(.low, limitsThinking: false, available: 100_000) == LocalReplyLimits(thinking: nil, answer: 8_192))
+        #expect(limits(.medium, limitsThinking: false, available: 100_000) == LocalReplyLimits(thinking: nil, answer: 12_288))
+        #expect(limits(.max, limitsThinking: false, available: 100_000) == LocalReplyLimits(thinking: nil, answer: 16_384))
+        #expect(limits(.max, limitsThinking: false, available: 4_096) == LocalReplyLimits(thinking: nil, answer: 4_096))
+    }
+
+    @Test func alwaysFitsTheRoomLeft() {
+        for level in LLMGenerationOptions.Intelligence.allCases {
+            for limitsThinking in [true, false] {
+                for window in [32_768, 65_536, 131_072] {
+                    let longestAnswer = LocalReplyLimits.longestAnswer(for: level, contextLength: window)
+
+                    for available in [1, 2, 100, 2_048, 8_192, 12_000, 24_576, 28_220, 60_000, 100_000] {
+                        let result = limits(level, limitsThinking: limitsThinking, window: window, available: available)
+                        let thinking = result.thinking ?? 0
+
+                        #expect(result.answer >= 1)
+                        #expect(thinking + result.answer <= max(available, 1))
+                        #expect(thinking <= max(available, 1) / 2 || thinking + longestAnswer <= available)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -691,12 +796,12 @@ struct LocalContextSizeTests {
         #expect(big.fits(contextLength: 65_536, physicalMemory: Self.mac16GB * 4))
     }
 
-    @Test func theNoteSaysWhatEachChoiceMeans() {
+    @Test func theNoteWarnsAboutSizesChosenByHand() {
         let small = model("Seven", memory: qwen7B)
         let big = model("Fourteen", memory: qwen14B)
 
-        // Auto says what it gives each downloaded model.
-        #expect(LocalContextSize.note(for: [small], chosen: nil, physicalMemory: Self.mac16GB) == "On this Mac, Auto gives Seven 32K.")
+        // Auto always fits, so there's nothing to say about it.
+        #expect(LocalContextSize.note(for: [small, big], chosen: nil, physicalMemory: Self.mac16GB) == nil)
         #expect(LocalContextSize.note(for: [model("API", .api, memory: nil)], chosen: nil, physicalMemory: Self.mac16GB) == nil)
 
         // A size that fits says nothing. One that doesn't, or is slow, says so.

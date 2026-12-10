@@ -185,8 +185,6 @@ actor MLXEngine: LLMEngine {
         toolAccess: AgentToolAccess,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async {
-        var session: ChatSession?
-
         do {
             // Don't load a model for a reply that's already been replaced or stopped.
             try Task.checkCancellation()
@@ -202,102 +200,47 @@ actor MLXEngine: LLMEngine {
             let effectiveMessages = offersTools
                 ? LocalToolProtocol.prepare(messages, access: toolAccess, images: options.canGenerateImages, web: options.canBrowseWeb, external: options.externalTools)
                 : messages
-            let request = try makeChatRequest(from: effectiveMessages)
-            let template = await TemplateContext.make(for: options.intelligence, in: loadedContainer)
-            let chatSession = ChatSession(
-                loadedContainer,
-                history: request.history,
-                generateParameters: options.mlxGenerateParameters(
-                    replyTokens: TokenBudget(
-                        contextLength: model.workingContextLength,
-                        requestedReply: options.maxTokens
-                    ).reservedReply
-                ),
-                additionalContext: template.values
+
+            guard !effectiveMessages.isEmpty else {
+                throw LLMEngineError.emptyPrompt
+            }
+
+            let template = await TemplateContext.make(
+                for: options.intelligence,
+                allowsThinking: options.allowsThinking,
+                in: loadedContainer
             )
-            session = chatSession
+            // A quarter of the window is always kept for the reply. A short chat leaves more of
+            // it free, which the reply can use too, up to its thinking and answer limits.
+            let contextLength = model.workingContextLength
+            let available = TokenBudget(
+                contextLength: contextLength,
+                requestedReply: options.maxTokens
+            ).reply(afterInput: ConversationHistory.estimatedTokens(in: effectiveMessages))
 
-            var filter = ToolAwareStreamFilter()
-            var reachedLimit = false
-
-            // The prompt already opened the thinking block, so the reply only closes it. The
-            // opening tag goes back in front of the first token, so the thinking is shown as
-            // thinking and not as the answer. (Not before: then the wait for the prompt to be
-            // read would count as writing time.)
-            var thinkingOpenTag = template.thinkingOpenTag
-
-            // The details, not just the text: MLX takes tool calls out of the text itself, and
-            // only the details say whether the reply was cut off.
-            for try await item in chatSession.streamDetails(
-                to: request.prompt,
-                role: request.role,
-                images: [],
-                videos: []
-            ) {
-                // Throwing also ends the stream. Just returning would leave whoever is
-                // reading it waiting forever.
-                try Task.checkCancellation()
-
-                var text: String
-
-                switch item {
-                case .chunk(let chunk):
-                    text = chunk
-                case .toolCall(let call):
-                    // Written back as the block the local tool protocol reads, so it's handled
-                    // like a call from llama.cpp (and shown as written when tools are off).
-                    text = Self.toolCallBlock(for: call)
-                case .info(let info):
-                    reachedLimit = info.stopReason == .length
-                    continue
-                }
-
-                if let openTag = thinkingOpenTag {
-                    text = openTag + text
-                    thinkingOpenTag = nil
-                }
-
-                // In tool mode, the filter holds back anything that might be a tool call so
-                // the raw block never flashes into the chat.
-                let visible = offersTools ? filter.consume(text) : text
-
-                if !visible.isEmpty {
-                    continuation.yield(.token(visible))
-                }
+            try await loadedContainer.perform { context in
+                var writer = ReplyWriter(
+                    continuation: continuation,
+                    offersTools: offersTools,
+                    thinkingOpenTag: template.thinkingOpenTag
+                )
+                let reachedLimit = try await MLXReply.write(
+                    for: effectiveMessages,
+                    options: options,
+                    template: template,
+                    contextLength: contextLength,
+                    available: available,
+                    into: &writer,
+                    context: context
+                )
+                writer.finish(reachedLimit: reachedLimit)
             }
-
-            if offersTools {
-                continuation.finishToolAwareStream(&filter)
-            }
-
-            if reachedLimit {
-                continuation.yield(.reachedTokenLimit)
-            }
-
-            continuation.yield(.completed)
-            continuation.finish()
         } catch {
             continuation.finish(throwing: error)
         }
 
-        // A cancelled reply stops at its next token. Wait for that, so the model is no longer
-        // in use when this task ends, then give back the buffers this reply used.
-        await session?.synchronize()
+        // Give back the buffers this reply used.
         Memory.clearCache()
-    }
-
-    /// A tool call MLX parsed (from `<tool_call>` or a model's own format), as the text the
-    /// local tool protocol reads.
-    private static func toolCallBlock(for call: ToolCall) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-
-        guard let data = try? encoder.encode(call.function),
-              let json = String(data: data, encoding: .utf8) else {
-            return ""
-        }
-
-        return "\(LocalToolProtocol.openTag)\(json)</tool_call>"
     }
 
     private func localDirectory(for model: LLMModel) throws -> URL {
@@ -339,71 +282,36 @@ actor MLXEngine: LLMEngine {
 
         return false
     }
-
-    private func makeChatRequest(from messages: [LLMMessage]) throws -> ChatRequest {
-        guard let promptMessage = messages.last else {
-            throw LLMEngineError.emptyPrompt
-        }
-
-        let history = messages
-            .dropLast()
-            .compactMap(Self.chatMessage(from:))
-
-        return ChatRequest(
-            history: Array(history),
-            prompt: promptMessage.content,
-            role: Self.chatRole(from: promptMessage.role)
-        )
-    }
-
-    private static func chatMessage(from message: LLMMessage) -> Chat.Message? {
-        switch message.role {
-        case .system:
-            return .system(message.content)
-        case .user:
-            return .user(message.content)
-        case .assistant:
-            return .assistant(message.content)
-        case .tool:
-            return .tool(message.content)
-        }
-    }
-
-    private static func chatRole(from role: LLMMessage.Role) -> Chat.Message.Role {
-        switch role {
-        case .system:
-            return .system
-        case .user:
-            return .user
-        case .assistant:
-            return .assistant
-        case .tool:
-            return .tool
-        }
-    }
 }
 
 /// What a reply tells the model's chat template, and how the prompt the template makes ends.
-private nonisolated struct TemplateContext {
+private nonisolated struct TemplateContext: Sendable {
     /// Extra values for the template, or nil to use its defaults.
     let values: [String: any Sendable]?
     /// The thinking tag the prompt ends with, when the template opens thinking for the model.
     let thinkingOpenTag: String?
 
-    /// Asks for the thinking that `intelligence` describes. On a Mac, thinking takes most of a
-    /// reply's time (a 4B model spent 400 tokens thinking about a short story), so models
-    /// think only at High and above.
+    /// The tag that ends the thinking the prompt opened.
+    var thinkingCloseTag: String? {
+        thinkingOpenTag.flatMap { ReasoningText.closeTag(for: $0) }
+    }
+
+    /// Low answers straight away, without thinking, which is much faster on a Mac. From Medium
+    /// up, the model thinks until it's done or reaches the level's limit (see
+    /// `LocalReplyLimits`), and Max asks for its deepest thinking if the model has levels.
+    /// Quick requests the app makes itself, like code suggestions, don't think either.
     ///
     /// Templates read only the values they know, so the rest are ignored. One that rejects a
     /// value (Qwen3.8 allows only low, medium and xhigh) gets its defaults instead.
     static func make(
         for intelligence: LLMGenerationOptions.Intelligence,
+        allowsThinking: Bool = true,
         in container: ModelContainer
     ) async -> TemplateContext {
-        let preferred: [String: any Sendable] = switch intelligence {
-        case .low, .medium: ["enable_thinking": false]
-        case .high: ["reasoning_effort": "medium"]
-        case .max: ["reasoning_effort": "xhigh"]
+        let preferred: [String: any Sendable] = switch (allowsThinking, intelligence) {
+        case (false, _), (true, .low): ["enable_thinking": false]
+        case (true, .max): ["enable_thinking": true, "reasoning_effort": "xhigh"]
+        case (true, _): ["enable_thinking": true]
         }
 
         for values in [preferred, nil] {
@@ -435,19 +343,314 @@ private nonisolated struct TemplateContext {
     }
 }
 
-private nonisolated struct ChatRequest {
-    let history: [Chat.Message]
-    let prompt: String
-    let role: Chat.Message.Role
+/// Writes a reply with the model: the thinking first, up to its limit, then the answer.
+///
+/// MLX's own chat session can't stop a reply partway and carry on with different text, so
+/// this runs the model itself. Both parts share one cache, so ending the thinking doesn't
+/// make the model read the chat again.
+private nonisolated enum MLXReply {
+    /// Given to the model when its thinking reaches the limit, before the tag that ends it.
+    /// It's what Qwen gives its own models, which then answer from the thinking they've done.
+    static let thinkingCutShort = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+
+    /// How far thinking can go past its limit to finish the line or sentence it's on, so it
+    /// ends on a whole thought.
+    static let roomToFinishTheLine = 64
+
+    /// How the thinking ended.
+    private enum ThinkingEnd {
+        /// The model ended the whole reply while it was still thinking.
+        case endedReply
+        /// The tokens that lead from the thinking into the answer, which the model reads
+        /// next.
+        case answerFollows([Int])
+    }
+
+    /// - Parameters:
+    ///   - contextLength: The model's context window.
+    ///   - available: How much of the context window the reply can use.
+    /// - Returns: Whether the answer was cut off at its limit.
+    static func write(
+        for messages: [LLMMessage],
+        options: LLMGenerationOptions,
+        template: TemplateContext,
+        contextLength: Int,
+        available: Int,
+        into writer: inout ReplyWriter,
+        context: ModelContext
+    ) async throws -> Bool {
+        let input = try await context.processor.prepare(input: UserInput(
+            chat: messages.map(chatMessage(from:)),
+            additionalContext: template.values
+        ))
+        let parameters = GenerateParameters(
+            temperature: Float(options.temperature),
+            topP: Float(options.topP),
+            repetitionPenalty: Float(options.repetitionPenalty)
+        )
+        let cache = context.model.newCache(parameters: parameters)
+
+        // The thinking can only be ended where it's a single token, as in Qwen's models.
+        let closeTag = template.thinkingCloseTag.flatMap { tag in
+            context.tokenizer.convertTokenToId(tag) == nil ? nil : tag
+        }
+        let limits = LocalReplyLimits(
+            intelligence: options.intelligence,
+            limitsThinking: closeTag != nil,
+            longestReply: options.maxTokens,
+            contextLength: contextLength,
+            available: available
+        )
+        var answerInput = input
+
+        if let closeTag, let thinkingLimit = limits.thinking {
+            let end = try think(
+                from: input,
+                cache: cache,
+                limit: thinkingLimit,
+                closeTag: closeTag,
+                parameters: parameters,
+                into: &writer,
+                context: context
+            )
+
+            switch end {
+            case .endedReply:
+                return false
+            case .answerFollows(let tokens):
+                answerInput = LMInput(tokens: MLXArray(tokens))
+            }
+        }
+
+        return try await answer(
+            from: answerInput,
+            cache: cache,
+            limit: limits.answer,
+            parameters: parameters,
+            into: &writer,
+            context: context
+        )
+    }
+
+    /// Writes the thinking one token at a time, so it can stop at the limit with exactly the
+    /// tokens written so far in the cache.
+    private static func think(
+        from input: LMInput,
+        cache: [KVCache],
+        limit: Int,
+        closeTag: String,
+        parameters: GenerateParameters,
+        into writer: inout ReplyWriter,
+        context: ModelContext
+    ) throws -> ThinkingEnd {
+        var parameters = parameters
+        parameters.maxTokens = limit + roomToFinishTheLine
+
+        // Reads the prompt, so this takes a while for a long chat.
+        var iterator = try TokenIterator(
+            input: input,
+            model: context.model,
+            cache: cache,
+            parameters: parameters
+        )
+        // The iterator works out the next token ahead of time. Wait for that, so the cache
+        // is no longer in use when the answer starts.
+        defer {
+            MLX.Stream().synchronize()
+        }
+
+        let tokenizer = context.tokenizer
+        let closeTagID = tokenizer.convertTokenToId(closeTag)
+        let stopTokens = stopTokenIDs(context)
+        var detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
+        var thought = 0
+
+        while let token = iterator.next() {
+            try Task.checkCancellation()
+
+            if stopTokens.contains(token) || token == tokenizer.unknownTokenId {
+                return .endedReply
+            }
+
+            detokenizer.append(token: token)
+            let text = detokenizer.next()
+
+            if let text {
+                writer.write(text)
+            }
+
+            // The model finished thinking. Its next token, not yet in the cache, would almost
+            // always be the blank line before the answer, so that goes in its place.
+            if token == closeTagID {
+                writer.write("\n\n")
+                return .answerFollows(tokenizer.encode(text: "\n\n", addSpecialTokens: false))
+            }
+
+            thought += 1
+
+            // Past its limit, the thinking only finishes the line or sentence it's on.
+            if thought >= limit, let text, ReasoningText.endsAThought(text) {
+                break
+            }
+        }
+
+        // The thinking reached its limit. Only the model is told why it ends.
+        writer.thinkingReachedLimit()
+        writer.write("\n\(closeTag)\n\n")
+        return .answerFollows(tokenizer.encode(
+            text: thinkingCutShort + closeTag + "\n\n",
+            addSpecialTokens: false
+        ))
+    }
+
+    /// Writes the answer, picking out tool calls in the model's own format.
+    ///
+    /// - Returns: Whether the answer was cut off at its limit.
+    private static func answer(
+        from input: LMInput,
+        cache: [KVCache],
+        limit: Int,
+        parameters: GenerateParameters,
+        into writer: inout ReplyWriter,
+        context: ModelContext
+    ) async throws -> Bool {
+        var parameters = parameters
+        parameters.maxTokens = limit
+
+        let iterator = try TokenIterator(
+            input: input,
+            model: context.model,
+            cache: cache,
+            parameters: parameters
+        )
+        let (stream, task) = MLXLMCommon.generateTask(
+            promptTokenCount: input.text.tokens.size,
+            modelConfiguration: context.configuration,
+            tokenizer: context.tokenizer,
+            iterator: iterator
+        )
+        var reachedLimit = false
+
+        // Ends early, without an error, if the reply is stopped.
+        for await item in stream {
+            switch item {
+            case .chunk(let text):
+                writer.write(text)
+            case .toolCall(let call):
+                // Written back as the block the local tool protocol reads, so it's handled
+                // like a call from llama.cpp (and shown as written when tools are off).
+                writer.write(toolCallBlock(for: call))
+            case .info(let info):
+                // MLX counts the limit on a copy of the iterator, so a reply that reached it
+                // is reported as stopped. Its own count of the tokens written is right.
+                reachedLimit = info.stopReason == .length
+                    || (info.stopReason != .stop && info.generationTokenCount >= limit)
+            }
+        }
+
+        // A stopped reply ends the stream at once, but the model is still in use until the
+        // token it's working on is done.
+        await task.value
+        try Task.checkCancellation()
+        return reachedLimit
+    }
+
+    /// The tokens that end a reply, as MLX finds them.
+    private static func stopTokenIDs(_ context: ModelContext) -> Set<Int> {
+        var ids = context.configuration.eosTokenIds
+
+        if let eos = context.tokenizer.eosTokenId {
+            ids.insert(eos)
+        }
+
+        for token in context.configuration.extraEOSTokens {
+            if let id = context.tokenizer.convertTokenToId(token) {
+                ids.insert(id)
+            }
+        }
+
+        return ids
+    }
+
+    /// A tool call MLX parsed (from `<tool_call>` or a model's own format), as the text the
+    /// local tool protocol reads.
+    private static func toolCallBlock(for call: ToolCall) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+
+        guard let data = try? encoder.encode(call.function),
+              let json = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+
+        return "\(LocalToolProtocol.openTag)\(json)</tool_call>"
+    }
+
+    private static func chatMessage(from message: LLMMessage) -> Chat.Message {
+        switch message.role {
+        case .system:
+            .system(message.content)
+        case .user:
+            .user(message.content)
+        case .assistant:
+            .assistant(message.content)
+        case .tool:
+            .tool(message.content)
+        }
+    }
 }
 
-private nonisolated extension LLMGenerationOptions {
-    func mlxGenerateParameters(replyTokens: Int) -> GenerateParameters {
-        GenerateParameters(
-            maxTokens: replyTokens,
-            temperature: Float(temperature),
-            topP: Float(topP),
-            repetitionPenalty: Float(repetitionPenalty)
-        )
+/// Sends a reply's text on, holding back tool calls so they never flash into the chat.
+private nonisolated struct ReplyWriter {
+    let continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
+    let offersTools: Bool
+    /// The prompt already opened the thinking block, so the reply only closes it. The
+    /// opening tag goes in front of the first text, so the thinking is shown as thinking and
+    /// not as the answer. (Not before: then the wait for the prompt to be read would count as
+    /// writing time.)
+    var thinkingOpenTag: String?
+    private var filter = ToolAwareStreamFilter()
+
+    init(
+        continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation,
+        offersTools: Bool,
+        thinkingOpenTag: String?
+    ) {
+        self.continuation = continuation
+        self.offersTools = offersTools
+        self.thinkingOpenTag = thinkingOpenTag
+    }
+
+    mutating func write(_ text: String) {
+        var text = text
+
+        if let openTag = thinkingOpenTag {
+            text = openTag + text
+            thinkingOpenTag = nil
+        }
+
+        let visible = offersTools ? filter.consume(text) : text
+
+        if !visible.isEmpty {
+            continuation.yield(.token(visible))
+        }
+    }
+
+    /// Says that the thinking was ended at its limit, for the note under the answer.
+    func thinkingReachedLimit() {
+        continuation.yield(.thinkingReachedLimit)
+    }
+
+    mutating func finish(reachedLimit: Bool) {
+        if offersTools {
+            continuation.finishToolAwareStream(&filter)
+        }
+
+        if reachedLimit {
+            continuation.yield(.reachedTokenLimit)
+        }
+
+        continuation.yield(.completed)
+        continuation.finish()
     }
 }

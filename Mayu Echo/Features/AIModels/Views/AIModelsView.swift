@@ -34,12 +34,15 @@ struct AIModelsView: View {
     private enum Confirmation {
         case download(LLMModel)
         case deleteFiles(LLMModel)
+        /// What a stopped download left, and how much that is.
+        case deletePartialDownload(LLMModel, size: String)
         case removeConnection(APIProviderConfig)
 
         var title: String {
             switch self {
             case .download(let model): return "Download \(model.shortDisplayName)?"
             case .deleteFiles(let model): return "Delete \(model.shortDisplayName)?"
+            case .deletePartialDownload(_, let size): return "Delete the \(size) downloaded so far?"
             case .removeConnection(let config): return "Remove \(config.name)?"
             }
         }
@@ -50,6 +53,8 @@ struct AIModelsView: View {
                 return "It may be several gigabytes. It will be downloaded from Hugging Face."
             case .deleteFiles:
                 return "This deletes its files from your Mac. To use it again, you’ll need to download it again."
+            case .deletePartialDownload:
+                return "Downloading it again will start from the beginning."
             case .removeConnection:
                 return "This also deletes its API key from your Keychain."
             }
@@ -215,10 +220,12 @@ struct AIModelsView: View {
                         isRemovable: viewModel.isCustomModel(model),
                         use: { appSettings.selectModel(model) },
                         download: { download(model) },
+                        resume: { viewModel.download(model) },
                         cancelDownload: { viewModel.cancelDownload(model) },
                         load: { viewModel.load(model) },
                         unload: { viewModel.unload(model) },
                         deleteFiles: { confirm(.deleteFiles(model)) },
+                        deletePartialDownload: { size in confirm(.deletePartialDownload(model, size: size)) },
                         remove: { viewModel.removeCustomModel(model) }
                     )
                 }
@@ -297,6 +304,8 @@ struct AIModelsView: View {
             Button("Download") { viewModel.download(model) }
         case .deleteFiles(let model):
             Button("Delete", role: .destructive) { viewModel.deleteDownloadedModel(model) }
+        case .deletePartialDownload(let model, _):
+            Button("Delete", role: .destructive) { viewModel.deletePartialDownload(model) }
         case .removeConnection(let connection):
             Button("Remove", role: .destructive) { APIProviderCatalog.remove(connection) }
         }
@@ -421,10 +430,14 @@ private struct LocalModelRow: View {
     let isRemovable: Bool
     let use: () -> Void
     let download: () -> Void
+    /// Carries on with a stopped download, without asking again.
+    let resume: () -> Void
     let cancelDownload: () -> Void
     let load: () -> Void
     let unload: () -> Void
     let deleteFiles: () -> Void
+    /// Asks to delete what a stopped download left, which is this much.
+    let deletePartialDownload: (String) -> Void
     let remove: () -> Void
 
     /// Models on this Mac can be loaded and unloaded by hand. With "Load automatically" off,
@@ -492,6 +505,28 @@ private struct LocalModelRow: View {
                 .buttonStyle(.mayuSecondary)
             removeMenu
 
+        case .stopped(let progress):
+            Text(progress.stoppedText)
+                .font(.mayuCaption)
+                .monospacedDigit()
+                .foregroundStyle(Color.mayuTertiary)
+                .lineLimit(1)
+                .fixedSize()
+
+            Button("Resume", action: resume)
+                .buttonStyle(.mayuSecondary)
+                .help("Carry on from where it stopped")
+
+            RowMenu(title: model.shortDisplayName) {
+                Button("Delete Downloaded Part…", role: .destructive) {
+                    deletePartialDownload(progress.completedBytes.formatted(ByteCountFormatStyle(style: .file)))
+                }
+
+                if isRemovable {
+                    Button("Remove from List", role: .destructive, action: remove)
+                }
+            }
+
         case .failed:
             // A model that's on disk failed to load, so try loading it, not downloading it.
             Button("Try Again", action: model.isDownloaded ? load : download)
@@ -499,10 +534,21 @@ private struct LocalModelRow: View {
             removeMenu
 
         case .downloading(let progress):
-            HStack(spacing: 8) {
-                ProgressView(value: min(max(progress, 0), 1))
+            HStack(spacing: 10) {
+                // How much has arrived, once the size is known.
+                if let size = progress.sizeText {
+                    Text(size)
+                        .font(.mayuCaption)
+                        .monospacedDigit()
+                        .foregroundStyle(Color.mayuTertiary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+
+                ProgressView(value: min(max(progress.fraction, 0), 1))
                     .frame(width: 90)
-                Text(progress.formatted(.percent.precision(.fractionLength(0))))
+
+                Text(progress.fraction.formatted(.percent.precision(.fractionLength(0))))
                     .font(.mayuCaption)
                     .monospacedDigit()
                     .foregroundStyle(Color.mayuSecondary)

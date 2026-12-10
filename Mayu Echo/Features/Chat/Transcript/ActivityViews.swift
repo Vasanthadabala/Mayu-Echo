@@ -109,13 +109,17 @@ struct ActivityGroupView: View, Equatable {
                     .transition(.opacity)
             }
 
+            // What's happening now lines up with the task list above it, not with the
+            // finished steps under the summary.
+            let liveIndent = taskList == nil ? indent : 0
+
             ForEach(layout.steps[firstLive...]) { step in
-                stepRow(step, indent: indent)
+                stepRow(step, indent: liveIndent)
             }
 
             if let current = layout.current {
                 CurrentActivityRow(current: current)
-                    .padding(.leading, indent)
+                    .padding(.leading, liveIndent)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,7 +155,6 @@ struct ActivityGroupView: View, Equatable {
 /// What the agent is doing now. The same row is used for every step, and for thinking, so
 /// nothing appears or disappears in between.
 private struct CurrentActivityRow: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let current: ActivityLayout.Current
 
     private var title: String {
@@ -163,6 +166,17 @@ private struct CurrentActivityRow: View {
             return "Thinking"
         }
     }
+
+    var body: some View {
+        LiveStatusRow(title: title)
+    }
+}
+
+/// A spinner, what the agent is doing, and for how long and how many tokens. Its spinner is in
+/// the same column as the steps' and the task list's icons.
+struct LiveStatusRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let title: String
 
     var body: some View {
         HStack(spacing: 7) {
@@ -340,6 +354,7 @@ struct ActivityRow: View {
         case "run_terminal_command": return "terminal"
         case AgentTodoList.toolName: return "checklist"
         case UserQuestions.toolName: return "questionmark.bubble"
+        case DocumentTools.toolName: return "doc.richtext"
         default:
             return ExternalToolSpec.isExternal(step.call.name) ? "puzzlepiece.extension" : "wrench.and.screwdriver"
         }

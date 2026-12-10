@@ -194,14 +194,15 @@ nonisolated enum TranscriptItem: Identifiable, Equatable, Sendable {
     case activity(ActivityGroup)
     /// The result of a command the user ran with /terminal.
     case terminal(LLMMessage)
-    /// Pictures that were drawn: the result of a `generate_image` call.
-    case images(LLMMessage)
+    /// What the agent made to show: pictures a `generate_image` call drew, with what it was
+    /// asked to draw, or a document from `create_document`. They show instead of their step.
+    case images(LLMMessage, prompt: String?)
 
     var id: String {
         switch self {
         case .message(let message), .terminal(let message): return message.id.uuidString
         case .activity(let group): return group.id
-        case .images(let message): return "images-\(message.id.uuidString)"
+        case .images(let message, _): return "images-\(message.id.uuidString)"
         }
     }
 }
@@ -261,24 +262,53 @@ nonisolated enum TranscriptBuilder {
                 }
 
                 let steps = calls.map { ActivityStep(call: $0, result: results[$0.id]) }
+                // A picture that's been drawn, or a document that's been made, shows instead of
+                // its step. One still being made, or that couldn't be, stays a step.
+                let drawn = steps.filter(isMadeOutput)
+                let listed = steps.filter { !isMadeOutput($0) }
 
-                if case .activity(var group)? = items.last {
-                    group.steps += steps
-                    items[items.count - 1] = .activity(group)
-                } else {
-                    items.append(.activity(ActivityGroup(id: "activity-\(message.id.uuidString)", steps: steps)))
+                if !listed.isEmpty {
+                    if case .activity(var group)? = items.last {
+                        group.steps += listed
+                        items[items.count - 1] = .activity(group)
+                    } else {
+                        items.append(.activity(ActivityGroup(id: "activity-\(message.id.uuidString)", steps: listed)))
+                    }
                 }
 
-                // Pictures are shown under the steps that drew them, like a reply.
-                for step in steps where step.call.name == ImageGeneration.toolName {
-                    if let result = step.result, result.attachments?.contains(where: { $0.kind == .image }) == true {
-                        items.append(.images(result))
+                // Under the steps that drew them, like a reply.
+                for step in drawn {
+                    if let result = step.result {
+                        let prompt = step.call.name == ImageGeneration.toolName ? picturePrompt(of: step.call) : nil
+                        items.append(.images(result, prompt: prompt))
                     }
                 }
             }
         }
 
         return items
+    }
+}
+
+nonisolated extension TranscriptBuilder {
+    /// A `generate_image` step that has its pictures, or a `create_document` step that has
+    /// its document.
+    static func isMadeOutput(_ step: ActivityStep) -> Bool {
+        switch step.call.name {
+        case ImageGeneration.toolName:
+            return step.result?.attachments?.contains { $0.kind == .image } == true
+        case DocumentTools.toolName:
+            return step.result?.attachments?.contains { $0.kind == .document } == true
+        default:
+            return false
+        }
+    }
+
+    /// What a picture was asked to be, or nil if the call doesn't say.
+    static func picturePrompt(of call: ToolCallRequest) -> String? {
+        let arguments = (try? JSONSerialization.jsonObject(with: Data(call.argumentsJSON.utf8))) as? [String: Any]
+        let prompt = (arguments?["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return prompt?.isEmpty == false ? prompt : nil
     }
 }
 

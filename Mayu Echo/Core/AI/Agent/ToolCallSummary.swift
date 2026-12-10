@@ -138,6 +138,13 @@ nonisolated struct ToolCallSummary: Sendable {
             activeTitle = "Updating the task list…"
             requestTitle = "Update the task list"
 
+        case DocumentTools.toolName:
+            let format = (text("format").flatMap(DocumentTools.Format.init(name:)) ?? .pdf)
+            let name = DocumentTools.fileName(for: text("title") ?? "Document", format: format)
+            title = "Created \(name)"
+            activeTitle = "Creating \(name)…"
+            requestTitle = "Create \(name)"
+
         case UserQuestions.toolName:
             let question = UserQuestions.parse(argumentsJSON: call.argumentsJSON)?.text ?? "a question"
             title = "Asked: \(Self.clipped(question, limit: 80))"

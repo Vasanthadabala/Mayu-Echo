@@ -606,6 +606,23 @@ struct ReasoningTextTests {
         #expect(ReasoningText.openTag(endingPrompt: "<|im_start|>assistant\n<think>\n\n</think>\n\n") == nil)
         #expect(ReasoningText.openTag(endingPrompt: "<|im_start|>assistant\n") == nil)
     }
+
+    /// Thinking that reaches its limit stops at the end of a line or sentence.
+    @Test func findsWhereAThoughtEnds() {
+        for piece in ["\n", ".\n\n", " done.", " it?", "!", "。", " right. "] {
+            #expect(ReasoningText.endsAThought(piece), "\(piece.debugDescription)")
+        }
+
+        for piece in [" the", "3", "**", ",", "", " e.g"] {
+            #expect(!ReasoningText.endsAThought(piece), "\(piece.debugDescription)")
+        }
+    }
+
+    @Test func findsTheTagThatEndsThinking() {
+        #expect(ReasoningText.closeTag(for: "<think>\n") == "</think>")
+        #expect(ReasoningText.closeTag(for: "<thinking>") == "</thinking>")
+        #expect(ReasoningText.closeTag(for: "<reason>") == nil)
+    }
 }
 
 @Suite(.serialized)
@@ -1129,6 +1146,16 @@ struct MiscellaneousTests {
         )
         #expect(instant.tokensPerSecond == nil)
         #expect(instant.summary.hasPrefix("~100"))
+        #expect(!instant.summary.contains("Thinking"))
+    }
+
+    @Test func statsSayWhenThinkingReachedItsLimit() {
+        let stats = GenerationStats(
+            outputTokens: 100, isEstimated: false, inputTokens: nil, timeToFirstToken: 1, totalDuration: 10,
+            thinkingReachedLimit: true
+        )
+        #expect(stats.summary.hasSuffix(" · Thinking reached its limit"))
+        #expect(stats.details.contains("A higher level allows more."))
     }
 
     @Test func contextMatchesWhatEachEngineCanLoad() {
@@ -1172,5 +1199,80 @@ struct MiscellaneousTests {
         #expect(try AttachmentLoader.load(project.url("icon.svg")).kind == .text)
         #expect(throws: AttachmentLoader.LoadError.self) { try AttachmentLoader.load(project.url("data.bin")) }
         #expect(throws: AttachmentLoader.LoadError.self) { try AttachmentLoader.load(project.url("big.txt")) }
+    }
+}
+
+/// Models on this Mac write tool calls as text. Several calls in one block, and thinking
+/// before the answer, used to show the calls in the chat instead of running them.
+struct LocalToolCallTextTests {
+    @Test func readsSeveralCallsInOneBlock() throws {
+        let reply = """
+        I'll read the key files.
+
+        ```tool_call
+        {"name": "read_file", "arguments": {"path": "README.md"}}
+        {"name": "read_file", "arguments": {"path": "docs/project-summary.md"}}
+        {"name": "read_file", "arguments": {"path": "app/build.gradle.kts"}}
+        ```
+        """
+        let parsed = try #require(LocalToolProtocol.parseToolCalls(in: reply))
+
+        #expect(parsed.calls.map(\.name) == ["read_file", "read_file", "read_file"])
+        #expect(parsed.calls.last?.argumentsJSON.contains("build.gradle.kts") == true)
+        #expect(parsed.precedingText == "I'll read the key files.")
+
+        let list = try #require(LocalToolProtocol.parseToolCalls(in: """
+        ```tool_call
+        [{"name": "read_file", "arguments": {"path": "a"}}, {"name": "read_file", "arguments": {"path": "b"}}]
+        ```
+        """))
+        #expect(list.calls.count == 2)
+    }
+
+    @Test func doesntTakeJSONSamplesForCalls() {
+        // A sample in a json block, one of whose objects isn't a call.
+        let sample = """
+        ```json
+        {"name": "read_file", "arguments": {"path": "a"}}
+        {"name": "my-package", "version": "1.0.0"}
+        ```
+        """
+        #expect(LocalToolProtocol.parseToolCalls(in: sample) == nil)
+        #expect(LocalToolProtocol.topLevelObjects(in: #"{"a": "}{"} , {"b": {"c": 1}}"#) == [#"{"a": "}{"}"#, #"{"b": {"c": 1}}"#])
+    }
+
+    @Test func readsADocumentCallInAJSONBlock() throws {
+        let reply = """
+        ```json
+        {"name": "create_document", "arguments": {"title": "Summary", "content": "## Hi"}}
+        ```
+        """
+        #expect(try #require(LocalToolProtocol.parseToolCalls(in: reply)).calls.map(\.name) == ["create_document"])
+    }
+
+    @Test func fencesInThinkingDontShowTheCall() {
+        var filter = ToolAwareStreamFilter()
+        let tokens = [
+            "<think>\nThe user wants a PDF. I'll call it like ``",
+            "`tool_call and pass the summary.\n</think>\n\nI'll create a PDF for you.\n\n```tool_",
+            "call\n{\"name\": \"create_document\", \"arguments\": {\"title\": \"Summary\", \"content\": \"## Overview\"}}\n```"
+        ]
+        let shown = tokens.map { filter.consume($0) }.joined()
+        let finished = filter.finish()
+
+        // The thinking is shown as thinking. The answer has no trace of the call.
+        let answer = ReasoningText.split(shown + finished.text).answer
+        #expect(shown.hasPrefix("<think>"))
+        #expect(answer == "I'll create a PDF for you.")
+        #expect(finished.calls.map(\.name) == ["create_document"])
+    }
+
+    @Test func callsWrittenOnlyInThinkingDontRun() {
+        var filter = ToolAwareStreamFilter()
+        let shown = filter.consume("<think>\n```tool_call\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}\n```\n</think>\nNothing to read after all.")
+        let finished = filter.finish()
+
+        #expect(finished.calls.isEmpty)
+        #expect((shown + finished.text).hasSuffix("Nothing to read after all."))
     }
 }

@@ -10,7 +10,8 @@ nonisolated enum ReasoningText {
         var isThinking = false
     }
 
-    private static let tags = [("<think>", "</think>"), ("<thinking>", "</thinking>")]
+    /// The tags a thinking block opens and closes with.
+    static let tags = [("<think>", "</think>"), ("<thinking>", "</thinking>")]
 
     /// Only a block at the very start counts, so an answer that merely mentions `<think>`
     /// (say, in a code sample) is left alone.
@@ -42,6 +43,23 @@ nonisolated enum ReasoningText {
     static func openTag(endingPrompt promptEnd: String) -> String? {
         let trimmed = promptEnd.trimmingCharacters(in: .whitespacesAndNewlines)
         return tags.first { trimmed.hasSuffix($0.0) }?.0
+    }
+
+    /// Whether a piece of thinking, as it streams in, ends a line or a sentence: a clean place
+    /// to stop thinking that has reached its limit.
+    static func endsAThought(_ piece: String) -> Bool {
+        if piece.contains("\n") {
+            return true
+        }
+
+        let trimmed = piece.trimmingCharacters(in: .whitespaces)
+        return trimmed.last.map { ".!?。！？".contains($0) } ?? false
+    }
+
+    /// The tag that closes a thinking block opened with `openTag`.
+    static func closeTag(for openTag: String) -> String? {
+        let trimmed = openTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tags.first { $0.0 == trimmed }?.1
     }
 
     private static func clean(_ text: Substring) -> String? {

@@ -204,7 +204,9 @@ struct ImageGenerationTests {
 
     // MARK: - In the chat
 
-    @Test func picturesAppearUnderTheStepThatDrewThem() {
+    /// A drawn picture shows instead of the step that drew it. What drew it, and from what
+    /// prompt, is under the picture.
+    @Test func picturesShowInsteadOfTheStepThatDrewThem() {
         let call = ToolCallRequest(id: "c", name: ImageGeneration.toolName, argumentsJSON: #"{"prompt": "A fox"}"#)
         let picture = MessageAttachment(kind: .image, name: "Image 1.png", mimeType: "image/png", data: Data([1]))
         let messages = [
@@ -213,18 +215,41 @@ struct ImageGenerationTests {
             LLMMessage(role: .tool, content: "Drawn", toolCallID: "c", toolName: ImageGeneration.toolName, attachments: [picture]),
             LLMMessage(role: .assistant, content: "Here’s your fox.")
         ]
+        let items = TranscriptBuilder.items(from: messages, isGenerating: false)
 
-        let kinds = TranscriptBuilder.items(from: messages, isGenerating: false).map { item -> String in
-            switch item {
-            case .message(let message): return message.role.rawValue
-            case .activity: return "steps"
-            case .images: return "images"
-            case .terminal: return "terminal"
-            }
+        #expect(items.map(Self.kind) == ["user", "images", "assistant"])
+        if case .images(let result, let prompt) = items[1] {
+            #expect(result.id == messages[2].id)
+            #expect(prompt == "A fox")
         }
-        #expect(kinds == ["user", "steps", "images", "assistant"])
         #expect(ActivityGroup(id: "g", steps: [ActivityStep(call: call, result: messages[2])]).summary == "Drew 1 picture")
         #expect(ToolCallSummary(call: call).title == "Drew a picture of “A fox”")
+    }
+
+    /// While it's being drawn, or if it couldn't be, it's a step like any other.
+    @Test func picturesBeingDrawnAreSteps() {
+        let drawing = ToolCallRequest(id: "a", name: ImageGeneration.toolName, argumentsJSON: #"{"prompt": "A fox"}"#)
+        let failing = ToolCallRequest(id: "b", name: ImageGeneration.toolName, argumentsJSON: #"{"prompt": "A cat"}"#)
+        let messages = [
+            LLMMessage(role: .user, content: "Draw two"),
+            LLMMessage(role: .assistant, content: "", toolCalls: [drawing, failing]),
+            LLMMessage(role: .tool, content: "Error: the image service is busy", toolCallID: "b", toolName: ImageGeneration.toolName)
+        ]
+        let items = TranscriptBuilder.items(from: messages, isGenerating: true)
+
+        #expect(items.map(Self.kind) == ["user", "steps"])
+        if case .activity(let group) = items[1] {
+            #expect(group.steps.map(\.id) == ["a", "b"])
+        }
+    }
+
+    private static func kind(_ item: TranscriptItem) -> String {
+        switch item {
+        case .message(let message): return message.role.rawValue
+        case .activity: return "steps"
+        case .images: return "images"
+        case .terminal: return "terminal"
+        }
     }
 
     /// They stay in the chat, but aren't sent, so they don't count as images the user attached.

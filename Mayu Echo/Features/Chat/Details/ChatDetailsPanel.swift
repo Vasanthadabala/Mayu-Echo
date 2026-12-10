@@ -374,6 +374,8 @@ struct ChatDetailsPanel: View {
             return "Review the latest change to \(relative)"
         case .picture:
             return "Open in Preview"
+        case .document(let attachment):
+            return "Open \(attachment.name)"
         }
     }
 }
@@ -592,6 +594,8 @@ struct OutputThumbnail: View {
                 }
             case .file(let path, _, _):
                 symbol(FileIcon.symbol(forFileNamed: (path as NSString).lastPathComponent))
+            case .document(let attachment):
+                symbol(DocumentFiles.symbol(of: attachment) == "doc" ? "doc.richtext" : DocumentFiles.symbol(of: attachment))
             }
         }
         .frame(width: size, height: size)

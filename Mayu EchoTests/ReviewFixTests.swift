@@ -207,3 +207,97 @@ struct ReviewFixTests {
         #expect(!unaware.contains { $0.content.hasSuffix("THE TASK") })
     }
 }
+
+/// A model download says how much has arrived, as well as the percent.
+struct DownloadProgressTests {
+    @Test func saysHowMuchOfHowMuch() {
+        let progress = DownloadProgress(fraction: 0.08, completedBytes: 1_250_000_000, totalBytes: 15_400_000_000)
+        let style = ByteCountFormatStyle(style: .file)
+
+        #expect(progress.sizeText == "\(Int64(1_250_000_000).formatted(style)) of \(Int64(15_400_000_000).formatted(style))")
+        #expect(progress.sizeText?.hasSuffix("15.4 GB") == true)
+    }
+
+    @Test func saysNothingBeforeTheSizeIsKnown() {
+        #expect(DownloadProgress(fraction: 0.02).sizeText == nil)
+        #expect(DownloadProgress(fraction: 0.5, completedBytes: 10, totalBytes: nil).sizeText == nil)
+    }
+
+    @Test func neverSaysMoreThanTheTotal() {
+        let style = ByteCountFormatStyle(style: .file)
+        let progress = DownloadProgress(fraction: 1, completedBytes: 2_000, totalBytes: 1_000)
+        #expect(progress.sizeText == "\(Int64(1_000).formatted(style)) of \(Int64(1_000).formatted(style))")
+    }
+}
+
+/// A download that was stopped can be resumed or deleted, and says how much it holds. These
+/// use a temporary folder, never the app's real models.
+struct PartialDownloadTests {
+    /// Puts Application Support in a temporary folder.
+    private final class TemporaryFileManager: FileManager, @unchecked Sendable {
+        let root: URL
+
+        init(root: URL) {
+            self.root = root
+            super.init()
+        }
+
+        override func urls(for directory: FileManager.SearchPathDirectory, in domainMask: FileManager.SearchPathDomainMask) -> [URL] {
+            [root]
+        }
+    }
+
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("PartialDownloads-\(UUID().uuidString)")
+    private let model = LLMModel.qwen35_9B4Bit
+
+    private var folder: URL {
+        root.appendingPathComponent("Mayu Echo/AI Models")
+            .appendingPathComponent(model.repository.replacingOccurrences(of: "/", with: "--"))
+    }
+
+    private func write(_ name: String, bytes: Int) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(count: bytes).write(to: folder.appendingPathComponent(name))
+    }
+
+    @Test func findsWhatAStoppedDownloadLeft() throws {
+        let downloader = HuggingFaceModelDownloader(fileManager: TemporaryFileManager(root: root))
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        #expect(downloader.partialDownload(of: model) == nil)
+
+        // Only its small files: nothing worth showing.
+        try write("config.json", bytes: 2_000)
+        #expect(downloader.partialDownload(of: model) == nil)
+
+        try write("model-00001-of-00002.safetensors", bytes: 2_000_000)
+        try write("model-00002-of-00002.safetensors.download", bytes: 1_000_000)
+        let partial = try #require(downloader.partialDownload(of: model))
+        #expect(partial.completedBytes == 3_002_000)
+        #expect(partial.totalBytes == nil)
+        #expect(partial.stoppedText.hasSuffix("downloaded"))
+
+        // Once the total is known, it says how much of it.
+        try Data("6004000".utf8).write(to: folder.appendingPathComponent(".download-size"))
+        let known = try #require(downloader.partialDownload(of: model))
+        #expect(known.totalBytes == 6_004_000)
+        #expect(abs(known.fraction - 0.5) < 0.01)
+        #expect(known.stoppedText.contains(" of "))
+    }
+
+    @Test func deletesOnlyUnfinishedDownloads() throws {
+        let downloader = HuggingFaceModelDownloader(fileManager: TemporaryFileManager(root: root))
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try write("model.safetensors.download", bytes: 2_000_000)
+        try downloader.deletePartialDownload(of: model)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+
+        // A finished one isn't partial, so it's neither shown nor deleted as one.
+        try write("model.safetensors", bytes: 2_000_000)
+        try write(".download-complete", bytes: 0)
+        #expect(downloader.partialDownload(of: model) == nil)
+        try downloader.deletePartialDownload(of: model)
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("model.safetensors").path))
+    }
+}

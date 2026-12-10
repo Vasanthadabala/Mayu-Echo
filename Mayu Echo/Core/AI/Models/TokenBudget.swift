@@ -31,6 +31,81 @@ nonisolated struct TokenBudget: Equatable, Sendable {
     }
 }
 
+/// How a reply from a model on this Mac is shared between thinking and the answer.
+///
+/// Thinking gets its own limit at each Intelligence level, and the answer gets room of its
+/// own. When the thinking reaches its limit, the engine ends it and the model answers from
+/// what it has, so a long think can't use up the reply and leave no answer.
+nonisolated struct LocalReplyLimits: Equatable, Sendable {
+    /// The most the thinking can use, or nil when the engine doesn't limit it separately.
+    let thinking: Int?
+    /// The most the answer can use. Without a separate thinking limit, this covers any
+    /// thinking too.
+    let answer: Int
+
+    /// From here up, a window has room for longer thinking and answers. It's 128K, counting
+    /// models that call 128,000 tokens 128K.
+    static let largeWindow = 128_000
+
+    /// The longest answer: room for a whole code file, or a document of about 6,000 words.
+    /// A 128K window has room for twice that from Medium up. Low's answers stay short.
+    static func longestAnswer(
+        for intelligence: LLMGenerationOptions.Intelligence,
+        contextLength: Int
+    ) -> Int {
+        intelligence != .low && contextLength >= largeWindow ? 16_384 : 8_192
+    }
+
+    /// How long a model may think at each level. A 128K window lets High and Max think
+    /// longer. Low answers without thinking.
+    static func thinkingLimit(
+        for intelligence: LLMGenerationOptions.Intelligence,
+        contextLength: Int
+    ) -> Int? {
+        let isLarge = contextLength >= largeWindow
+
+        return switch intelligence {
+        case .low: nil
+        case .medium: 4_096
+        case .high: isLarge ? 8_192 : 6_144
+        case .max: isLarge ? 12_288 : 8_192
+        }
+    }
+}
+
+nonisolated extension LocalReplyLimits {
+    /// - Parameters:
+    ///   - limitsThinking: Whether the engine can end the thinking on its own, which it can
+    ///     when the prompt opens the thinking block.
+    ///   - longestReply: The longest reply the chat allows, thinking included.
+    ///   - contextLength: The model's context window.
+    ///   - available: How much of the context window the reply can use.
+    init(
+        intelligence: LLMGenerationOptions.Intelligence,
+        limitsThinking: Bool,
+        longestReply: Int,
+        contextLength: Int,
+        available: Int
+    ) {
+        let room = max(min(longestReply, available), 1)
+        let longestAnswer = Self.longestAnswer(for: intelligence, contextLength: contextLength)
+        let thinkingLimit = Self.thinkingLimit(for: intelligence, contextLength: contextLength)
+
+        guard limitsThinking, let thinkingLimit else {
+            // A model may still think on its own, so it gets the level's whole reply, shared.
+            thinking = nil
+            answer = min(room, longestAnswer + (thinkingLimit ?? 0))
+            return
+        }
+
+        // When a long chat leaves too little room for both, the thinking gives way first,
+        // and never takes more than half, so there's still room for a real answer.
+        let thinking = min(thinkingLimit, max(room - longestAnswer, room / 2))
+        self.thinking = thinking
+        answer = min(longestAnswer, room - thinking)
+    }
+}
+
 nonisolated enum TokenCount {
     /// The smallest context window with room for both a question and a reply.
     static let smallestContext = 2_048
