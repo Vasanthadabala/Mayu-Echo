@@ -44,8 +44,6 @@ nonisolated enum UserQuestions {
         ]
     ]
 
-    static let textDescription = #"{"question": "<the question>", "options": [{"label": "<1-5 words>", "description": "<what it means>"}], "multi_select": false} — asks the user and waits for their answer. Only for decisions that are genuinely theirs."#
-
     /// How it's offered: alongside other tools that aren't the project's, so every engine and
     /// tool format already carries it.
     static let spec: ExternalToolSpec = {

@@ -837,6 +837,7 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
     private let expectedSize: Int64?
     private let progress: @Sendable (Int64) -> Void
     private let lock = NSLock()
+    private var isCancelled = false
     private var continuation: CheckedContinuation<URLResponse, Error>?
     private var task: URLSessionDataTask?
     private var response: URLResponse?
@@ -875,14 +876,22 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
     }
 
     func setTask(_ task: URLSessionDataTask) {
-        lock.withLock {
+        let wasCancelled = lock.withLock {
             self.task = task
+            return isCancelled
+        }
+
+        // Cancelled before there was a task to cancel. Without this, the whole file, perhaps
+        // gigabytes, would download anyway.
+        if wasCancelled {
+            task.cancel()
         }
     }
 
     func cancel() {
         let currentTask = lock.withLock {
-            task
+            isCancelled = true
+            return task
         }
 
         currentTask?.cancel()

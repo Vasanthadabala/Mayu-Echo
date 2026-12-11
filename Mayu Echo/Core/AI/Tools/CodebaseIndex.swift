@@ -47,11 +47,22 @@ nonisolated final class CodebaseIndex: @unchecked Sendable {
     private let lock = NSLock()
     private var files: [String: FileEntry] = [:]
     nonisolated(unsafe) private static var indexes: [String: CodebaseIndex] = [:]
+    /// Projects by when their index was last used, most recent last.
+    nonisolated(unsafe) private static var recentRoots: [String] = []
     private static let indexesLock = NSLock()
+    /// An index can take tens of megabytes, so only the latest few projects keep theirs.
+    private static let keptIndexes = 3
 
-    /// One index for each project, kept for as long as the app runs.
+    /// One index for each of the projects used most recently.
     static func shared(for projectRoot: String) -> CodebaseIndex {
         indexesLock.withLock {
+            recentRoots.removeAll { $0 == projectRoot }
+            recentRoots.append(projectRoot)
+
+            while recentRoots.count > keptIndexes {
+                indexes[recentRoots.removeFirst()] = nil
+            }
+
             if let index = indexes[projectRoot] {
                 return index
             }
@@ -128,7 +139,8 @@ nonisolated final class CodebaseIndex: @unchecked Sendable {
     /// How many files and sections are indexed.
     var size: (files: Int, sections: Int) {
         lock.withLock {
-            (files.count, files.values.reduce(0) { $0 + $1.sections.count })
+            // Files that aren't text are remembered, but not counted.
+            (files.values.count { !$0.sections.isEmpty }, files.values.reduce(0) { $0 + $1.sections.count })
         }
     }
 
@@ -156,11 +168,17 @@ nonisolated final class CodebaseIndex: @unchecked Sendable {
 
                 total -= files[path]?.sections.count ?? 0
 
-                guard total < Self.maximumSections,
-                      let data = ProjectFileAccess.boundedData(atPath: path, maxBytes: Self.maximumFileBytes),
+                guard total < Self.maximumSections else {
+                    files[path] = nil
+                    continue
+                }
+
+                guard let data = ProjectFileAccess.boundedData(atPath: path, maxBytes: Self.maximumFileBytes),
                       !data.prefix(8_192).contains(0),
                       let text = String(data: data, encoding: .utf8) else {
-                    files[path] = nil
+                    // Remembered as having nothing to search, so pictures and other files that
+                    // aren't text aren't read again on every search, until they change.
+                    files[path] = FileEntry(modified: modified, size: size, sections: [])
                     continue
                 }
 
@@ -191,7 +209,8 @@ nonisolated final class CodebaseIndex: @unchecked Sendable {
             (files[path]?.sections.indices ?? 0..<0).map { (path, $0) }
         }
         let texts = work.map { files[$0.0]?.sections[$0.1].embeddingText ?? "" }
-        let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        // Each worker loads the embedding model, so no more of them than there's work for.
+        let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8, texts.count))
         let results = UnsafeMutableBufferPointer<[Float]?>.allocate(capacity: texts.count)
         results.initialize(repeating: nil)
         defer { results.deallocate() }

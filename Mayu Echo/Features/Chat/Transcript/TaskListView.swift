@@ -75,7 +75,7 @@ nonisolated enum WorkingRow {
 
     /// Whether the reply has words to show, not only thinking or blank lines.
     static func hasAnswer(_ message: LLMMessage) -> Bool {
-        !ReasoningText.split(message.content).answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ReasoningText.hasAnswer(message.content)
     }
 }
 

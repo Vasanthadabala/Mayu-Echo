@@ -154,7 +154,16 @@ struct SearchPaletteOverlay: View {
             return
         }
 
-        let snippets = messageSnippets(matching: text)
+        // Off the main thread: a common word can match most messages in a long history.
+        let container = modelContext.container
+        let snippets = await Task.detached(priority: .userInitiated) {
+            Self.messageSnippets(matching: text, in: container)
+        }.value
+
+        guard !Task.isCancelled else {
+            return
+        }
+
         var found: [SearchResult] = []
 
         for item in items where found.count < Self.maximumResults {
@@ -172,8 +181,11 @@ struct SearchPaletteOverlay: View {
     /// The first matching message in each chat. The store does the matching, rather than every
     /// chat's messages being loaded and kept in memory, and the search's own context lets go of
     /// the messages it read when it's done.
-    private func messageSnippets(matching text: String) -> [PersistentIdentifier: String] {
-        let context = ModelContext(modelContext.container)
+    nonisolated private static func messageSnippets(
+        matching text: String,
+        in container: ModelContainer
+    ) -> [PersistentIdentifier: String] {
+        let context = ModelContext(container)
         // Tool results are full of file contents, which would hide what people said.
         let toolRole = LLMMessage.Role.tool.rawValue
         var descriptor = FetchDescriptor<ChatMessageRecord>(
@@ -198,7 +210,7 @@ struct SearchPaletteOverlay: View {
         return snippets
     }
 
-    private static func snippet(of content: String, around query: String) -> String {
+    nonisolated private static func snippet(of content: String, around query: String) -> String {
         guard let range = content.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
             return String(content.prefix(90))
         }

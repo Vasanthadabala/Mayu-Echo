@@ -58,7 +58,6 @@ actor MCPRegistry {
     static let shared = MCPRegistry()
 
     private var connections: [String: MCPConnection] = [:]
-    private var statuses: [String: MCPServerStatus] = [:]
 
     /// Enough for any one turn. More would crowd out the conversation.
     static let maximumTools = 60
@@ -104,8 +103,6 @@ actor MCPRegistry {
         for (server, result) in results.sorted(by: { $0.0.name.localizedCaseInsensitiveCompare($1.0.name) == .orderedAscending }) {
             switch result {
             case .success(let tools):
-                statuses[server.id] = .ready(toolCount: tools.count)
-
                 for tool in tools where specs.count < Self.maximumTools {
                     let name = Self.uniqueName(server.toolPrefix + Self.slug(tool.name), in: &usedNames)
                     specs.append(ExternalToolSpec(
@@ -118,8 +115,7 @@ actor MCPRegistry {
                         toolName: tool.name
                     ))
                 }
-            case .failure(let error):
-                statuses[server.id] = .failed(error.localizedDescription)
+            case .failure:
                 // Start afresh next time.
                 await connections[server.id]?.stop()
                 connections[server.id] = nil
@@ -146,7 +142,6 @@ actor MCPRegistry {
         do {
             return try await connection.callTool(named: spec.toolName, argumentsJSON: argumentsJSON)
         } catch {
-            statuses[server.id] = .failed(error.localizedDescription)
             return "Error: \(spec.serverName) couldn’t run \(spec.toolName): \(error.localizedDescription)"
         }
     }
@@ -157,32 +152,23 @@ actor MCPRegistry {
         await connections[server.id]?.stop()
         let connection = MCPConnection(config: server, secrets: MCPServerStore.secrets(for: server.id))
         connections[server.id] = connection
-        statuses[server.id] = .connecting
 
         do {
             try await Self.withTimeout(Self.toolsTimeout, "connecting") {
                 try await connection.start()
             }
 
-            let status = MCPServerStatus.ready(toolCount: await connection.tools.count)
-            statuses[server.id] = status
-            return status
+            return .ready(toolCount: await connection.tools.count)
         } catch {
             await connection.stop()
             connections[server.id] = nil
-            let status = MCPServerStatus.failed(error.localizedDescription)
-            statuses[server.id] = status
-            return status
+            return .failed(error.localizedDescription)
         }
     }
 
     /// The names of a server's tools, once it has connected.
     func toolNames(of serverID: String) async -> [String] {
         await connections[serverID]?.tools.map(\.name) ?? []
-    }
-
-    func status(of server: MCPServerConfig) -> MCPServerStatus {
-        server.isEnabled ? statuses[server.id] ?? .connecting : .off
     }
 
     /// Stops servers that were turned off or removed, and restarts any whose settings changed.

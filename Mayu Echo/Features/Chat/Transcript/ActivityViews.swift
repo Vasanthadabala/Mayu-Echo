@@ -272,7 +272,15 @@ struct ActivityRow: View {
             }
         }
         // The path is there once a change has been made, and gone again once it's undone.
-        .task(id: step.result?.diffPath) { await countChanges() }
+        // Undoing one part of it changes what it proposed, so that counts again too.
+        .task(id: ChangeKey(path: step.result?.diffPath, proposed: step.result?.diffProposedContent)) {
+            await countChanges()
+        }
+    }
+
+    private struct ChangeKey: Equatable {
+        let path: String?
+        let proposed: String?
     }
 
     private func select() {

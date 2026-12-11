@@ -106,7 +106,8 @@ enum DocumentFiles {
         return cache
     }()
 
-    private static var pageCounts: [UUID: Int] = [:]
+    /// Nil for a PDF that couldn't be read, so it isn't read again on every redraw.
+    private static var pageCounts: [UUID: Int?] = [:]
 
     private static func isPDF(_ attachment: MessageAttachment) -> Bool {
         attachment.mimeType == "application/pdf" || attachment.name.lowercased().hasSuffix(".pdf")

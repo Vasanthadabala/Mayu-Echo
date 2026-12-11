@@ -238,8 +238,12 @@ struct ConversationSummaryRow: View {
 }
 
 /// The result of a command the user ran with /terminal.
-struct TerminalResultView: View {
+struct TerminalResultView: View, Equatable {
     let message: LLMMessage
+
+    static func == (lhs: TerminalResultView, rhs: TerminalResultView) -> Bool {
+        lhs.message == rhs.message
+    }
 
     var body: some View {
         if let result = TerminalOutput(content: message.content) {

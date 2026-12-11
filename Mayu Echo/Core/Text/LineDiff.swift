@@ -331,17 +331,29 @@ nonisolated enum LineDiff {
         }
     }
 
+    /// Which lines are within `context` lines of a change. One pass, whatever the context:
+    /// marking each change's whole window took changes × context steps, which with the editor's
+    /// "show everything" context froze the app on a big rewrite.
     private static func visibility(of changes: [Change], context: Int) -> [Bool] {
-        var isVisible = [Bool](repeating: false, count: changes.count)
+        let count = changes.count
+        // +1 where a change's window opens, -1 just after it closes.
+        var edges = [Int](repeating: 0, count: count + 1)
 
         for (index, change) in changes.enumerated() {
             if case .keep = change {
                 continue
             }
 
-            for nearby in max(0, index - context)...min(changes.count - 1, index + context) {
-                isVisible[nearby] = true
-            }
+            edges[max(0, index - context)] += 1
+            edges[min(count, index + min(context, count) + 1)] -= 1
+        }
+
+        var isVisible = [Bool](repeating: false, count: count)
+        var open = 0
+
+        for index in 0..<count {
+            open += edges[index]
+            isVisible[index] = open > 0
         }
 
         return isVisible

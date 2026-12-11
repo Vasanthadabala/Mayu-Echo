@@ -209,7 +209,10 @@ nonisolated enum LocalToolProtocol {
         let closeRange = text.range(of: closeTag, range: tagRange.upperBound..<text.endIndex)
         let body = text[tagRange.upperBound..<(closeRange?.lowerBound ?? text.endIndex)]
 
-        return (toolCalls(fromJSON: String(body), requireKnownTool: false), closeRange?.upperBound ?? text.endIndex)
+        return (
+            toolCalls(fromJSON: String(body), requireKnownTool: false, allowsTextAfter: true),
+            closeRange?.upperBound ?? text.endIndex
+        )
     }
 
     private static func parseFencedCall(
@@ -226,7 +229,11 @@ nonisolated enum LocalToolProtocol {
             }
 
             return (
-                toolCalls(fromJSON: String(text[bodyStart...]), requireKnownTool: info != fenceTag),
+                toolCalls(
+                    fromJSON: String(text[bodyStart...]),
+                    requireKnownTool: info != fenceTag,
+                    allowsTextAfter: info == fenceTag
+                ),
                 text.endIndex
             )
         }
@@ -247,7 +254,7 @@ nonisolated enum LocalToolProtocol {
 
         while let candidate = close {
             let body = String(text[bodyStart..<candidate.lowerBound])
-            let calls = toolCalls(fromJSON: body, requireKnownTool: !isExplicit)
+            let calls = toolCalls(fromJSON: body, requireKnownTool: !isExplicit, allowsTextAfter: isExplicit)
 
             if !calls.isEmpty {
                 return (calls, candidate.upperBound)
@@ -282,7 +289,17 @@ nonisolated enum LocalToolProtocol {
 
     /// The calls in a block: one JSON object, a list of them, or several one after another,
     /// such as one a line. Models often put several calls in one block.
-    private static func toolCalls(fromJSON text: String, requireKnownTool: Bool) -> [ToolCallRequest] {
+    ///
+    /// - Parameter allowsTextAfter: Whether the calls may be followed by other text, for a
+    ///   block that says it's a tool call. Small models often carry on writing in the block
+    ///   after the call, as if it had already run ("I've created your PDF…"). The calls at
+    ///   the start still count, and that text is dropped: the model answers once it has the
+    ///   real result.
+    private static func toolCalls(
+        fromJSON text: String,
+        requireKnownTool: Bool,
+        allowsTextAfter: Bool = false
+    ) -> [ToolCallRequest] {
         let json = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let value = try? JSONSerialization.jsonObject(with: Data(json.utf8)) {
@@ -290,19 +307,100 @@ nonisolated enum LocalToolProtocol {
             return objects.compactMap { toolCall(from: $0, requireKnownTool: requireKnownTool) }
         }
 
+        // All of it has to be calls. Otherwise it's something else, like a JSON sample.
         let pieces = topLevelObjects(in: json)
 
-        // All of it has to be calls. Otherwise it's something else, like a JSON sample.
-        guard pieces.count > 1 else {
+        if pieces.count > 1 {
+            let calls = toolCalls(fromObjects: pieces, requireKnownTool: requireKnownTool)
+
+            if !calls.isEmpty {
+                return calls
+            }
+        }
+
+        guard allowsTextAfter else {
             return []
         }
 
-        let calls = pieces.compactMap { piece in
-            ((try? JSONSerialization.jsonObject(with: Data(piece.utf8))) as? [String: Any])
+        let (objects, rest) = leadingObjectsAndRest(in: json)
+
+        // An object that's begun but not finished, like a second call whose content has a ```
+        // that was taken for the end of the block, means the block goes on past here.
+        guard rest.first != "{" else {
+            return []
+        }
+
+        return toolCalls(fromObjects: objects, requireKnownTool: requireKnownTool)
+    }
+
+    /// The calls the objects make, or none unless every one is a call.
+    private static func toolCalls(fromObjects objects: [String], requireKnownTool: Bool) -> [ToolCallRequest] {
+        let calls = objects.compactMap { object in
+            ((try? JSONSerialization.jsonObject(with: Data(object.utf8))) as? [String: Any])
                 .flatMap { toolCall(from: $0, requireKnownTool: requireKnownTool) }
         }
 
-        return calls.count == pieces.count ? calls : []
+        return calls.count == objects.count ? calls : []
+    }
+
+    /// The `{…}` objects the text starts with, one after another, up to the first thing that
+    /// isn't one. Commas and white space between them are skipped.
+    static func leadingObjects(in text: String) -> [String] {
+        leadingObjectsAndRest(in: text).objects
+    }
+
+    /// The leading objects, and the text after them. Read once, start to end.
+    private static func leadingObjectsAndRest(in text: String) -> (objects: [String], rest: Substring) {
+        var objects: [String] = []
+        var rest = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        while rest.first == "{", let end = endOfObject(startingAt: rest) {
+            objects.append(String(rest[...end]))
+            rest = rest[rest.index(after: end)...].drop { $0.isWhitespace || $0 == "," }
+        }
+
+        return (objects, rest)
+    }
+
+    /// Where the object the text starts with ends, matching braces outside strings. Nil if it
+    /// isn't finished.
+    private static func endOfObject(startingAt text: Substring) -> Substring.Index? {
+        var depth = 0
+        var isInString = false
+        var isEscaped = false
+
+        for index in text.indices {
+            let character = text[index]
+
+            if isInString {
+                if isEscaped {
+                    isEscaped = false
+                } else if character == "\\" {
+                    isEscaped = true
+                } else if character == "\"" {
+                    isInString = false
+                }
+
+                continue
+            }
+
+            switch character {
+            case "\"" where depth > 0:
+                isInString = true
+            case "{":
+                depth += 1
+            case "}" where depth > 0:
+                depth -= 1
+
+                if depth == 0 {
+                    return index
+                }
+            default:
+                break
+            }
+        }
+
+        return nil
     }
 
     /// The `{…}` objects written one after another, found by matching braces outside strings.

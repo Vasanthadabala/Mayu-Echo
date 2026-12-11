@@ -43,16 +43,32 @@ nonisolated struct TerminalCommandRunner: Sendable {
         let limit = min(max(timeout, 1), Self.maximumTimeout)
 
         return await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) {
+            await BlockingWork.run {
                 execution.run(
                     command: command,
                     workingDirectoryPath: workingDirectoryPath,
                     bookmarkData: bookmarkData,
                     timeout: limit
                 )
-            }.value
+            }
         } onCancel: {
             execution.stop(.cancelled)
+        }
+    }
+}
+
+/// Runs work that waits, such as for a command to finish, on a thread of its own. Swift's
+/// tasks share a thread for each core: a few builds waiting there for minutes would leave
+/// nothing to stream replies or read files with.
+nonisolated enum BlockingWork {
+    static func run<T: Sendable>(
+        qos: DispatchQoS.QoSClass = .userInitiated,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: qos).async {
+                continuation.resume(returning: work())
+            }
         }
     }
 }

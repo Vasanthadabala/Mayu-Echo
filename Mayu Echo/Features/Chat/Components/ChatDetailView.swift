@@ -59,42 +59,54 @@ struct ChatDetailView: View {
                 conversation
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } panel: {
-                let tasks = taskList
-
-                ProjectInspector(
-                    panel: $panel,
-                    openPanels: $openPanels,
-                    reviewedEdit: $reviewedEdit,
-                    isExpanded: $isPanelExpanded,
-                    projectPath: activeProjectPath,
-                    bookmarkData: item?.projectBookmarkData,
-                    changes: projectChanges,
-                    taskList: tasks,
-                    clearFinishedTasks: { clearedTaskIDs.formUnion(tasks.tasks.finished.map(\.id)) },
-                    undoPart: { hunk, hunks, edit in
-                        if let updated = viewModel.undoPart(hunk, of: hunks, in: edit) {
-                            reviewedEdit = updated
-                            projectChanges.refresh()
-                        }
-                    },
-                    generateCommitMessage: viewModel.isGenerating
-                        ? nil
-                        : { try await viewModel.generateCommitMessage(for: $0) },
-                    codeAssistant: viewModel.codeAssistant,
-                    close: { isPanelShown = false }
-                )
-                // Don't carry a half-written commit message into another project.
-                .id(activeProjectPath)
+                // SidePanelLayout builds its panel up front, shown or not. Building a hidden
+                // one worked out the chat's tasks again on every streamed token.
+                if isInspectorShown {
+                    inspector
+                }
             }
         } panel: {
-            details
+            if isDetailsShown && !isInspectorShown {
+                details
+            }
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.height) { height = $0 }
+        // For the Tasks rows that follow a command's output.
+        .environment(viewModel.live)
         .mayuSplitColumn(minWidth: 400)
         .background(Color.mayuCanvas)
         .navigationTitle(item?.title ?? "New chat")
         .navigationSubtitle(subtitle)
         .toolbar { toolbarContent }
+    }
+
+    private var inspector: some View {
+        let tasks = taskList
+
+        return ProjectInspector(
+            panel: $panel,
+            openPanels: $openPanels,
+            reviewedEdit: $reviewedEdit,
+            isExpanded: $isPanelExpanded,
+            projectPath: activeProjectPath,
+            bookmarkData: item?.projectBookmarkData,
+            changes: projectChanges,
+            taskList: tasks,
+            clearFinishedTasks: { clearedTaskIDs.formUnion(tasks.tasks.finished.map(\.id)) },
+            undoPart: { hunk, hunks, edit in
+                if let updated = viewModel.undoPart(hunk, of: hunks, in: edit) {
+                    reviewedEdit = updated
+                    projectChanges.refresh()
+                }
+            },
+            generateCommitMessage: viewModel.isGenerating
+                ? nil
+                : { try await viewModel.generateCommitMessage(for: $0) },
+            codeAssistant: viewModel.codeAssistant,
+            close: { isPanelShown = false }
+        )
+        // Don't carry a half-written commit message into another project.
+        .id(activeProjectPath)
     }
 
     /// The message box keeps its place in this stack whether or not the chat is empty. That
@@ -156,9 +168,7 @@ struct ChatDetailView: View {
 
     private var dock: some View {
         VStack(spacing: 10) {
-            if let preview = viewModel.liveEditPreview {
-                LiveEditCard(preview: preview)
-            }
+            LiveEditSlot(live: viewModel.live)
 
             if !viewModel.pendingProposals.isEmpty {
                 ApprovalList(
@@ -172,6 +182,7 @@ struct ChatDetailView: View {
             VStack(spacing: 0) {
                 StatusTray(
                     viewModel: viewModel,
+                    live: viewModel.live,
                     editQueuedPrompt: editQueuedPrompt
                 )
 
@@ -833,6 +844,18 @@ struct ChatDetailView: View {
             try viewModel.exportConversationMarkdown().write(to: url, atomically: true, encoding: .utf8)
         } catch {
             viewModel.notice = "Couldn’t export this chat: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// The edit the model is writing, if any. Its own view, so the content arriving redraws only
+/// this card, not the chat screen.
+private struct LiveEditSlot: View {
+    let live: LiveTurn
+
+    var body: some View {
+        if let preview = live.editPreview {
+            LiveEditCard(preview: preview)
         }
     }
 }

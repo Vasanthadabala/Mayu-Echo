@@ -576,6 +576,26 @@ struct ToolAwareStreamFilterTests {
         #expect(filter.consume("```swift\nlet x") == "```swift\nlet x")
     }
 
+    /// Seen with Qwen3.5 4B: the call, then an invented result, all in one block.
+    @Test func textAfterACallInItsBlockIsHidden() {
+        let reply = """
+        I'll create the checklist.
+
+        ```tool_call
+        {"name": "create_document", "arguments": {"format": "pdf", "title": "Hiking checklist", "content": "## Pack"}}
+
+        I've created your weekend hiking checklist PDF with:
+        - **A complete checklist** for every category
+        ```
+        """
+
+        for chunk in [1, 7, 64] {
+            let result = stream(reply, chunk: chunk)
+            #expect(result.calls.map(\.name) == ["create_document"])
+            #expect(result.shown.trimmingCharacters(in: .whitespacesAndNewlines) == "I'll create the checklist.")
+        }
+    }
+
     @Test func textBeforeACallInALateBlockIsKept() {
         let call = "```tool_call\n{\"name\": \"read_file\", \"arguments\": {}}\n```"
         let result = stream("Example:\n```json\n{\"a\": 1}\n```\nNow reading.\n" + call, chunk: 4)
@@ -1227,6 +1247,61 @@ struct LocalToolCallTextTests {
         ```
         """))
         #expect(list.calls.count == 2)
+    }
+
+    /// Small models often keep writing in the block after the call, as if it had already run.
+    /// The call still counts, whether or not the block is closed.
+    @Test func readsACallFollowedByTextInItsBlock() throws {
+        let call = #"{"name": "create_document", "arguments": {"format": "pdf", "title": "Hiking checklist", "content": "Pack:\n- Boots"}}"#
+
+        for ending in ["```", ""] {
+            let reply = """
+            I'll create the checklist.
+
+            ```tool_call
+            \(call)
+
+            I've created your weekend hiking checklist PDF with:
+            - **A complete checklist** {with braces} for every category
+            \(ending)
+            """
+            let parsed = try #require(LocalToolProtocol.parseToolCalls(in: reply))
+
+            #expect(parsed.calls.map(\.name) == ["create_document"])
+            #expect(parsed.calls.first?.argumentsJSON.contains("Hiking checklist") == true)
+            #expect(parsed.precedingText == "I'll create the checklist.")
+        }
+
+        let tagged = try #require(LocalToolProtocol.parseToolCalls(in: "<tool_call>\(call)\nDone, the PDF is ready.</tool_call>"))
+        #expect(tagged.calls.count == 1)
+        #expect(LocalToolProtocol.leadingObjects(in: #" {"a": 1}, {"b": "}"} then {"c": 3}"#) == [#"{"a": 1}"#, #"{"b": "}"}"#])
+    }
+
+    /// A second call whose content has a fence in it isn't lost: the fence inside it isn't
+    /// the end of the block.
+    @Test func keepsASecondCallWithAFenceInItsContent() throws {
+        let reply = """
+        ```tool_call
+        {"name": "read_file", "arguments": {"path": "README.md"}}
+        {"name": "write_file", "arguments": {"path": "NOTES.md", "content": "```swift\\nlet x = 1\\n```"}}
+        ```
+        """
+        let parsed = try #require(LocalToolProtocol.parseToolCalls(in: reply))
+
+        #expect(parsed.calls.map(\.name) == ["read_file", "write_file"])
+    }
+
+    /// Only a block that says it's a tool call may have text after the call, and a call
+    /// that was cut off still isn't one.
+    @Test func stillRejectsJSONSamplesFollowedByText() {
+        let sample = """
+        ```json
+        {"name": "read_file", "arguments": {"path": "a"}}
+        This reads a file.
+        ```
+        """
+        #expect(LocalToolProtocol.parseToolCalls(in: sample) == nil)
+        #expect(LocalToolProtocol.parseToolCalls(in: "```tool_call\n{\"name\": \"read_file\", \"arguments\": {\"path\"") == nil)
     }
 
     @Test func doesntTakeJSONSamplesForCalls() {

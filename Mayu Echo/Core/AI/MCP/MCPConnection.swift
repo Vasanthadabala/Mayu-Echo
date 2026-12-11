@@ -74,9 +74,17 @@ actor MCPConnection {
     private static let connectTimeout: TimeInterval = 30
     private static let callTimeout: TimeInterval = 300
 
+    /// The start under way, so callers at the same moment share it instead of each
+    /// initializing the server.
+    private var startTask: Task<Void, Error>?
+
     init(config: MCPServerConfig, secrets: MCPServerSecrets) {
         self.config = config
         self.secrets = secrets
+    }
+
+    deinit {
+        urlSession.invalidateAndCancel()
     }
 
     // MARK: - Using it
@@ -87,6 +95,27 @@ actor MCPConnection {
             return
         }
 
+        if let startTask {
+            return try await startTask.value
+        }
+
+        let task = Task { try await connect() }
+        startTask = task
+        defer {
+            if startTask == task {
+                startTask = nil
+            }
+        }
+
+        // Stop, or a time limit, ends the start too.
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func connect() async throws {
         if config.transport == .stdio, process == nil {
             try launch()
         }
@@ -128,6 +157,9 @@ actor MCPConnection {
     func stop() {
         readTask?.cancel()
         readTask = nil
+        startTask?.cancel()
+        startTask = nil
+        (process?.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
 
         if let process, process.isRunning {
             process.terminate()
@@ -246,15 +278,22 @@ actor MCPConnection {
         process.standardError = stderr
 
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let text = String(decoding: handle.availableData, as: UTF8.self)
+            let data = handle.availableData
 
-            if !text.isEmpty {
-                Task { await self?.noteError(text) }
+            // At the end it's called again and again with nothing, until it's removed: once
+            // the server stopped, it kept a core busy.
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
             }
+
+            let text = String(decoding: data, as: UTF8.self)
+            Task { await self?.noteError(text) }
         }
 
-        process.terminationHandler = { [weak self] _ in
-            Task { await self?.programEnded() }
+        process.terminationHandler = { [weak self] ended in
+            let id = ended.processIdentifier
+            Task { await self?.programEnded(processID: id) }
         }
 
         do {
@@ -268,6 +307,7 @@ actor MCPConnection {
         input = stdin.fileHandleForWriting
 
         let output = stdout.fileHandleForReading
+        let id = process.processIdentifier
         readTask = Task { [weak self] in
             do {
                 for try await line in output.bytes.eventStreamLines {
@@ -275,20 +315,26 @@ actor MCPConnection {
                 }
             } catch {}
 
-            await self?.programEnded()
+            await self?.programEnded(processID: id)
         }
     }
 
     private func sendToProgram(_ data: Data, id: Int, timeout: TimeInterval, method: String) async throws -> Data {
+        try Task.checkCancellation()
         try write(data)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
+        // Stop doesn't wait for the server to answer, or for the time to run out.
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending[id] = continuation
 
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(timeout))
-                await self?.fail(id, with: MCPError.timedOut(method))
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(timeout))
+                    await self?.fail(id, with: MCPError.timedOut(method))
+                }
             }
+        } onCancel: {
+            Task { await self.fail(id, with: CancellationError()) }
         }
     }
 
@@ -344,14 +390,15 @@ actor MCPConnection {
         errorTail = String((errorTail + text).suffix(600))
     }
 
-    private func programEnded() {
-        guard process != nil else {
+    /// The program `processID` ended. A late word about one that's been replaced is ignored,
+    /// so it doesn't end the new one's requests.
+    private func programEnded(processID: Int32) {
+        guard let ended = process, ended.processIdentifier == processID else {
             return
         }
 
-        if let process {
-            MCPProcesses.forget(process.processIdentifier)
-        }
+        (ended.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        MCPProcesses.forget(processID)
 
         process = nil
         input = nil

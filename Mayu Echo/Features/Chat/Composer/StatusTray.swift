@@ -4,6 +4,8 @@ import SwiftUI
 /// It's hidden when there's nothing to show.
 struct StatusTray: View {
     @ObservedObject var viewModel: ChatSessionViewModel
+    /// The running command's output, followed by its own row only.
+    let live: LiveTurn
     let editQueuedPrompt: (QueuedPrompt) -> Void
 
     /// Lines the tray's bottom edge up with the straight part of the message box's top edge.
@@ -75,7 +77,7 @@ struct StatusTray: View {
         }
 
         if let command = viewModel.liveCommand {
-            LiveCommandRow(command: command, stop: viewModel.cancel)
+            LiveCommandRow(command: command, live: live, stop: viewModel.cancel)
         }
 
         // The agent's task list is in the conversation, above what it's doing now.
@@ -296,7 +298,12 @@ private struct QueuedPromptRow: View {
 /// A running command and the latest part of its output.
 private struct LiveCommandRow: View {
     let command: ChatSessionViewModel.LiveCommand
+    let live: LiveTurn
     let stop: () -> Void
+
+    private var output: String {
+        live.commandOutput
+    }
 
     private static let bottomID = "live-command-bottom"
 
@@ -316,11 +323,11 @@ private struct LiveCommandRow: View {
                     .buttonStyle(.mayuSecondary)
             }
 
-            if !command.output.isEmpty {
+            if !output.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(command.output)
+                            Text(output)
                                 .font(.mayuCodeSmall)
                                 .lineSpacing(3)
                                 .foregroundStyle(Color.mayuSecondary)
@@ -336,7 +343,7 @@ private struct LiveCommandRow: View {
                     .frame(height: 120)
                     .background { Color.mayuCode }
                     .onAppear { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
-                    .onChange(of: command.output) {
+                    .onChange(of: output) {
                         proxy.scrollTo(Self.bottomID, anchor: .bottom)
                     }
                 }

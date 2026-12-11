@@ -241,9 +241,7 @@ nonisolated enum TranscriptBuilder {
             case .assistant:
                 let calls = message.toolCalls ?? []
                 // Thinking isn't shown, so a reply with nothing else counts as empty.
-                let isEmpty = ReasoningText.split(message.content).answer
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .isEmpty
+                let isEmpty = !ReasoningText.hasAnswer(message.content)
                 let isBeingWritten = isGenerating && message.id == messages.last?.id
                 let followsSteps: Bool
 
