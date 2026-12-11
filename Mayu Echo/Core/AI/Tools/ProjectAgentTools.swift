@@ -768,7 +768,9 @@ nonisolated enum ProjectAgentTools {
             }
 
             if LargeFileReading.hasLongLines(text) {
+                // Only for smaller files: reading one into objects takes several times its size.
                 if (relativePath as NSString).pathExtension.lowercased() == "json",
+                   data.count <= 8_000_000,
                    let outline = LargeFileReading.jsonOutline(data, path: relativePath, characterLimit: maxToolResultCharacters) {
                     return outline
                 }
@@ -781,8 +783,10 @@ nonisolated enum ProjectAgentTools {
                 ) + "\n(This file has very long lines, so it's shown by character position.)"
             }
 
-            let lines = text.components(separatedBy: "\n")
-            let totalLines = lines.count
+            // Counted and cut as bytes, and only as far as the page: splitting a big log into
+            // a string a line, for every page read, took several times the file's size.
+            let newline = UInt8(ascii: "\n")
+            let totalLines = text.utf8.reduce(1) { $1 == newline ? $0 + 1 : $0 }
 
             guard requestedOffset <= totalLines else {
                 return "Error: '\(relativePath)' has only \(totalLines) lines, but offset \(requestedOffset) was requested."
@@ -791,13 +795,14 @@ nonisolated enum ProjectAgentTools {
             let startIndex = requestedOffset - 1
             // Clamped before adding, so a huge requested limit can't overflow.
             let endIndex = startIndex + min(requestedLimit, totalLines - startIndex)
+            let lines = text.utf8.split(separator: newline, maxSplits: endIndex, omittingEmptySubsequences: false)
             // Number the lines so the model can reason about and cite exact locations. Whole
             // lines only, up to the size limit, so "read on from here" never skips any.
             var shown: [String] = []
             var characters = 0
 
             for index in startIndex..<endIndex {
-                let numbered = "\(index + 1)\t\(lines[index])"
+                let numbered = "\(index + 1)\t\(String(decoding: lines[index], as: UTF8.self))"
 
                 // The first line is always shown, so reading on can't get stuck.
                 if !shown.isEmpty, characters + numbered.count + 1 > lineBudget {
@@ -1039,7 +1044,14 @@ nonisolated enum ProjectAgentTools {
                 let displayPath = relativeDisplayPath(fullPath, projectRoot: projectRoot)
                 var fileHadMatch = false
 
+                // Where each line starts in the file, in characters, as read_file's char_offset
+                // counts. A CR LF is one character there, but two in a split-off line.
+                var nextLineStart = 0
+
                 for (index, line) in contents.components(separatedBy: "\n").enumerated() {
+                    let lineStart = nextLineStart
+                    nextLineStart += line.count + (line.last == "\r" ? 0 : 1)
+
                     let matched: Bool
                     if let regex {
                         let range = NSRange(line.startIndex..<line.endIndex, in: line)
@@ -1062,7 +1074,7 @@ nonisolated enum ProjectAgentTools {
                         )
 
                         for snippet in snippets {
-                            resultLines.append("\(displayPath):\(index + 1) (char_offset \(snippet.column)): \(snippet.snippet)")
+                            resultLines.append("\(displayPath):\(index + 1) (char_offset \(lineStart + snippet.column)): \(snippet.snippet)")
                         }
 
                         matchCount += snippets.count
@@ -1152,7 +1164,8 @@ nonisolated enum ProjectAgentTools {
                        !ProjectFileAccess.isSymbolicLink(atPath: fullPath) {
                         stack.append(fullPath)
                     }
-                } else {
+                } else if !ProjectFileAccess.isSymbolicLink(atPath: fullPath) {
+                    // A linked file can be anywhere, and reading it would be refused anyway.
                     results.append(fullPath)
                 }
             }
@@ -1183,7 +1196,7 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(relativePath)' is outside the project or invalid.")
         }
 
-        guard !isInsideGitFolder(resolvedPath) else {
+        guard !isInsideGitFolder(resolvedPath, context: context) else {
             return .text(gitFolderError)
         }
 
@@ -1250,7 +1263,7 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(to)' is outside the project or invalid.")
         }
 
-        guard !isInsideGitFolder(destination) else {
+        guard !isInsideGitFolder(destination, context: context) else {
             return .text(gitFolderError)
         }
 
@@ -1306,7 +1319,7 @@ nonisolated enum ProjectAgentTools {
             return .failure(EditConflict(message: "Error: '\(relativePath)' is outside the project or invalid."))
         }
 
-        guard !isInsideGitFolder(path) else {
+        guard !isInsideGitFolder(path, context: context) else {
             return .failure(EditConflict(message: gitFolderError))
         }
 
@@ -1340,8 +1353,17 @@ nonisolated enum ProjectAgentTools {
 
     /// Git's own folder holds settings and hooks that run programs, so an edit there could
     /// run a command without asking.
-    private static func isInsideGitFolder(_ path: String) -> Bool {
-        (path as NSString).pathComponents.contains { $0.caseInsensitiveCompare(".git") == .orderedSame }
+    ///
+    /// Its real location is checked too: a link in the project such as `hooks -> .git/hooks`
+    /// would otherwise lead an edit into it.
+    private static func isInsideGitFolder(_ path: String, context: ProjectAgentContext) -> Bool {
+        func isInGit(_ path: String) -> Bool {
+            (path as NSString).pathComponents.contains { $0.caseInsensitiveCompare(".git") == .orderedSame }
+        }
+
+        return isInGit(path) || withSecurityScope(context: context) {
+            isInGit(realPath(of: URL(fileURLWithPath: path)))
+        }
     }
 
     /// Whether every line of the text ends the Windows way (CR LF).
@@ -1390,7 +1412,7 @@ nonisolated enum ProjectAgentTools {
             return .text("Error: '\(relativePath)' is outside the project or invalid.")
         }
 
-        guard !isInsideGitFolder(resolvedPath) else {
+        guard !isInsideGitFolder(resolvedPath, context: context) else {
             return .text(gitFolderError)
         }
 

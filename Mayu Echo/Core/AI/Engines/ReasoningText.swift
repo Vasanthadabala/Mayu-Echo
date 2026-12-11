@@ -37,6 +37,23 @@ nonisolated enum ReasoningText {
         return Parts(reasoning: nil, answer: text)
     }
 
+    /// Whether the text has an answer with words in it, not only thinking or blank space.
+    /// The same as checking `split(text).answer` once it's trimmed, without copying the reply:
+    /// the transcript asks this of every reply each time a streaming one grows.
+    static func hasAnswer(_ text: String) -> Bool {
+        let trimmed = text.drop(while: \.isWhitespace)
+
+        for (open, close) in tags where trimmed.hasPrefix(open) {
+            guard let closeRange = trimmed.dropFirst(open.count).range(of: close) else {
+                return false
+            }
+
+            return trimmed[closeRange.upperBound...].contains { !$0.isWhitespace }
+        }
+
+        return !trimmed.isEmpty
+    }
+
     /// The thinking tag a prompt ends with, if any. Some chat templates (Qwen3.5 and later)
     /// open the thinking block in the prompt, so the model's reply starts inside it and only
     /// closes it.

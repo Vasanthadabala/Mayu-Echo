@@ -174,7 +174,22 @@ final class ChatSessionViewModel: ObservableObject {
         didSet { updateKeepAwake() }
     }
     /// The in-progress edit_file content, updated live as it streams in.
-    @Published private(set) var liveEditPreview: LiveEditPreview?
+    /// What changes as fast as the model writes: the reply, an edit's content, a command's
+    /// output. Views that show these read them from here, so each token doesn't redraw the
+    /// whole chat screen.
+    let live = LiveTurn()
+    /// The edit being written, shown before its proposal card appears.
+    private(set) var liveEditPreview: LiveEditPreview? {
+        get { live.editPreview }
+        set {
+            if newValue?.id != live.editPreview?.id {
+                live.editPreview = newValue
+            }
+        }
+    }
+    /// Whether the reply streaming into `live` has words yet. The chat's copy of it catches up
+    /// once it has, because the conversation shows a reply with words differently.
+    private var liveReplyHasAnswer = false
     @Published private(set) var liveCommand: LiveCommand?
     /// The agent's current task list.
     @Published private(set) var todos: [AgentTodo] = []
@@ -190,6 +205,9 @@ final class ChatSessionViewModel: ObservableObject {
     @Published private(set) var subAgents: [SubAgentStatus] = []
     /// Characters streamed in this turn, for `turnProgress`.
     private var turnOutputCharacters = 0
+    /// When `turnProgress` last changed its count. It changes at most once a second, as the
+    /// label showing it does: each change redraws the chat screen.
+    private var turnProgressUpdatedAt = Date.distantPast
     /// Why the last turn failed. Kept out of the transcript so the model never reads an error
     /// as something it said.
     @Published private(set) var turnError: String? {
@@ -477,7 +495,7 @@ final class ChatSessionViewModel: ObservableObject {
             return true
         }
 
-        return !WorkingRow.hasAnswer(reply)
+        return !WorkingRow.hasAnswer(live.current(reply))
     }
 
     /// Cuts the reply being written short, so the step starts again with the messages sent for
@@ -839,9 +857,10 @@ final class ChatSessionViewModel: ObservableObject {
         workingDirectoryPath: String?,
         bookmarkData: Data?
     ) async -> TerminalCommandResult {
-        let live = LiveCommand(command: command)
+        let running = LiveCommand(command: command)
         let tail = OutputTail()
-        liveCommand = live
+        live.commandOutput = ""
+        liveCommand = running
 
         // Update the view at a steady pace, however quickly the command prints.
         let refresher = Task { [weak self] in
@@ -849,12 +868,13 @@ final class ChatSessionViewModel: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(150))
                 let output = tail.text
 
-                guard !Task.isCancelled, let self, self.liveCommand?.id == live.id else {
+                guard !Task.isCancelled, let self, self.liveCommand?.id == running.id else {
                     return
                 }
 
-                if self.liveCommand?.output != output {
-                    self.liveCommand?.output = output
+                // Only the views showing the output follow it.
+                if self.live.commandOutput != output {
+                    self.live.commandOutput = output
                 }
             }
         }
@@ -862,8 +882,9 @@ final class ChatSessionViewModel: ObservableObject {
         defer {
             refresher.cancel()
 
-            if liveCommand?.id == live.id {
+            if liveCommand?.id == running.id {
                 liveCommand = nil
+                live.commandOutput = ""
             }
         }
 
@@ -1040,6 +1061,7 @@ final class ChatSessionViewModel: ObservableObject {
         isGenerating = true
         turnError = nil
         turnOutputCharacters = 0
+        turnProgressUpdatedAt = .distantPast
         turnProgress = TurnProgress(startedAt: Date())
         return turnID
     }
@@ -1072,6 +1094,14 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         turnOutputCharacters += characters
+
+        let now = Date()
+
+        guard now.timeIntervalSince(turnProgressUpdatedAt) >= 1 else {
+            return
+        }
+
+        turnProgressUpdatedAt = now
         // About four characters a token, the same estimate used for the context window.
         turnProgress?.outputTokens = max(1, turnOutputCharacters / 4)
     }
@@ -1519,6 +1549,12 @@ final class ChatSessionViewModel: ObservableObject {
             isReplyInterrupted = false
 
             if !Task.isCancelled {
+                // The reply may have finished asking for tools just before Send now. Those
+                // calls are kept: the queued message goes with the next step.
+                if case .success(let reply) = result, !reply.calls.isEmpty {
+                    return reply
+                }
+
                 return nil
             }
         }
@@ -1579,7 +1615,8 @@ final class ChatSessionViewModel: ObservableObject {
             do {
                 let reply = try await streamReply(for: attempt, into: assistantID, tokenBudget: tokenBudget)
 
-                if retries > 0 || notice?.hasPrefix("Back online") == true, Self.isRetryNotice(notice) {
+                // Also one left by an earlier attempt that Send now cut short.
+                if Self.isRetryNotice(notice) {
                     notice = nil
                 }
 
@@ -1701,6 +1738,11 @@ final class ChatSessionViewModel: ObservableObject {
             currentTurnStart: turn.turnStart
         )
 
+        // The text streams into `live`, and into the chat once the reply has words and when it
+        // ends, however it ends.
+        beginLiveReply(assistantID)
+        defer { endLiveReply(assistantID) }
+
         let startDate = Date()
         var firstOutputDate: Date?
         var lastUpdate = Date.distantPast
@@ -1717,14 +1759,7 @@ final class ChatSessionViewModel: ObservableObject {
                 return
             }
 
-            updateMessage(assistantID) { message in
-                message.content += pendingText
-
-                if !pendingReasoning.isEmpty {
-                    message.reasoning = (message.reasoning ?? "") + pendingReasoning
-                }
-            }
-
+            appendToLiveReply(assistantID, text: pendingText, reasoning: pendingReasoning)
             countOutput(pendingText.count + pendingReasoning.count)
             pendingText = ""
             pendingReasoning = ""
@@ -3210,6 +3245,8 @@ final class ChatSessionViewModel: ObservableObject {
     /// Stops everything: generation, running commands, and actions waiting for approval.
     /// Queued messages are kept but not sent.
     func cancel() {
+        // What has streamed so far stays in the chat.
+        endLiveReply()
         currentTurnID = nil
         streamTask?.cancel()
         streamTask = nil
@@ -3218,6 +3255,11 @@ final class ChatSessionViewModel: ObservableObject {
         approvalTasks = []
         pausedTurn = nil
         pendingProposals = []
+        live.commandOutput = ""
+        // What was approved or answered for those goes with them. A part-accepted edit holds
+        // a whole file.
+        partialEdits = [:]
+        answers = [:]
         liveEditPreview = nil
         liveCommand = nil
         isCompacting = false
@@ -3392,6 +3434,69 @@ final class ChatSessionViewModel: ObservableObject {
         currentAssistantMessageID = placeholder.id
     }
 
+    // MARK: - The reply being written
+
+    /// Starts streaming a reply into `live`, from what its message has already.
+    private func beginLiveReply(_ id: LLMMessage.ID) {
+        // One that's still there, from a reply that was replaced, keeps its text first.
+        if let reply = live.reply, reply.messageID != id {
+            endLiveReply(reply.messageID)
+        }
+
+        let message = messages.first { $0.id == id }
+        live.reply = LiveTurn.Reply(messageID: id, content: message?.content ?? "", reasoning: message?.reasoning)
+        liveReplyHasAnswer = message.map { ReasoningText.hasAnswer($0.content) } ?? false
+    }
+
+    private func appendToLiveReply(_ id: LLMMessage.ID, text: String, reasoning: String) {
+        guard var reply = live.reply, reply.messageID == id else {
+            return
+        }
+
+        // Changed in a copy, then set once: one change for the views to follow.
+        live.reply = nil
+        reply.content += text
+
+        if !reasoning.isEmpty {
+            reply.reasoning = (reply.reasoning ?? "") + reasoning
+        }
+
+        live.reply = reply
+
+        // The conversation lays a reply out differently once it has words, and the working
+        // row and Tasks say "Writing the reply". The chat's copy catches up then, once.
+        if !liveReplyHasAnswer, let content = live.reply?.content, ReasoningText.hasAnswer(content) {
+            liveReplyHasAnswer = true
+            syncLiveReply()
+        }
+    }
+
+    /// Copies what has streamed into the chat's own copy of the message, and its storage.
+    private func syncLiveReply() {
+        guard let reply = live.reply,
+              let message = messages.first(where: { $0.id == reply.messageID }),
+              message.content != reply.content || message.reasoning != reply.reasoning else {
+            return
+        }
+
+        updateMessage(reply.messageID) { message in
+            message.content = reply.content
+            message.reasoning = reply.reasoning
+        }
+    }
+
+    /// Stops streaming into `live`, leaving the reply's text in the chat. With an ID, only if
+    /// it's that reply.
+    private func endLiveReply(_ id: LLMMessage.ID? = nil) {
+        guard let reply = live.reply, id == nil || reply.messageID == id else {
+            return
+        }
+
+        syncLiveReply()
+        live.reply = nil
+        liveReplyHasAnswer = false
+    }
+
     /// Changes a message both on screen and in storage.
     private func updateMessage(_ id: LLMMessage.ID, _ change: (inout LLMMessage) -> Void) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else {
@@ -3454,6 +3559,9 @@ final class ChatSessionViewModel: ObservableObject {
         guard let messageID = currentAssistantMessageID else {
             return
         }
+
+        // Judged by all that has streamed into it, not the chat's copy, which may lag.
+        endLiveReply(messageID)
 
         currentAssistantMessageID = nil
 

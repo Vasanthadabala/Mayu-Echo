@@ -76,7 +76,14 @@ private struct AttachmentChip: View {
 
         guard let source = CGImageSourceCreateWithData(attachment.data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return NSImage(data: attachment.data)
+            // Kept too, since the message box redraws on every keystroke.
+            let image = NSImage(data: attachment.data)
+
+            if let image {
+                thumbnails.setObject(image, forKey: key)
+            }
+
+            return image
         }
 
         let thumbnail = NSImage(cgImage: image, size: .zero)

@@ -242,8 +242,29 @@ enum MarkdownText {
         }
     }
 
+    /// Styled text by font, colour, and Markdown. While a reply streams, every paragraph of it
+    /// is read again on each token. Most haven't changed, and parsing their Markdown again
+    /// took most of the time.
+    private static let inlineCache: NSCache<NSString, NSAttributedString> = {
+        let cache = NSCache<NSString, NSAttributedString>()
+        cache.totalCostLimit = 4_000_000
+        return cache
+    }()
+
     /// Bold, italic, `code`, strikethrough, and links, in the given font.
     static func inline(_ text: String, font: NSFont, color: NSColor) -> NSAttributedString {
+        let key = "\(font.fontName)\u{1}\(font.pointSize)\u{1}\(color.description)\u{1}\(text)" as NSString
+
+        if let styled = inlineCache.object(forKey: key) {
+            return styled
+        }
+
+        let styled = parseInline(text, font: font, color: color)
+        inlineCache.setObject(styled, forKey: key, cost: text.utf16.count)
+        return styled
+    }
+
+    private static func parseInline(_ text: String, font: NSFont, color: NSColor) -> NSAttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
@@ -287,6 +308,6 @@ enum MarkdownText {
             result.append(NSAttributedString(string: piece, attributes: attributes))
         }
 
-        return result
+        return result.copy() as? NSAttributedString ?? result
     }
 }

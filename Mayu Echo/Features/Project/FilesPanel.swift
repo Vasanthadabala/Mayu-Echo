@@ -172,7 +172,7 @@ struct FilesPanel: View {
                             FileRow(
                                 node: ProjectFileNode(id: path, name: match.name, path: path, isDirectory: false),
                                 detail: (match.path as NSString).deletingLastPathComponent,
-                                isEdited: drafts.drafts[path] != nil,
+                                isEdited: drafts.editedPaths.contains(path),
                                 isSelected: path == selectedPath,
                                 select: { selectedPath = path }
                             )
@@ -188,7 +188,7 @@ struct FilesPanel: View {
                         directoryPath: projectPath,
                         depth: 0,
                         childrenByPath: childrenByPath,
-                        editedPaths: Set(drafts.drafts.keys),
+                        editedPaths: drafts.editedPaths,
                         expandedPaths: $expandedPaths,
                         selectedPath: $selectedPath
                     )

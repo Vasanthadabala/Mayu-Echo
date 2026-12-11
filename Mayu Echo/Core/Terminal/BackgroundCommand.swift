@@ -11,6 +11,11 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
 
     private let lock = NSLock()
     private var buffer = ""
+    /// `buffer.count`, kept as output arrives. Counting the buffer each time walked all of
+    /// it for every chunk a busy server printed.
+    private var bufferCount = 0
+    /// A character split between two reads waits here for its other half.
+    private var decoder = UTF8ChunkDecoder()
     /// Characters dropped from the start of the buffer to keep it small.
     private var dropped = 0
     /// How much of the output the agent has already read.
@@ -88,7 +93,7 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
                 return
             }
 
-            self?.append(String(decoding: data, as: UTF8.self))
+            self?.receive(data)
         }
 
         process.terminationHandler = { [weak self] process in
@@ -139,7 +144,7 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
     /// doing.
     func read(onlyNew: Bool, limit: Int) -> String {
         lock.withLock {
-            let total = dropped + buffer.count
+            let total = dropped + bufferCount
             let from = onlyNew ? max(readUpTo, dropped) : dropped
             let available = String(buffer.suffix(total - from))
             readUpTo = total
@@ -166,14 +171,19 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         return "\(id) is still running (\(duration))."
     }
 
-    private func append(_ text: String) {
+    private func receive(_ data: Data) {
         lock.withLock {
+            let text = decoder.decode(data)
             buffer += text
+            bufferCount += text.count
 
-            if buffer.count > Self.bufferLimit {
-                let extra = buffer.count - Self.bufferLimit
-                buffer.removeFirst(extra)
+            // Trimmed in batches, so the front of the buffer isn't moved for every chunk.
+            if bufferCount > Self.bufferLimit + Self.bufferLimit / 4 {
+                let extra = bufferCount - Self.bufferLimit
+                buffer.removeFirst(min(extra, buffer.count))
                 dropped += extra
+                // Exact again: characters can join across chunks, like "\r" and "\n".
+                bufferCount = buffer.count
             }
         }
 

@@ -200,6 +200,7 @@ nonisolated enum ProjectRulesLoader {
     }
 
     private static func readText(at url: URL) -> String? {
-        FileManager.default.contents(atPath: url.path).flatMap { String(data: $0, encoding: .utf8) }
+        // Bounded: only the start of a rules file is used, and it's read on every turn.
+        ProjectFileAccess.boundedData(atPath: url.path, maxBytes: 1_000_000).flatMap { String(data: $0, encoding: .utf8) }
     }
 }

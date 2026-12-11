@@ -40,7 +40,9 @@ nonisolated enum AttachmentLoader {
 
         // SVG is an image type, but it's really text, and models can't view it as an image.
         if let type, type.conforms(to: .image), !type.conforms(to: .svg) {
-            guard let data = try? Data(contentsOf: url),
+            // Mapped rather than read: only a small copy is kept, and a huge photo or TIFF
+            // needn't be loaded whole to make it.
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   let attachment = image(from: data, name: name) else {
                 throw LoadError.unreadable(name)
             }

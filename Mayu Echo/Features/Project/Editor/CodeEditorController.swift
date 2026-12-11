@@ -29,16 +29,26 @@ final class EditorDrafts: ObservableObject {
         var bookmarkData: Data?
     }
 
-    @Published private(set) var drafts: [String: Draft] = [:]
+    /// The files with unsaved changes. Only this is published: the drafts themselves change
+    /// as the user types, and publishing them redrew the whole Files panel on each keystroke.
+    @Published private(set) var editedPaths: Set<String> = []
+
+    private(set) var drafts: [String: Draft] = [:] {
+        didSet {
+            let paths = Set(drafts.keys)
+
+            if paths != editedPaths {
+                editedPaths = paths
+            }
+        }
+    }
 
     func draft(for path: String) -> Draft? {
         drafts[path]
     }
 
     func set(_ draft: Draft?, for path: String) {
-        if drafts[path] != draft {
-            drafts[path] = draft
-        }
+        drafts[path] = draft
     }
 
     /// Saves every draft. Returns the paths that couldn't be saved.
@@ -143,6 +153,8 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     /// Changes to the text that the user didn't make, like showing a suggestion.
     private var isAdjusting = false
     private var editVersion = 0
+    /// Counts saves and reverts, so a look at the disk that started before one is dropped.
+    private var savedVersion = 0
     private var highlightWork: DispatchWorkItem?
 
     nonisolated static let maximumBytes = 2_000_000
@@ -250,6 +262,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
 
         savedText = loaded.text
+        savedVersion += 1
         savedModificationDate = loaded.modified
         lineEnding = loaded.text.contains("\r\n") ? "\r\n" : "\n"
         indentUnit = CodeAssist.indentUnit(in: loaded.text)
@@ -321,6 +334,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
 
         savedText = text
+        savedVersion += 1
         savedModificationDate = Self.modificationDate(of: path, bookmarkData: bookmarkData)
         changedOnDisk = false
         updateDirty()
@@ -341,6 +355,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
 
         replaceText(with: disk.text, keepingPosition: true)
         savedText = disk.text
+        savedVersion += 1
         savedModificationDate = disk.modified
         changedOnDisk = false
         EditorDrafts.shared.set(nil, for: path)
@@ -355,11 +370,13 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
 
         let bookmark = bookmarkData
+        // Saving while this reads makes what it read older than what's saved.
+        let version = savedVersion
         let modified = await Task.detached(priority: .utility) {
             Self.modificationDate(of: path, bookmarkData: bookmark)
         }.value
 
-        guard self.path == path, modified != savedModificationDate else {
+        guard self.path == path, savedVersion == version, modified != savedModificationDate else {
             return
         }
 
@@ -367,7 +384,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
             Self.read(path: path, bookmarkData: bookmark)
         }.value
 
-        guard self.path == path, let disk else {
+        guard self.path == path, savedVersion == version, let disk else {
             return
         }
 
@@ -397,11 +414,11 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
             return
         }
 
-        let text = text
-        EditorDrafts.shared.set(
-            text == savedText ? nil : EditorDrafts.Draft(text: text, base: savedText, bookmarkData: bookmarkData),
-            for: path
-        )
+        if isSaved {
+            EditorDrafts.shared.set(nil, for: path)
+        } else {
+            EditorDrafts.shared.set(EditorDrafts.Draft(text: text, base: savedText, bookmarkData: bookmarkData), for: path)
+        }
     }
 
     private func resetEditing() {
@@ -449,8 +466,24 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
     }
 
+    /// The text view's own text, without copying it.
+    private var shownText: NSString {
+        textView.textStorage?.mutableString ?? (textView.string as NSString)
+    }
+
+    /// Whether the text is what was saved. Runs on every keystroke, so with no suggestion or
+    /// review showing it compares in place rather than copying the file.
+    private var isSaved: Bool {
+        guard suggestion == nil, review == nil else {
+            return text == savedText
+        }
+
+        let shown = shownText
+        return shown.length == (savedText as NSString).length && shown.isEqual(to: savedText)
+    }
+
     private func updateDirty() {
-        let isDirty = !isReadOnly && content != .unavailable && text != savedText
+        let isDirty = !isReadOnly && content != .unavailable && !isSaved
 
         if self.isDirty != isDirty {
             self.isDirty = isDirty
@@ -605,7 +638,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     }
 
     private func updateCursor() {
-        let text = textView.string as NSString
+        let text = shownText
         let location = min(textView.selectedRange().location, text.length)
         var line = 1
         var lineStart = 0
@@ -739,7 +772,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
 
         let request = CodeAssist.completionRequest(
-            text: textView.string,
+            text: shownText,
             location: selection.location,
             path: ProjectFileAccess.relativePath(path, projectRoot: projectPath)
         )

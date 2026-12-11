@@ -83,8 +83,6 @@ nonisolated enum DocumentTools {
         ]
     ]
 
-    static let textDescription = #"{"title": "<title>", "content": "<the document in Markdown>", "format": "pdf"} — makes a well-designed document (pdf, docx, html or md) for the user to open or save."#
-
     /// Offered like a tool from outside the project, so every engine and tool format carries it.
     static let spec: ExternalToolSpec = {
         let parameters = schema["parameters"] ?? [String: Any]()

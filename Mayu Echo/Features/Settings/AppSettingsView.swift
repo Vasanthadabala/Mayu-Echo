@@ -818,19 +818,55 @@ private struct ResponseSettings: View {
         range: ClosedRange<Double>
     ) -> some View {
         SettingsRow(title, detail: detail) {
-            HStack(spacing: 10) {
-                Slider(value: value, in: range) {
-                    Text(title)
-                }
-                .labelsHidden()
-                .frame(width: 180)
+            SettledSlider(title: title, value: value, range: range)
+        }
+    }
+}
 
-                Text(value.wrappedValue.formatted(.number.precision(.fractionLength(2))))
-                    .font(.system(size: 13))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.mayuSecondary)
-                    .frame(width: 36, alignment: .trailing)
+/// A slider that saves its value when the drag ends. Saving on every step of a drag wrote the
+/// settings and redrew every open chat dozens of times a second.
+private struct SettledSlider: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+
+    /// The value while it's being dragged.
+    @State private var dragged: Double?
+    @State private var isDragging = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Slider(
+                value: Binding(
+                    get: { dragged ?? value },
+                    set: { newValue in
+                        if isDragging {
+                            dragged = newValue
+                        } else {
+                            // Keyboard and VoiceOver changes have no drag to end.
+                            value = newValue
+                        }
+                    }
+                ),
+                in: range
+            ) {
+                Text(title)
+            } onEditingChanged: { editing in
+                isDragging = editing
+
+                if !editing, let dragged {
+                    value = dragged
+                    self.dragged = nil
+                }
             }
+            .labelsHidden()
+            .frame(width: 180)
+
+            Text((dragged ?? value).formatted(.number.precision(.fractionLength(2))))
+                .font(.system(size: 13))
+                .monospacedDigit()
+                .foregroundStyle(Color.mayuSecondary)
+                .frame(width: 36, alignment: .trailing)
         }
     }
 }

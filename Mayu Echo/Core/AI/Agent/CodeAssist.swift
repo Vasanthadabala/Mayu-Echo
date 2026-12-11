@@ -40,10 +40,20 @@ nonisolated enum CodeAssist {
 
     /// The request for a suggestion at `location` (in UTF-16 units, as `NSString` counts).
     static func completionRequest(text: String, location: Int, path: String) -> CompletionRequest {
-        let text = text as NSString
+        completionRequest(text: text as NSString, location: location, path: path)
+    }
+
+    /// Reads only the stretch around the cursor, not the whole file: it's asked for on every
+    /// keystroke, in files of up to 2 MB.
+    static func completionRequest(text: NSString, location: Int, path: String) -> CompletionRequest {
         let location = min(max(location, 0), text.length)
-        let prefix = text.substring(to: location)
-        let suffix = text.substring(from: location)
+        // Enough UTF-16 units for the limits in characters, which are trimmed to below.
+        let start = max(0, location - prefixLimit * 4)
+        let end = min(text.length, location + suffixLimit * 4)
+        let before = text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: location - start))
+        let after = text.rangeOfComposedCharacterSequences(for: NSRange(location: location, length: end - location))
+        let prefix = text.substring(with: NSRange(location: before.location, length: location - before.location))
+        let suffix = text.substring(with: NSRange(location: location, length: NSMaxRange(after) - location))
 
         return CompletionRequest(
             path: path,

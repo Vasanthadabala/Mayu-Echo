@@ -14,7 +14,8 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
 
     let projectPath: String
     private let bookmarkData: Data?
-    private var accessedFolder: URL?
+    /// Only used on the main actor, and in `deinit`.
+    nonisolated(unsafe) private var accessedFolder: URL?
     /// The shell's process, to hang up when the session goes away.
     nonisolated(unsafe) private(set) var shellProcessID: pid_t = 0
 
@@ -42,6 +43,8 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
 
     deinit {
         hangUp()
+        // Its delegate is weak, so `processTerminated` doesn't run for a session that's gone.
+        accessedFolder?.stopAccessingSecurityScopedResource()
     }
 
     /// Quitting the app ends what the terminal is running too, such as a dev server.

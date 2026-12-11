@@ -412,7 +412,7 @@ private struct BackgroundTaskRow: View {
                     }
                 }
             case .command:
-                CommandDetails(command: task.title, output: task.output ?? "", emptyText: "No output yet")
+                RunningCommandDetails(task: task)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -562,6 +562,20 @@ private struct ReportDetails: View {
 }
 
 /// The command and the end of what it printed.
+/// A running command's output. The agent's command follows it from `LiveTurn`, so its output
+/// arriving redraws only this, not the chat screen. Background commands bring their own.
+private struct RunningCommandDetails: View {
+    let task: ChatTasks.Running
+    @Environment(LiveTurn.self) private var live: LiveTurn?
+
+    var body: some View {
+        let isAgentCommand = !task.id.hasPrefix(ChatTasks.backgroundTaskPrefix)
+        let output = isAgentCommand ? live?.commandOutput ?? task.output : task.output
+
+        CommandDetails(command: task.title, output: output ?? "", emptyText: "No output yet")
+    }
+}
+
 private struct CommandDetails: View {
     let command: String
     let output: String

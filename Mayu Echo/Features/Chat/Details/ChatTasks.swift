@@ -226,7 +226,7 @@ nonisolated struct ChatTasks: Equatable, Sendable {
 
             if let call = last.toolCalls?.first(where: { !answered.contains($0.id) }) {
                 details.append(ToolCallSummary(call: call).activeTitle)
-            } else if !ReasoningText.split(last.content).answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if ReasoningText.hasAnswer(last.content) {
                 details.append("Writing the reply…")
             } else {
                 details.append("Thinking…")

@@ -189,7 +189,15 @@ actor MLXEngine: LLMEngine {
             // Don't load a model for a reply that's already been replaced or stopped.
             try Task.checkCancellation()
             try await load(model: model)
-            guard let loadedContainer else {
+
+            // Another model can be asked for while this one loads, and take its place before
+            // this reply resumes. Once more, so the reply never uses the wrong model.
+            if !isLoaded(model) {
+                try Task.checkCancellation()
+                try await load(model: model)
+            }
+
+            guard isLoaded(model), let loadedContainer else {
                 throw LLMEngineError.modelNotLoaded
             }
 

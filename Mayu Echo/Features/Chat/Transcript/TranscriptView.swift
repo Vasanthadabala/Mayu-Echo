@@ -103,7 +103,8 @@ struct TranscriptView: View {
                                 ConversationSummaryRow(text: message.content)
 
                             case .message(let message):
-                                AssistantMessageView(
+                                AssistantMessageRow(
+                                    live: viewModel.live,
                                     message: message,
                                     isStreaming: isGenerating && message.id == messages.last?.id,
                                     isLatest: isLast,
@@ -111,7 +112,6 @@ struct TranscriptView: View {
                                     canRegenerate: message.id == regenerableID,
                                     regenerate: { viewModel.regenerateResponse(for: message.id) }
                                 )
-                                .equatable()
 
                             case .activity(let group):
                                 ActivityGroupView(
@@ -127,6 +127,8 @@ struct TranscriptView: View {
                             case .terminal(let message):
                                 if viewModel.liveCommand == nil || !isLast {
                                     TerminalResultView(message: message)
+                                        // Its output is parsed in its body. Skipped while a reply streams.
+                                        .equatable()
                                 }
 
                             case .images(let message, let prompt):
@@ -372,6 +374,32 @@ struct TranscriptView: View {
             .prefix { $0.role != .user }
             .first { $0.role == .assistant && !$0.content.isEmpty }?
             .id
+    }
+}
+
+/// A reply in the conversation. The one being written shows the text that has streamed into it
+/// so far, from `LiveTurn`: only this row follows each token, not the whole chat screen.
+private struct AssistantMessageRow: View {
+    let live: LiveTurn
+    let message: LLMMessage
+    let isStreaming: Bool
+    let isLatest: Bool
+    let stats: GenerationStats?
+    let canRegenerate: Bool
+    let regenerate: () -> Void
+
+    var body: some View {
+        AssistantMessageView(
+            // Only the reply being written reads `live`, so only it redraws as text arrives.
+            message: isStreaming ? live.current(message) : message,
+            isStreaming: isStreaming,
+            isLatest: isLatest,
+            stats: stats,
+            canRegenerate: canRegenerate,
+            regenerate: regenerate
+        )
+        // Rows compare their data, so while a reply streams only its own row is redrawn.
+        .equatable()
     }
 }
 

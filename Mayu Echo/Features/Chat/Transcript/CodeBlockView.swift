@@ -300,7 +300,35 @@ struct HighlightedCode: View {
             .fixedSize()
     }
 
+    private final class Styled {
+        let text: AttributedString
+
+        init(_ text: AttributedString) {
+            self.text = text
+        }
+    }
+
+    /// Styled code by language and text. While a reply streams it's re-read on every token,
+    /// and each block that's already finished would be styled again each time.
+    private static let cache: NSCache<NSString, Styled> = {
+        let cache = NSCache<NSString, Styled>()
+        cache.totalCostLimit = 4_000_000
+        return cache
+    }()
+
     private static func attributed(_ code: String, language: String) -> AttributedString {
+        let key = "\(language)\u{1}\(code)" as NSString
+
+        if let styled = cache.object(forKey: key) {
+            return styled.text
+        }
+
+        let text = styled(code, language: language)
+        cache.setObject(Styled(text), forKey: key, cost: code.utf16.count)
+        return text
+    }
+
+    private static func styled(_ code: String, language: String) -> AttributedString {
         SyntaxHighlighter.tokens(in: code, language: language).reduce(into: AttributedString()) { result, token in
             var piece = AttributedString(token.text)
 

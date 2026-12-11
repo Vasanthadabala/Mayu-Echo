@@ -167,17 +167,22 @@ final class ProjectChangesViewModel: ObservableObject {
         refreshTask?.cancel()
         isLoading = true
 
+        let current = snapshot
+
         refreshTask = Task { [weak self] in
-            let nextSnapshot = await Task.detached(priority: .utility) {
-                ProjectGitChangeLoader.loadSnapshot(projectPath: projectPath, bookmarkData: bookmark)
-            }.value
+            // Compared there too: with a big diff, comparing every few seconds on the main
+            // thread made the app hitch.
+            let nextSnapshot = await BlockingWork.run(qos: .utility) { () -> ProjectChangesSnapshot? in
+                let next = ProjectGitChangeLoader.loadSnapshot(projectPath: projectPath, bookmarkData: bookmark)
+                return next == current ? nil : next
+            }
 
             guard !Task.isCancelled, let self else {
                 return
             }
 
             // Only publish real changes, so an idle panel doesn't redraw every few seconds.
-            if self.snapshot != nextSnapshot {
+            if let nextSnapshot {
                 self.snapshot = nextSnapshot
             }
 
@@ -349,9 +354,9 @@ final class ProjectChangesViewModel: ObservableObject {
         let bookmark = bookmarkData
 
         Task { [weak self] in
-            let failure = await Task.detached(priority: .userInitiated) {
+            let failure = await BlockingWork.run {
                 discard(projectPath, bookmark)
-            }.value
+            }
 
             guard let self, self.projectPath == projectPath else {
                 return
@@ -439,7 +444,8 @@ final class ProjectChangesViewModel: ObservableObject {
         in projectPath: String,
         bookmarkData: Data?
     ) async -> String? {
-        await Task.detached(priority: .userInitiated) {
+        // On a thread of its own: it can wait on hooks for minutes.
+        await BlockingWork.run { () -> String? in
             for command in commands {
                 // The user asked for these, and a commit's hooks (tests, linters) can take a
                 // while, so allow much longer than the usual git time limit.
@@ -451,7 +457,7 @@ final class ProjectChangesViewModel: ObservableObject {
             }
 
             return nil
-        }.value
+        }
     }
 }
 
