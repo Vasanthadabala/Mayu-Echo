@@ -65,6 +65,8 @@ enum LLMEngineError: LocalizedError, Sendable {
     case modelNotLoaded
     case modelNotDownloaded(String)
     case dependencyMissing(String)
+    /// An API connection has no key saved for it.
+    case missingAPIKey(String)
     case providerUnavailable(String)
     case unsupportedModel(String)
     /// A remote API request reached the server but it responded with an error — the
@@ -95,6 +97,8 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "\(model) is not downloaded yet."
         case .dependencyMissing(let dependency):
             return "\(dependency) is not linked yet."
+        case .missingAPIKey(let connection):
+            return "\(connection) has no API key. Add one in Models, with Edit… in the connection’s menu."
         case .providerUnavailable(let provider):
             return "\(provider) is not reachable. Make sure its local server is running."
         case .unsupportedModel(let model):

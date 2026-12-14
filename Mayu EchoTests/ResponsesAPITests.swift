@@ -450,7 +450,7 @@ struct ResponsesRecoveryTests {
             #expect(!didRecover && recovery.limits == ServerLimits())
         }
 
-        // Claude's API has nothing to switch to.
+        // Anthropic's API has nothing to switch to.
         var claude = recovery(makeRequest(.anthropicCompatible))
         _ = claude.recover(from: ResponsesErrors.toolsNeedResponses, statusCode: 400)
         #expect(claude.request.format == .anthropicCompatible && claude.limits.usesResponses == nil)

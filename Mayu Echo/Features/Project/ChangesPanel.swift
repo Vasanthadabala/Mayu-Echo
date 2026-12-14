@@ -157,6 +157,15 @@ struct ChangesPanel: View {
                     .font(.mayuLabel)
                     .lineLimit(2...8)
                     .padding(.vertical, 4)
+                    // Only while typing the message, so it never takes ⌘↩ from an approval.
+                    .onKeyPress(.return, phases: .down) { press in
+                        guard press.modifiers == .command, canCommit else {
+                            return .ignored
+                        }
+
+                        commit()
+                        return .handled
+                    }
 
                 if isWritingMessage {
                     InlineSpinner()
@@ -191,6 +200,7 @@ struct ChangesPanel: View {
                 Button(commitTitle, action: commit)
                     .buttonStyle(.mayuPrimary)
                     .disabled(!canCommit)
+                    .help("\(commitTitle) (⌘↩ in the message)")
             }
         }
         .padding(12)

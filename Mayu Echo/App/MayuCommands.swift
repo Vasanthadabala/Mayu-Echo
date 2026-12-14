@@ -21,6 +21,7 @@ enum WindowCommand {
     case toggleDetails
     case toggleTerminal
     case showSettings
+    case toggleSidebar
 }
 
 /// Sends menu commands to the window in front. Each window has its own, so ⌘N makes one chat
@@ -163,10 +164,28 @@ struct MayuCommands: Commands {
 
             Divider()
 
-            button("Back", .goBack)
-                .keyboardShortcut("[")
-            button("Forward", .goForward)
-                .keyboardShortcut("]")
+            button("Toggle Sidebar", .toggleSidebar)
+                .keyboardShortcut("s", modifiers: [.control, .command])
+
+            Divider()
+
+            // In the file editor, ⌘[ and ⌘] outdent and indent the selected lines instead.
+            Button("Back") {
+                if let editor = Self.focusedEditor {
+                    editor.outdentSelection()
+                } else {
+                    WindowCommandCenter.send(.goBack)
+                }
+            }
+            .keyboardShortcut("[")
+            Button("Forward") {
+                if let editor = Self.focusedEditor {
+                    editor.indentSelection()
+                } else {
+                    WindowCommandCenter.send(.goForward)
+                }
+            }
+            .keyboardShortcut("]")
 
             Divider()
         }

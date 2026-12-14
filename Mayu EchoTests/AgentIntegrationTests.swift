@@ -885,7 +885,7 @@ struct AgentTests {
     }
 
     /// A chat that nearly fills the context window is summarized before the next reply,
-    /// like Claude does, instead of losing its oldest messages.
+    /// instead of losing its oldest messages.
     @Test func fullChatsAreSummarizedBeforeTheNextReply() async throws {
         let session = try Session(script: [
             .text("First answer"),
@@ -954,8 +954,8 @@ struct AgentTests {
         #expect(session.lastReply == "Second.")
     }
 
-    /// A message sent while the agent works doesn't stop it, or wait for it to finish: as in
-    /// Claude Code, it joins the work at the agent's next step, and the agent reads it, told
+    /// A message sent while the agent works doesn't stop it, or wait for it to finish: it joins
+    /// the work at the agent's next step, and the agent reads it, told
     /// when it arrived, before carrying on.
     @Test func aMessageSentWhileWorkingJoinsTheNextStep() async throws {
         let session = try Session(["a.txt": "one"], script: [
@@ -1106,6 +1106,16 @@ struct AgentTests {
         let tool = try #require(second.last { $0["role"] as? String == "tool" })
         #expect((tool["content"] as? String)?.hasPrefix("Created") == true)
         #expect(ScriptedProvider.requests.first.map { Self.offers(DocumentTools.toolName, in: $0) } == true)
+    }
+
+    /// A report asked for in the chat comes back in the reply: the file tool isn't offered.
+    @Test func aReportStaysInTheChat() async throws {
+        let session = try Session(mode: .ask, script: [.text("Here's the report.")])
+        session.viewModel.send("Scan the whole codebase and give me a detailed report of memory leaks")
+        try await session.finish()
+
+        #expect(session.lastReply == "Here's the report.")
+        #expect(ScriptedProvider.requests.first.map { Self.offers(DocumentTools.toolName, in: $0) } == false)
     }
 
     private static func offers(_ tool: String, in request: [String: Any]) -> Bool {

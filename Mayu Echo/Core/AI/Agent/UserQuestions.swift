@@ -1,7 +1,7 @@
 import Foundation
 
-/// The agent asking the user something it can't work out itself, with choices to click, as
-/// Claude does. The turn waits for the answer.
+/// The agent asking the user something it can't work out itself, with choices to click. The
+/// turn waits for the answer.
 nonisolated enum UserQuestions {
     static let toolName = "ask_user"
 

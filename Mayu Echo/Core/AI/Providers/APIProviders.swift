@@ -48,12 +48,14 @@ nonisolated enum APIProviderKind: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// A model a provider offers, for picking one in a setup sheet.
-nonisolated struct APIModelOption: Identifiable, Hashable, Sendable {
+nonisolated struct APIModelOption: Identifiable, Hashable, Codable, Sendable {
     /// What requests name, such as "gpt-…", "gemini-…" or "google/gemini-…".
     let id: String
     let displayName: String
     var contextLength: Int?
     var maximumReply: Int?
+    /// Whether the server says it costs nothing. Nil when it doesn't say.
+    var isFree: Bool?
 }
 
 nonisolated enum APIModelLists {
@@ -180,6 +182,227 @@ nonisolated enum AnthropicModels {
                 contextLength: APIModelLists.tokens(model["max_input_tokens"]),
                 maximumReply: APIModelLists.tokens(model["max_tokens"])
             )
+        }
+    }
+}
+
+// MARK: - Any other server
+
+/// The models any other server lists at `<base URL>/models`, for the Other provider's sheet.
+/// OpenAI-compatible servers (OpenRouter-style services, vLLM, LM Studio, Ollama, LiteLLM…) and
+/// Anthropic-compatible ones both answer there.
+nonisolated enum ServerModels {
+    /// The request for a server's model list. Nil when the base URL isn't a web address.
+    static func request(for config: APIProviderConfig, apiKey: String) -> URLRequest? {
+        let base = config.normalizedBaseURL
+
+        guard let host = URL(string: base)?.host, !host.isEmpty,
+              let url = URL(string: "\(base)/models") else {
+            return nil
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if config.format == .anthropicCompatible {
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+            if !key.isEmpty {
+                request.setValue(key, forHTTPHeaderField: "x-api-key")
+            }
+        } else if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+
+        return request
+    }
+
+    static func fetch(config: APIProviderConfig, apiKey: String) async throws -> [APIModelOption] {
+        guard let request = request(for: config, apiKey: apiKey) else {
+            throw LLMEngineError.invalidEndpoint(config.baseURL)
+        }
+
+        return try parse(try await APIModelLists.send(request))
+    }
+
+    /// Reads `{"data": [{"id": …}]}`, the shape both formats use, or a bare list of models.
+    /// Embedding models are left out, since they can't chat.
+    static func parse(_ data: Data) throws -> [APIModelOption] {
+        let json = try JSONSerialization.jsonObject(with: data)
+        let entries = (json as? [String: Any])?["data"] as? [[String: Any]]
+            ?? (json as? [String: Any])?["models"] as? [[String: Any]]
+            ?? json as? [[String: Any]]
+            ?? []
+        var seen = Set<String>()
+
+        return entries.compactMap { entry -> APIModelOption? in
+            guard let id = (entry["id"] as? String)?.trimmingCharacters(in: .whitespaces),
+                  !id.isEmpty, !id.lowercased().contains("embed"), seen.insert(id).inserted else {
+                return nil
+            }
+
+            let name = (entry["display_name"] as? String ?? entry["name"] as? String)?
+                .trimmingCharacters(in: .whitespaces)
+            // Servers name the window differently: OpenRouter-style services, Mistral and
+            // Groq, LM Studio, vLLM, and Anthropic.
+            let window = ["context_length", "context_window", "max_context_length", "max_model_len", "max_input_tokens"]
+                .lazy
+                .compactMap { APIModelLists.tokens(entry[$0]) }
+                .first
+
+            return APIModelOption(
+                id: id,
+                displayName: name.flatMap { $0.isEmpty ? nil : $0 } ?? id,
+                contextLength: window,
+                isFree: isFree(id: id, entry: entry)
+            )
+        }
+        .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    /// Free by its ID (":free", "/free", "-free"), or by prices of zero, as OpenRouter-style
+    /// services list them. Nil when neither says.
+    static func isFree(id: String, entry: [String: Any]) -> Bool? {
+        let lowered = id.lowercased()
+
+        if lowered.hasSuffix(":free") || lowered.hasSuffix("/free") || lowered.hasSuffix("-free") {
+            return true
+        }
+
+        guard let pricing = entry["pricing"] as? [String: Any] else {
+            return nil
+        }
+
+        let prices = ["prompt", "completion", "input", "output"].compactMap { key -> Double? in
+            switch pricing[key] {
+            case let number as NSNumber: return number.doubleValue
+            case let text as String: return Double(text)
+            default: return nil
+            }
+        }
+
+        return prices.isEmpty ? nil : prices.allSatisfy { $0 == 0 }
+    }
+
+    /// The free models, when the server says which are free. Otherwise all of them, since
+    /// leaving out everything would be worse.
+    static func freeOnly(_ models: [APIModelOption]) -> [APIModelOption] {
+        let free = models.filter { $0.isFree == true }
+        return free.isEmpty ? models : free
+    }
+
+    /// Whether the list mixes free and paid models, so "free only" would change something.
+    static func hasFreeChoice(_ models: [APIModelOption]) -> Bool {
+        models.contains { $0.isFree == true } && models.contains { $0.isFree != true }
+    }
+}
+
+/// The model lists of connections that follow their server's list, as last fetched. Kept on
+/// disk so the model menu has them at launch, before the servers answer.
+nonisolated enum ServerModelCache {
+    private static let storageKey = "mayu.serverModelLists.v1"
+    /// How long a list is used before asking the server again.
+    static let maximumAge: TimeInterval = 15 * 60
+
+    struct Entry: Codable, Equatable {
+        var fetched: Date
+        var models: [APIModelOption]
+    }
+
+    static func entry(for configID: String) -> Entry? {
+        all()[configID]
+    }
+
+    static func models(for configID: String) -> [APIModelOption]? {
+        entry(for: configID)?.models
+    }
+
+    /// Saves a list. Tells the model menus when the models themselves changed.
+    static func store(_ models: [APIModelOption], for configID: String, at date: Date = .now) {
+        var entries = all()
+        let changed = entries[configID]?.models != models
+        entries[configID] = Entry(fetched: date, models: models)
+        save(entries)
+
+        if changed {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: APIProviderCatalog.didChange, object: nil)
+            }
+        }
+    }
+
+    static func remove(for configID: String) {
+        var entries = all()
+
+        if entries.removeValue(forKey: configID) != nil {
+            save(entries)
+        }
+    }
+
+    /// The connections whose lists are missing or older than `maximumAge`.
+    static func stale(in configs: [APIProviderConfig], now: Date = .now) -> [APIProviderConfig] {
+        let entries = all()
+
+        return configs.filter { config in
+            config.followsServerList == true
+                && entries[config.id].map { now.timeIntervalSince($0.fetched) >= maximumAge } ?? true
+        }
+    }
+
+    private static func all() -> [String: Entry] {
+        guard let data = AppEnvironment.defaults.data(forKey: storageKey),
+              let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+            return [:]
+        }
+
+        return entries
+    }
+
+    private static func save(_ entries: [String: Entry]) {
+        guard let data = try? JSONEncoder().encode(entries) else {
+            return
+        }
+
+        AppEnvironment.defaults.set(data, forKey: storageKey)
+    }
+}
+
+/// Fetches the lists in `ServerModelCache` again once they're old, one refresh at a time.
+actor ServerModelRefresher {
+    static let shared = ServerModelRefresher()
+
+    private var isRefreshing = false
+    /// When each connection last failed, so a server that's down isn't asked on every refresh.
+    private var failures: [String: Date] = [:]
+
+    func refreshIfStale() async {
+        guard !isRefreshing else {
+            return
+        }
+
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        let now = Date.now
+        let due = ServerModelCache.stale(in: APIProviderCatalog.all(), now: now).filter { config in
+            failures[config.id].map { now.timeIntervalSince($0) >= ServerModelCache.maximumAge } ?? true
+        }
+
+        for config in due {
+            let key = APIProviderCatalog.apiKey(for: config) ?? ""
+
+            do {
+                let models = try await ServerModels.fetch(config: config, apiKey: key)
+
+                // An empty answer is more likely a hiccup than a server with no models left.
+                if !models.isEmpty {
+                    ServerModelCache.store(models, for: config.id)
+                }
+
+                failures[config.id] = nil
+            } catch {
+                failures[config.id] = .now
+            }
         }
     }
 }

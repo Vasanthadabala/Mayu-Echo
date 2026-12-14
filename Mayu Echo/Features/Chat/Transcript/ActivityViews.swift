@@ -50,6 +50,8 @@ struct ActivityGroupView: View, Equatable {
     /// The agent's task list, for the group it's working in. It goes above the step that's
     /// running, so what's happening now stays at the bottom.
     var taskList: TaskListContent?
+    /// While helper agents are at work, how many haven't reported yet. Nil otherwise.
+    var workingHelpers: Int?
     let openReview: (LLMMessage) -> Void
     let undoEdit: (LLMMessage) -> Void
     @State private var isExpanded = false
@@ -118,7 +120,7 @@ struct ActivityGroupView: View, Equatable {
             }
 
             if let current = layout.current {
-                CurrentActivityRow(current: current)
+                CurrentActivityRow(current: current, workingHelpers: workingHelpers)
                     .padding(.leading, liveIndent)
             }
         }
@@ -130,6 +132,7 @@ struct ActivityGroupView: View, Equatable {
         ActivityRow(
             step: step,
             state: state(of: step),
+            workingHelpers: workingHelpers,
             openReview: openReview,
             undoEdit: undoEdit
         )
@@ -156,10 +159,15 @@ struct ActivityGroupView: View, Equatable {
 /// nothing appears or disappears in between.
 private struct CurrentActivityRow: View {
     let current: ActivityLayout.Current
+    var workingHelpers: Int?
 
     private var title: String {
         switch current {
         case .step(let step):
+            if let title = ToolCallSummary.workingHelpersTitle(call: step.call, working: workingHelpers) {
+                return title
+            }
+
             return ToolCallSummary(call: step.call).activeTitle
                 .trimmingCharacters(in: CharacterSet(charactersIn: "…"))
         case .thinking:
@@ -207,6 +215,7 @@ struct ActivityRow: View {
 
     let step: ActivityStep
     let state: State
+    var workingHelpers: Int?
     let openReview: (LLMMessage) -> Void
     let undoEdit: (LLMMessage) -> Void
     @SwiftUI.State private var isHovered = false
@@ -326,6 +335,10 @@ struct ActivityRow: View {
             // A picture names the model that drew it, which may not be the one first chosen.
             return ToolCallSummary.drawnTitle(call: step.call, result: step.result) ?? summary.title
         case .running:
+            if let title = ToolCallSummary.workingHelpersTitle(call: step.call, working: workingHelpers) {
+                return title
+            }
+
             return summary.activeTitle.trimmingCharacters(in: CharacterSet(charactersIn: "…"))
         case .queued, .finished:
             return summary.requestTitle
@@ -376,5 +389,6 @@ extension ActivityGroupView {
             && lhs.isActive == rhs.isActive
             && lhs.pendingApprovalIDs == rhs.pendingApprovalIDs
             && lhs.taskList == rhs.taskList
+            && lhs.workingHelpers == rhs.workingHelpers
     }
 }

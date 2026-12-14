@@ -1,7 +1,7 @@
 import Foundation
 
 /// The work in one chat, for the Background tasks section of its details: what's running now, and the
-/// commands and helper agents that have finished, like Claude's background tasks.
+/// commands and helper agents that have finished.
 nonisolated struct ChatTasks: Equatable, Sendable {
     struct Running: Identifiable, Equatable, Sendable {
         enum Kind: Equatable, Sendable {

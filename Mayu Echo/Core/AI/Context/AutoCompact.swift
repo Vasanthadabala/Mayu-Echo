@@ -1,7 +1,7 @@
 import Foundation
 
-/// When to summarize a chat on its own, like Claude and ChatGPT do once a conversation
-/// nearly fills the context window. Without it, the oldest messages are left out instead.
+/// When to summarize a chat on its own, once the conversation nearly fills the context
+/// window. Without it, the oldest messages are left out instead.
 nonisolated enum AutoCompact {
     /// Earlier messages are summarized once a request would fill this much of what it can
     /// hold. The rest leaves room for the summary to be written and the chat to go on.

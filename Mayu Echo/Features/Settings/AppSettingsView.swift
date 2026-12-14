@@ -60,7 +60,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .models: return ["engine", "default model", "load", "memory", "download", "storage", "folder", "mlx", "gguf"]
         case .responses: return ["intelligence", "effort", "reply length", "tokens", "temperature", "top p", "defaults", "pictures", "image quality"]
         case .agent: return ["editor", "tab", "completion", "suggest", "autocomplete", "build", "terminal", "commands", "approval", "allow", "run without asking", "auto", "web", "search", "internet", "browse", "helper agents", "subagents", "parallel"]
-        case .mcp: return ["mcp", "server", "connector", "integration", "tools", "github", "claude", "cursor", "import", "plugin"]
+        case .mcp: return ["mcp", "server", "connector", "integration", "tools", "github", "cursor", "import", "plugin"]
         case .context: return ["context window", "context size", "memory", "project", "overview", "git", "status", "space", "tokens", "long chats", "compact", "summarize", "auto-compact"]
         case .instructions: return ["rules", "agents.md", "mayurules", "commands", "personal"]
         case .shortcuts: return ["keyboard", "keys"]
@@ -132,7 +132,13 @@ struct SettingsOverlay: View {
         }
         .onAppear { isSearchFocused = true }
         .onKeyPress(.escape) {
-            close()
+            // The first Escape clears a search, as in a search field anywhere else.
+            if query.isEmpty {
+                close()
+            } else {
+                query = ""
+            }
+
             return .handled
         }
         .onChange(of: query) {
@@ -601,7 +607,7 @@ private struct PrivacySettings: View {
         }
 
         // An "API" connection can still be a server on this Mac, like Ollama.
-        let config = APIProviderCatalog.all().first { $0.llmModelID == appSettings.selectedModelID }
+        let config = APIProviderCatalog.all().first { config in appSettings.selectedModelID.map(config.offers) ?? false }
 
         guard let config else {
             return "An API provider"
@@ -1171,6 +1177,9 @@ private struct ShortcutSettings: View {
                 shortcut("New chat", "⌘N")
                 shortcut("New window", "⇧⌘N")
                 shortcut("Search", "⌘K")
+                shortcut("Find in the chat", "⌘F")
+                shortcut("Copy the last reply", "⇧⌘C")
+                shortcut("Show or hide the sidebar", "⌃⌘S")
                 shortcut("Switch to Chat", "⌘1")
                 shortcut("Switch to Code", "⌘2")
                 shortcut("Go back or forward", "⌘[ or ⌘]")
@@ -1182,13 +1191,18 @@ private struct ShortcutSettings: View {
                 shortcut("Show the terminal", "⌘J")
                 shortcut("Show chat details", "⌥⌘I")
                 shortcut("Stop the agent", "⌘.")
+                shortcut("Accept the first edit, command, or answer waiting", "⌘↩")
                 shortcut("Settings", "⌘,")
             }
 
             SettingsSection("In the message box") {
                 shortcut("Send, or queue if the agent is busy", "↩")
                 shortcut("New line", "⇧↩")
+                shortcut("Stop the reply, when the box is empty", "⎋")
+                shortcut("Earlier or later messages you sent, when the box is empty", "↑ or ↓")
                 shortcut("Switch mode", "⇧⇥")
+                shortcut("Choose a recent model, with the model menu open", "1–4")
+                shortcut("Choose a mode, with the mode menu open", "1–5")
                 shortcut("Use a command", "/")
                 shortcut("Mention a file, folder, or web page", "@")
                 shortcut("Mention certain lines", "@File.swift:10-20")
@@ -1199,6 +1213,7 @@ private struct ShortcutSettings: View {
                 shortcut("Save", "⌘S")
                 shortcut("Find in the file", "⌘F")
                 shortcut("Accept a suggestion", "⇥")
+                shortcut("Indent or outdent the selected lines", "⌘] or ⌘[")
                 shortcut("Edit the selected lines, or write code here", "⌘K")
                 shortcut("Keep an edit", "⌘↩")
                 shortcut("Reject an edit, or hide a suggestion", "⎋")

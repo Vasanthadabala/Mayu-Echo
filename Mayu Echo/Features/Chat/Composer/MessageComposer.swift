@@ -222,7 +222,10 @@ struct MessageComposer: View {
             help: "\(selectedModel.displayName), \(intelligence.rawValue) intelligence",
             accessibilityLabel: "Model: \(selectedModel.displayName), intelligence: \(intelligence.rawValue)"
         ) {
-            ModelMenuBuilder.make(
+            // A connection that follows its server's list picks up new models for next time.
+            Task { await ServerModelRefresher.shared.refreshIfStale() }
+
+            return ModelMenuBuilder.make(
                 selectedID: selectedModel.id,
                 quickModels: quickModels.filter { model in readyModels.contains { $0.id == model.id } },
                 readyModels: readyModels,
@@ -277,7 +280,7 @@ struct MessageComposer: View {
         .buttonStyle(MayuPressStyle(scale: 0.9))
         .disabled(!isSendEnabled)
         .animation(.mayuQuick, value: isSendEnabled)
-        .help(showsStop ? "Stop (⌘.)" : (isGenerating ? "Send when the agent finishes" : "Send"))
+        .help(showsStop ? "Stop (⎋ or ⌘.)" : (isGenerating ? "Send when the agent finishes (↩)" : "Send (↩)"))
         .accessibilityLabel(showsStop ? "Stop" : (isGenerating ? "Queue message" : "Send"))
     }
 
@@ -349,6 +352,12 @@ struct MessageComposer: View {
         let suggestions = currentSuggestions
 
         guard !suggestions.isEmpty else {
+            // Escape in an empty message box stops the reply.
+            if key == .escape, showsStop {
+                stopGeneration()
+                return true
+            }
+
             return recall(key)
         }
 

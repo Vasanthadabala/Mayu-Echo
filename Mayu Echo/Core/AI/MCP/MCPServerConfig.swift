@@ -148,12 +148,12 @@ nonisolated enum MCPServerStore {
         var errorDescription: String? {
             switch self {
             case .notJSON: return "That isn’t JSON. Paste the whole configuration, starting with {."
-            case .noServers: return "No servers were found. Expected an “mcpServers” object, as Claude and Cursor use."
+            case .noServers: return "No servers were found. Expected an “mcpServers” object."
             }
         }
     }
 
-    /// Reads servers from the configuration Claude, Claude Code, Cursor and others use:
+    /// Reads servers from the `mcpServers` configuration other apps use:
     /// `{"mcpServers": {"name": {"command": …, "args": […], "env": {…}}}}`, or
     /// `{"url": …, "headers": {…}}` for a server at an address.
     static func parseImport(_ text: String) throws -> [(server: MCPServerConfig, secrets: MCPServerSecrets)] {

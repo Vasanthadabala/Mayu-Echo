@@ -237,12 +237,20 @@ final class AIModelsViewModel: ObservableObject {
         }
 
         var model = LLMModel.customLlamaCppModel(name: fileName, localPath: url.path)
-        // Without this, the file can't be opened after the app is relaunched.
-        model.bookmarkData = try? url.bookmarkData(
-            options: .withSecurityScope,
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
+
+        // Without this, the file can't be opened after the app is relaunched, so it's not
+        // worth adding.
+        do {
+            model.bookmarkData = try url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            addModelError = "Mayu Echo can’t keep access to \(fileName) after it quits: \(error.localizedDescription)"
+            return false
+        }
+
         guard !models.contains(where: { $0.id == model.id }) else {
             addModelError = "This model is already in your library."
             return false

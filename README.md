@@ -180,7 +180,7 @@ menu):
   be applied ("Accept 2 of 3"). After an edit is applied, opening it from the chat shows the same
   parts, each with Undo, so one part can be taken back while the rest stays.
 - **Questions.** When a decision is yours, like which of two approaches to take, the agent asks
-  with a question card (`ask_user`), as Claude does: a button for each choice, the one it recommends
+  with a question card (`ask_user`): a button for each choice, the one it recommends
   first, and a field for your own answer. The turn waits for it; Skip lets the agent carry on with
   its best guess.
 - **Background commands.** Long-running commands, like a dev server or a watcher, can run in the
@@ -212,7 +212,7 @@ works, the Mac doesn't go to sleep, since sleep would drop the connection; it ca
 the agent waits for your approval.
 
 **Messages you send while it works** wait in a queue above the message box, numbered in the order
-they'll be sent. As in Claude Code, each one joins the work at the agent's next step, once the
+they'll be sent. Each one joins the work at the agent's next step, once the
 step it's on is done, and the agent reads it before carrying on. If the agent finishes first, it's
 the next message sent. But while the reply is still only thinking, with no words on screen yet, a
 message you send starts it again with your message included, since it's most likely a correction

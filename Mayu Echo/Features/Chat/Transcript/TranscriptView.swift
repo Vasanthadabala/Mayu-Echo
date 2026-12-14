@@ -10,6 +10,8 @@ struct TranscriptView: View {
     var showsFindBar = false
     let restore: (LLMMessage) -> Void
     let openReview: (LLMMessage) -> Void
+    /// Starts a new chat with the conversation up to a reply. Nil where there's no saved chat.
+    var branch: ((LLMMessage.ID) -> Void)?
 
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var isAtBottom = true
@@ -62,6 +64,8 @@ struct TranscriptView: View {
                 progress: Self.stepProgress(helpers: viewModel.subAgents)
             )
             : nil
+        // Helpers that haven't reported, while a `run_agents` call is running.
+        let workingHelpers = viewModel.subAgents.isEmpty ? nil : viewModel.subAgents.count { $0.report == nil }
         // Waiting for an approval or an answer isn't working.
         let isWaitingForUser = !viewModel.pendingProposals.isEmpty
         let showsWorkingRow = WorkingRow.isShown(after: items, isGenerating: isGenerating, isWaitingForUser: isWaitingForUser)
@@ -110,7 +114,8 @@ struct TranscriptView: View {
                                     isLatest: isLast,
                                     stats: viewModel.generationStats[message.id],
                                     canRegenerate: message.id == regenerableID,
-                                    regenerate: { viewModel.regenerateResponse(for: message.id) }
+                                    regenerate: { viewModel.regenerateResponse(for: message.id) },
+                                    branch: branch.map { branch in { branch(message.id) } }
                                 )
 
                             case .activity(let group):
@@ -119,6 +124,7 @@ struct TranscriptView: View {
                                     isActive: isLast && isGenerating,
                                     pendingApprovalIDs: pendingApprovalIDs,
                                     taskList: taskPlacement == .inGroup(group.id) ? taskList : nil,
+                                    workingHelpers: isLast && isGenerating ? workingHelpers : nil,
                                     openReview: openReview,
                                     undoEdit: { viewModel.undoEdit($0) }
                                 )
@@ -387,6 +393,7 @@ private struct AssistantMessageRow: View {
     let stats: GenerationStats?
     let canRegenerate: Bool
     let regenerate: () -> Void
+    let branch: (() -> Void)?
 
     var body: some View {
         AssistantMessageView(
@@ -396,7 +403,9 @@ private struct AssistantMessageRow: View {
             isLatest: isLatest,
             stats: stats,
             canRegenerate: canRegenerate,
-            regenerate: regenerate
+            regenerate: regenerate,
+            // Not while it's being written: the branch would get half a reply.
+            branch: isStreaming ? nil : branch
         )
         // Rows compare their data, so while a reply streams only its own row is redrawn.
         .equatable()

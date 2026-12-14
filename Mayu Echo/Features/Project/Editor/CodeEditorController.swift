@@ -595,10 +595,19 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         case #selector(NSResponder.insertTab(_:)):
             if suggestion != nil {
                 acceptSuggestion()
+            } else if selectionSpansLines {
+                // As in every code editor: Tab indents the selected lines instead of
+                // replacing them.
+                indentSelection()
             } else {
                 textView.insertText(indentUnit, replacementRange: textView.selectedRange())
             }
 
+            return true
+
+        case #selector(NSResponder.insertBacktab(_:)):
+            // Instead of moving focus to the view before the editor.
+            outdentSelection()
             return true
 
         case #selector(NSResponder.insertNewline(_:)):
@@ -620,6 +629,78 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         default:
             return false
         }
+    }
+
+    // MARK: - Indenting
+
+    private var selectionSpansLines: Bool {
+        let selection = textView.selectedRange()
+        return selection.length > 0
+            && (textView.string as NSString).substring(with: selection).contains(where: \.isNewline)
+    }
+
+    /// Adds one level of indentation to each selected line (⌘] or Tab).
+    func indentSelection() {
+        changeSelectedLines { line in
+            line.allSatisfy(\.isWhitespace) ? line : indentUnit + line
+        }
+    }
+
+    /// Takes one level of indentation off each selected line (⌘[ or ⇧Tab).
+    func outdentSelection() {
+        let width = max(indentUnit.count, 1)
+
+        changeSelectedLines { line in
+            if line.hasPrefix("\t") {
+                return String(line.dropFirst())
+            }
+
+            let spaces = line.prefix { $0 == " " }.count
+            return String(line.dropFirst(min(spaces, width)))
+        }
+    }
+
+    /// Rewrites every line the selection touches, as one step to undo, and selects them.
+    private func changeSelectedLines(_ change: (String) -> String) {
+        guard !isReadOnly, review == nil, inlineEdit == .idle else {
+            return
+        }
+
+        let text = textView.string as NSString
+        var selection = textView.selectedRange()
+
+        // A selection that ends at the start of a line doesn't include that line.
+        if selection.length > 0, NSMaxRange(selection) <= text.length,
+           text.lineRange(for: NSRange(location: NSMaxRange(selection), length: 0)).location == NSMaxRange(selection) {
+            selection.length -= 1
+        }
+
+        let lines = text.lineRange(for: selection)
+        let original = text.substring(with: lines)
+        var changed = ""
+
+        var location = lines.location
+
+        while location < NSMaxRange(lines) {
+            var contentsEnd = 0
+            var lineEnd = 0
+            text.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+            changed += change(text.substring(with: NSRange(location: location, length: contentsEnd - location)))
+            changed += text.substring(with: NSRange(location: contentsEnd, length: lineEnd - contentsEnd))
+
+            guard lineEnd > location else {
+                break
+            }
+
+            location = lineEnd
+        }
+
+        guard changed != original else {
+            return
+        }
+
+        textView.insertText(changed, replacementRange: lines)
+        textView.setSelectedRange(NSRange(location: lines.location, length: (changed as NSString).length))
     }
 
     /// A new line starts at the same indentation, one level more after an opening bracket.

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings › MCP servers: the servers whose tools the agent can use, as in Claude and Cursor.
+/// Settings › MCP servers: the servers whose tools the agent can use.
 struct MCPSettings: View {
     @State private var servers = MCPServerStore.all()
     @State private var editing: MCPServerDraft?
@@ -13,7 +13,7 @@ struct MCPSettings: View {
                 footer: "The agent can use these servers’ tools in every chat. Tools that change something ask first, unless the chat is in Auto or you chose Always Allow. Tools that only read run without asking. Keys and tokens are kept in your keychain."
             ) {
                 if servers.isEmpty {
-                    Text("No servers yet. Add one, or import the configuration you use in Claude or Cursor.")
+                    Text("No servers yet. Add one, or import a configuration you already use in another app.")
                         .font(.system(size: 13))
                         .foregroundStyle(Color.mayuSecondary)
                         .padding(.vertical, 12)
@@ -78,6 +78,7 @@ private struct MCPServerRow: View {
     @State private var status: MCPServerStatus = .connecting
     @State private var toolNames: [String] = []
     @State private var showsTools = false
+    @State private var isConfirmingRemove = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -103,7 +104,9 @@ private struct MCPServerRow: View {
                     }
                     Button("Edit…", systemImage: "pencil", action: edit)
                     Divider()
-                    Button("Remove", systemImage: "trash", role: .destructive, action: remove)
+                    Button("Remove…", systemImage: "trash", role: .destructive) {
+                        isConfirmingRemove = true
+                    }
                 } label: {
                     Label("More for \(server.name)", systemImage: "ellipsis")
                 }
@@ -111,6 +114,17 @@ private struct MCPServerRow: View {
                 .menuIndicator(.hidden)
                 .buttonStyle(IconButtonStyle(size: 26))
                 .fixedSize()
+                .help("More")
+                .confirmationDialog(
+                    "Remove \(server.name)?",
+                    isPresented: $isConfirmingRemove,
+                    titleVisibility: .visible
+                ) {
+                    Button("Remove", role: .destructive, action: remove)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Chats can’t use its tools any more, and the keys saved for it are deleted from your keychain.")
+                }
 
                 Toggle(server.name, isOn: Binding(get: { server.isEnabled }, set: toggle))
                     .toggleStyle(.switch)
@@ -357,7 +371,7 @@ private struct MCPServerEditor: View {
     }
 }
 
-/// Paste the `mcpServers` configuration from Claude, Claude Code or Cursor.
+/// Paste the `mcpServers` configuration another app uses.
 private struct MCPImportSheet: View {
     let save: ([(server: MCPServerConfig, secrets: MCPServerSecrets)]) -> Void
     let cancel: () -> Void
@@ -374,7 +388,7 @@ private struct MCPImportSheet: View {
             Text("Import MCP Servers")
                 .font(.system(size: 15, weight: .semibold))
 
-            Text("Paste the configuration from Claude (claude_desktop_config.json), Claude Code (.mcp.json) or Cursor (mcp.json).")
+            Text("Paste an “mcpServers” configuration, such as the mcp.json or .mcp.json file from another app.")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Color.mayuSecondary)
                 .fixedSize(horizontal: false, vertical: true)

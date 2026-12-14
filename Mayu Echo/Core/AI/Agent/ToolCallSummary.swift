@@ -181,6 +181,20 @@ nonisolated struct ToolCallSummary: Sendable {
         return ("Drew a picture\(with)\(subject)", "Drawing a picture\(with)\(subject)…", "Draw a picture")
     }
 
+    /// A running `run_agents` step, counting only the helpers that haven't reported yet. Nil
+    /// for other steps, or when the count isn't known.
+    static func workingHelpersTitle(call: ToolCallRequest, working: Int?) -> String? {
+        guard call.name == SubAgents.toolName, let working else {
+            return nil
+        }
+
+        switch working {
+        case 0: return "Reading the helper agents’ reports"
+        case 1: return "Running 1 helper agent"
+        default: return "Running \(working) helper agents"
+        }
+    }
+
     /// The finished title of a drawing step, naming the model that really drew it.
     static func drawnTitle(call: ToolCallRequest, result: LLMMessage?) -> String? {
         guard call.name == ImageGeneration.toolName,

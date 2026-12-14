@@ -1,7 +1,7 @@
 import Foundation
 
-/// A command the agent started and left running, like a dev server or a watcher, as Claude
-/// Code's background shells. The agent reads what it has printed when it needs to, and it
+/// A command the agent started and left running, like a dev server or a watcher. The agent
+/// reads what it has printed when it needs to, and it
 /// keeps running until it stops, the agent or the user stops it, or the app quits.
 nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
     /// What the agent calls it: "bg1".

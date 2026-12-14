@@ -436,9 +436,17 @@ nonisolated enum ProjectAgentTools {
         context: ProjectAgentContext,
         characterLimit: Int
     ) -> ToolExecutionResult {
-        let arguments = (try? JSONSerialization.jsonObject(
+        let parsed = (try? JSONSerialization.jsonObject(
             with: Data(argumentsJSON.utf8)
-        )) as? [String: Any] ?? [:]
+        )) as? [String: Any]
+
+        // Usually a reply that hit its length limit partway through a call. Saying only that an
+        // argument is missing makes the model send the same long call again.
+        guard parsed != nil || argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .text("Error: the arguments for '\(name)' weren’t valid JSON, probably because the reply was cut off by its length limit. Nothing was done. Send a shorter call: for a big change, use several str_replace calls, or write the file in smaller parts.")
+        }
+
+        let arguments = parsed ?? [:]
 
         switch name {
         case "read_file":

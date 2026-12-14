@@ -52,6 +52,11 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
     var googleCloudLocation: String?
     /// For Vertex AI. Nil is a service account key, the only way there was at first.
     var googleCloudAuth: GoogleCloudAuth?
+    /// Offers every model the server lists, kept up to date, instead of only `modelID`.
+    /// Optional so connections saved before it decode; nil is off.
+    var followsServerList: Bool?
+    /// With `followsServerList`, leaves out models the server says aren't free.
+    var freeModelsOnly: Bool?
 
     init(
         id: String = UUID().uuidString,
@@ -63,7 +68,9 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
         service: APIService? = nil,
         googleCloudProject: String? = nil,
         googleCloudLocation: String? = nil,
-        googleCloudAuth: GoogleCloudAuth? = nil
+        googleCloudAuth: GoogleCloudAuth? = nil,
+        followsServerList: Bool? = nil,
+        freeModelsOnly: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -75,6 +82,8 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
         self.googleCloudProject = googleCloudProject
         self.googleCloudLocation = googleCloudLocation
         self.googleCloudAuth = googleCloudAuth
+        self.followsServerList = followsServerList
+        self.freeModelsOnly = freeModelsOnly
     }
 
     /// The context window, unless it's too small to be real. "1M" used to be saved as 1.
@@ -94,6 +103,51 @@ nonisolated struct APIProviderConfig: Identifiable, Codable, Hashable, Sendable 
 
     var llmModelID: String {
         "api-\(id)"
+    }
+
+    /// The models this connection offers: every one the server last listed when it follows the
+    /// server's list, otherwise only `modelID`.
+    var asLLMModels: [LLMModel] {
+        guard followsServerList == true, let listed = ServerModelCache.models(for: id), !listed.isEmpty else {
+            return [asLLMModel]
+        }
+
+        let models = freeModelsOnly == true ? ServerModels.freeOnly(listed) : listed
+
+        return models.map { option in
+            LLMModel(
+                id: "\(llmModelID)::\(option.id)",
+                displayName: option.displayName,
+                provider: .api,
+                repository: option.id,
+                contextLength: option.contextLength ?? usableContextLength ?? 0,
+                isDownloaded: true,
+                isRecommendedForCoding: false,
+                apiProviderConfigID: id
+            )
+        }
+    }
+
+    /// Whether one of this connection's models has this ID.
+    func offers(_ modelID: LLMModel.ID) -> Bool {
+        modelID == llmModelID || modelID.hasPrefix(llmModelID + "::")
+    }
+
+    /// The connection as it sends requests for `model`: one of the server's models when the
+    /// connection follows its list.
+    func resolved(for model: LLMModel) -> APIProviderConfig {
+        guard followsServerList == true, model.id != llmModelID, !model.repository.isEmpty else {
+            return self
+        }
+
+        var config = self
+        config.modelID = model.repository
+
+        if model.contextLength >= TokenCount.smallestContext {
+            config.contextLength = model.contextLength
+        }
+
+        return config
     }
 
     var asLLMModel: LLMModel {
@@ -205,7 +259,7 @@ nonisolated enum APIProviderCatalog {
     }
 
     static var allModels: [LLMModel] {
-        all().map(\.asLLMModel)
+        all().flatMap(\.asLLMModels)
     }
 
     static func config(withID id: String) -> APIProviderConfig? {
@@ -240,6 +294,7 @@ nonisolated enum APIProviderCatalog {
         configs.removeAll { $0.id == config.id }
         save(configs)
         KeychainStore.delete(forAccount: config.id)
+        ServerModelCache.remove(for: config.id)
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: didChange, object: nil)
         }
