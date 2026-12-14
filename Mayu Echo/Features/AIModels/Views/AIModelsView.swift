@@ -9,6 +9,7 @@ struct AIModelsView: View {
     @State private var filter = ModelFilter.all
     @State private var sheet: SetupStep?
     @State private var confirmation: Confirmation?
+    @State private var isShowingAddError = false
 
     private enum SetupStep: Identifiable {
         case huggingFace
@@ -109,6 +110,16 @@ struct AIModelsView: View {
             refresh()
         }
         .sheet(item: $sheet, content: sheetContent)
+        // Adding a .gguf file has no sheet of its own to say what went wrong.
+        .alert(
+            "Couldn’t add the model",
+            isPresented: $isShowingAddError,
+            presenting: viewModel.addModelError
+        ) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { error in
+            Text(error)
+        }
         .confirmationDialog(
             confirmation?.title ?? "",
             isPresented: Binding(
@@ -356,8 +367,8 @@ struct AIModelsView: View {
         panel.prompt = "Add"
         panel.message = "Choose a GGUF model file to run with llama.cpp."
 
-        if panel.runModal() == .OK, let url = panel.url {
-            viewModel.addLocalGGUFModel(from: url)
+        if panel.runModal() == .OK, let url = panel.url, !viewModel.addLocalGGUFModel(from: url) {
+            isShowingAddError = viewModel.addModelError != nil
         }
     }
 }

@@ -277,7 +277,7 @@ struct MessageComposer: View {
         .buttonStyle(MayuPressStyle(scale: 0.9))
         .disabled(!isSendEnabled)
         .animation(.mayuQuick, value: isSendEnabled)
-        .help(showsStop ? "Stop (⌘.)" : (isGenerating ? "Send when the agent finishes" : "Send"))
+        .help(showsStop ? "Stop (⎋ or ⌘.)" : (isGenerating ? "Send when the agent finishes (↩)" : "Send (↩)"))
         .accessibilityLabel(showsStop ? "Stop" : (isGenerating ? "Queue message" : "Send"))
     }
 
@@ -349,6 +349,12 @@ struct MessageComposer: View {
         let suggestions = currentSuggestions
 
         guard !suggestions.isEmpty else {
+            // As in Claude, Escape in an empty message box stops the reply.
+            if key == .escape, showsStop {
+                stopGeneration()
+                return true
+            }
+
             return recall(key)
         }
 

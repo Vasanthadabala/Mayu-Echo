@@ -19,6 +19,8 @@ struct ChatDetailView: View {
     /// Returns the chat to send a message to, starting one if needed.
     let ensureChat: () -> Item?
     let openModels: () -> Void
+    /// Starts a new chat with this chat's messages, up to and including the given ones.
+    var branchChat: ((Item, [LLMMessage]) -> Void)?
 
     @StateObject private var projectChanges = ProjectChangesViewModel()
     /// Nil until one is chosen, which shows the list of panels.
@@ -130,7 +132,8 @@ struct ChatDetailView: View {
                     findTarget: find.current,
                     showsFindBar: find.isPresented,
                     restore: { confirmRestore(of: $0.id) },
-                    openReview: review
+                    openReview: review,
+                    branch: branch
                 )
                 // Skips redrawing the conversation when only this screen changed, such as on
                 // each keystroke in the message box. It still follows the view model.
@@ -153,9 +156,18 @@ struct ChatDetailView: View {
                 .padding(.bottom, isEmpty ? 0 : 8)
 
             if isEmpty {
-                if showsSuggestions {
+                // Without a model, a suggestion would only lead to an error.
+                if showsSuggestions, viewModel.selectedModel.isDownloaded {
                     ChatSuggestions(hasProject: activeProjectPath != nil) { prompt in
-                        draft.text = prompt
+                        // Keep anything already typed, after the suggestion's opening words.
+                        let typed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        if typed.isEmpty {
+                            draft.text = prompt
+                        } else if !typed.hasPrefix(prompt.trimmingCharacters(in: .whitespaces)) {
+                            draft.text = prompt + typed
+                        }
+
                         focusRequest += 1
                     }
                 }
@@ -491,7 +503,7 @@ struct ChatDetailView: View {
             isDetailsToggled.wrappedValue.toggle()
         case .toggleTerminal:
             isShowing(.terminal).wrappedValue.toggle()
-        case .search, .previousChat, .nextChat, .showChat, .showCode, .goBack, .goForward, .showSettings:
+        case .search, .previousChat, .nextChat, .showChat, .showCode, .goBack, .goForward, .showSettings, .toggleSidebar:
             break
         }
     }
@@ -526,8 +538,11 @@ struct ChatDetailView: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(reply, forType: .string)
 
-        // Says so for a moment, since nothing else on screen changes.
-        let confirmation = "Copied the last reply."
+        flashNotice("Copied the last reply.")
+    }
+
+    /// Says so for a moment, since nothing else on screen changes.
+    private func flashNotice(_ confirmation: String) {
         viewModel.notice = confirmation
 
         Task {
@@ -821,11 +836,30 @@ struct ChatDetailView: View {
         projectChanges.refresh()
     }
 
+    // MARK: - Branching
+
+    private var branch: ((LLMMessage.ID) -> Void)? {
+        guard let item, !item.isProject, let branchChat else {
+            return nil
+        }
+
+        return { [viewModel] id in
+            let messages = viewModel.messages
+
+            guard let end = messages.firstIndex(where: { $0.id == id }) else {
+                return
+            }
+
+            branchChat(item, Array(messages[...end]))
+        }
+    }
+
     // MARK: - Exporting
 
     private func copyConversation() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(viewModel.exportConversationMarkdown(), forType: .string)
+        flashNotice("Copied the chat as Markdown.")
     }
 
     private func exportConversation() {

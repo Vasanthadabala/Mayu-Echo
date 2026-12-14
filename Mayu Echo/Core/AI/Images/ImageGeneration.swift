@@ -334,7 +334,7 @@ nonisolated enum ImageGeneration {
         let secret = APIProviderCatalog.apiKey(for: config)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         guard !secret.isEmpty else {
-            throw LLMEngineError.dependencyMissing("API key for \(config.name)")
+            throw LLMEngineError.missingAPIKey(config.name)
         }
 
         let credential = try await APICredentials.credential(for: config, secret: secret)

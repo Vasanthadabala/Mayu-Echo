@@ -458,14 +458,34 @@ nonisolated enum LocalToolProtocol {
             || name == DocumentTools.toolName
     }
 
+    private static let argumentKeys = ["arguments", "parameters", "input", "args", "action_input"]
+
     private static func toolCall(from object: [String: Any], requireKnownTool: Bool) -> ToolCallRequest? {
-        guard let name = firstValue(in: object, keys: ["name", "tool", "function", "action"]) as? String,
+        // OpenAI's shape, which models trained on it often write as text:
+        // {"type": "function", "function": {"name": …, "arguments": …}}
+        if let function = object["function"] as? [String: Any], function["name"] is String {
+            return toolCall(from: function, requireKnownTool: requireKnownTool)
+        }
+
+        let nameKeys = ["name", "tool", "function", "action"]
+
+        guard let name = firstValue(in: object, keys: nameKeys) as? String,
               !requireKnownTool || isOfferedTool(name) else {
             return nil
         }
 
         var argumentsJSON = "{}"
-        let arguments = firstValue(in: object, keys: ["arguments", "parameters", "input", "args", "action_input"])
+        var arguments = firstValue(in: object, keys: argumentKeys)
+
+        // Some models put the arguments beside the name: {"name": "read_file", "path": "a.swift"}.
+        // Only for a tool that's really offered, so an unrelated JSON sample isn't read as one.
+        if arguments == nil, isOfferedTool(name) {
+            let rest = object.filter { !nameKeys.contains($0.key) && $0.key != "type" && $0.key != "id" }
+
+            if !rest.isEmpty {
+                arguments = rest
+            }
+        }
 
         if let dictionary = arguments as? [String: Any],
            let data = try? JSONSerialization.data(withJSONObject: dictionary),

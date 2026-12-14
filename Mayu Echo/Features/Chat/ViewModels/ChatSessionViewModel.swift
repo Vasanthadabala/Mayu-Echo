@@ -312,6 +312,20 @@ final class ChatSessionViewModel: ObservableObject {
         self.engine = engine ?? LocalAIEngineRouter.shared
         self.availableModels = resolvedModels
         self.selectedModel = resolvedModels.first ?? LLMModel.qwen35_9B4Bit
+        Self.liveSessions.add(self)
+    }
+
+    /// Every session that's open, in every window, so quitting can say what it would stop.
+    private static let liveSessions = NSHashTable<ChatSessionViewModel>.weakObjects()
+
+    /// What quitting now would stop: chats with an agent at work, and commands running in
+    /// the background, like a dev server.
+    static var runningWork: (busyChats: Int, backgroundCommands: Int) {
+        let sessions = liveSessions.allObjects
+        return (
+            sessions.count(where: \.isGenerating),
+            sessions.reduce(0) { $0 + $1.backgroundCommands.count(where: \.isRunning) }
+        )
     }
 
     /// The chat this session is working on.
@@ -958,6 +972,9 @@ final class ChatSessionViewModel: ObservableObject {
         return true
     }
 
+    /// The chat as Markdown, for Copy as Markdown and Export. It reads like the chat on
+    /// screen: the model's thinking and the tools' raw results are left out, and the steps
+    /// the agent took are listed in a line each under the reply that took them.
     func exportConversationMarkdown() -> String {
         var markdown = "# \(activeItem?.title ?? "Conversation")\n\n"
         let formatter = DateFormatter()
@@ -965,24 +982,41 @@ final class ChatSessionViewModel: ObservableObject {
         formatter.timeStyle = .short
 
         for message in messages {
-            let roleHeader: String
+            var section = ""
+
             switch message.role {
             case .user:
-                roleHeader = "### User (\(formatter.string(from: message.createdAt)))"
+                section = "## You · \(formatter.string(from: message.createdAt))\n\n"
+                section += (message.attachments ?? [])
+                    .filter { $0.kind != .command }
+                    .map { "_Attached: \($0.name)_\n\n" }
+                    .joined()
+                section += message.content
             case .assistant:
-                roleHeader = "### Assistant (\(selectedModel.displayName))"
+                let answer = ReasoningText.split(message.content).answer
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let steps = (message.toolCalls ?? []).map { "- \(ToolCallSummary(call: $0).requestTitle)" }
+
+                guard !answer.isEmpty || !steps.isEmpty else {
+                    continue
+                }
+
+                section = "## Assistant\n\n"
+                section += [answer, steps.joined(separator: "\n")]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
             case .tool:
-                roleHeader = "### Tool Result (\(message.toolName ?? "tool"))"
+                // Summed up by the step that asked for it.
+                continue
             case .system:
-                roleHeader = ConversationHistory.isSummary(message) ? "### Conversation summary" : "### System"
+                guard ConversationHistory.isSummary(message) else {
+                    continue
+                }
+
+                section = "## Summary of earlier messages\n\n\(message.content)"
             }
 
-            let attachments = (message.attachments ?? [])
-                .filter { $0.kind != .command }
-                .map { "_Attached: \($0.name)_\n\n" }
-                .joined()
-
-            markdown += "\(roleHeader)\n\n\(attachments)\(message.content)\n\n---\n\n"
+            markdown += "\(section)\n\n---\n\n"
         }
 
         return markdown
@@ -3136,11 +3170,11 @@ final class ChatSessionViewModel: ObservableObject {
     /// New code for the editor's selected lines, or for its cursor (⌘K).
     func editCode(for request: CodeAssist.EditRequest) async throws -> String {
         if let reason = codeAssistBusyReason {
-            throw LLMEngineError.providerUnavailable(reason)
+            throw LLMEngineError.apiError(reason)
         }
 
         guard request.selection.count <= CodeAssist.selectionLimit else {
-            throw LLMEngineError.providerUnavailable("That’s too much to rewrite at once. Select fewer lines.")
+            throw LLMEngineError.apiError("That’s too much to rewrite at once. Select fewer lines.")
         }
 
         var options = generationOptions
@@ -3638,9 +3672,15 @@ final class ChatSessionViewModel: ObservableObject {
 
         activeItem.timestamp = Date()
 
-        if activeItem.title.hasPrefix("New chat") {
+        // Only the name a new chat starts with ("New chat 3"), never one the user chose,
+        // like "New chat ideas".
+        if Self.isPlaceholderTitle(activeItem.title) {
             activeItem.title = titlePreview(from: prompt)
         }
+    }
+
+    nonisolated static func isPlaceholderTitle(_ title: String) -> Bool {
+        title.wholeMatch(of: /New chat( \d+)?/) != nil
     }
 
     private func titlePreview(from prompt: String) -> String {
@@ -3653,7 +3693,7 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         let endIndex = singleLinePrompt.index(singleLinePrompt.startIndex, offsetBy: 48)
-        return String(singleLinePrompt[..<endIndex]).trimmingCharacters(in: .whitespaces) + "..."
+        return String(singleLinePrompt[..<endIndex]).trimmingCharacters(in: .whitespaces) + "…"
     }
 
     private var activeProjectPath: String? {

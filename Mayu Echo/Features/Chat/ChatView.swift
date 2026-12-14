@@ -23,9 +23,11 @@ final class AgentSession {
     }
 
     /// Whether dropping it would lose something: a reply being written, messages waiting to
-    /// be sent, or text the user hasn't sent.
+    /// be sent, text the user hasn't sent, or a command the agent left running in the
+    /// background, like a dev server, which would stop with it.
     var hasWork: Bool {
         viewModel.isGenerating || !viewModel.queuedPrompts.isEmpty || !draft.isEmpty
+            || viewModel.backgroundCommands.contains(where: \.isRunning)
     }
 
     /// When it's dropped or its window closes. A running turn holds the view model, so without
@@ -378,7 +380,12 @@ struct ChatView: View {
             titleVisibility: .visible,
             presenting: folderToDelete
         ) { folder in
-            Button("Delete Folder", role: .destructive) { delete(folder) }
+            Button(folder.chats.isEmpty ? "Delete Folder" : "Delete Folder and Chats", role: .destructive) { delete(folder) }
+
+            if !folder.chats.isEmpty {
+                Button("Delete Folder, Keep Chats") { deleteKeepingChats(folder) }
+            }
+
             Button("Cancel", role: .cancel) {}
         } message: { folder in
             Text(deletionMessage(for: folder))
@@ -401,7 +408,8 @@ struct ChatView: View {
                 projectTitle: currentProject?.title,
                 placePicker: placePicker,
                 ensureChat: ensureChat,
-                openModels: { navigation.open(.models) }
+                openModels: { navigation.open(.models) },
+                branchChat: branch
             )
             // Each side has its own screen, so nothing from one shows in the other. Chats
             // on the same side share it, so a project's panel stays open between them.
@@ -464,6 +472,8 @@ struct ChatView: View {
         case .showCode:
             isSearchPresented = false
             switchMode(to: .code)
+        case .toggleSidebar:
+            toggleSidebar()
         case .goBack:
             navigation.goBack(where: isAvailable)
         case .goForward:
@@ -668,6 +678,32 @@ struct ChatView: View {
         return chat
     }
 
+    /// A new chat beside the original, with its settings and a copy of the given messages,
+    /// so the conversation can go another way without losing the first.
+    private func branch(_ chat: Item, with messages: [LLMMessage]) {
+        let copy = Item(
+            timestamp: Date(),
+            title: "\(chat.title) (branch)",
+            parentProjectPath: chat.parentProjectPath,
+            projectBookmarkData: chat.projectBookmarkData
+        )
+        copy.modelID = chat.modelID
+        copy.intelligence = chat.intelligence
+        copy.agentMode = chat.agentMode
+        modelContext.insert(copy)
+        copy.folder = chat.folder
+
+        for message in messages {
+            let record = ChatMessageRecord(message: message.withoutProviderReply, chat: copy)
+            // Its own messages, so restoring or editing one never touches the original.
+            record.id = UUID()
+            modelContext.insert(record)
+        }
+
+        saveContext()
+        open(copy)
+    }
+
     private func addProject(_ result: Result<URL, Error>) {
         guard case .success(let url) = result else {
             return
@@ -798,8 +834,8 @@ struct ChatView: View {
         let count = folder.chats.count
 
         return count == 1
-            ? "This also deletes its chat and all its messages. You can’t undo this."
-            : "This also deletes its \(count) chats and all their messages. You can’t undo this."
+            ? "Its chat can be deleted with it, or kept in Recents. Deleted chats can’t be brought back."
+            : "Its \(count) chats can be deleted with it, or kept in Recents. Deleted chats can’t be brought back."
     }
 
     /// Deletes the folder and the chats in it.
@@ -821,6 +857,20 @@ struct ChatView: View {
         withAnimation(.mayuSmooth) {
             collapsed.wrappedValue.remove(folder.sidebarKey)
             chats.forEach(modelContext.delete)
+            modelContext.delete(folder)
+            saveContext()
+        }
+    }
+
+    /// Deletes only the folder. Its chats move to Recents.
+    private func deleteKeepingChats(_ folder: ChatFolder) {
+        if navigation.current.selection == .newChatInFolder(folder.persistentModelID) {
+            navigation.replaceCurrent(with: .newChat(projectPath: nil))
+        }
+
+        withAnimation(.mayuSmooth) {
+            collapsed.wrappedValue.remove(folder.sidebarKey)
+            folder.chats.forEach { $0.folder = nil }
             modelContext.delete(folder)
             saveContext()
         }

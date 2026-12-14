@@ -108,12 +108,15 @@ struct UserMessageView: View, Equatable {
             HStack(spacing: 8) {
                 Button("Cancel") { isEditing = false }
                     .buttonStyle(.mayuQuiet)
+                    .help("Cancel (⎋)")
 
                 Button("Send") {
                     isEditing = false
                     saveEdit(draft)
                 }
                 .buttonStyle(.mayuPrimary)
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Send (⌘↩)")
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -131,6 +134,8 @@ struct AssistantMessageView: View, Equatable {
     let stats: GenerationStats?
     let canRegenerate: Bool
     let regenerate: () -> Void
+    /// Starts a new chat with the conversation up to this reply. Nil where it isn't offered.
+    var branch: (() -> Void)?
     @State private var isHovered = false
 
     var body: some View {
@@ -153,6 +158,14 @@ struct AssistantMessageView: View, Equatable {
 
                     if canRegenerate {
                         IconButton("Try again", systemImage: "arrow.clockwise", action: regenerate)
+                    }
+
+                    if let branch {
+                        IconButton(
+                            "Branch from here: a new chat with the conversation up to this reply",
+                            systemImage: "arrow.triangle.branch",
+                            action: branch
+                        )
                     }
 
                     Text([MessageTime.text(message.createdAt), stats?.summary]
@@ -323,5 +336,6 @@ extension AssistantMessageView {
             && lhs.isLatest == rhs.isLatest
             && lhs.stats == rhs.stats
             && lhs.canRegenerate == rhs.canRegenerate
+            && (lhs.branch == nil) == (rhs.branch == nil)
     }
 }

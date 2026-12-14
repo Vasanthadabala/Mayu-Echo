@@ -38,11 +38,15 @@ struct ApprovalList: View {
             FittingScrollView(maxHeight: maxHeight) {
                 VStack(spacing: 8) {
                     ForEach(viewModel.pendingProposals) { proposal in
+                        // ⌘↩ answers the first card only, so two cards never share it.
+                        let isFirst = proposal.id == viewModel.pendingProposals.first?.id
+
                         switch proposal {
                         case .edit(let edit):
                             EditApprovalCard(
                                 proposal: edit,
                                 projectPath: projectPath,
+                                isFirst: isFirst,
                                 approve: { kept, hunks in viewModel.approve(proposal, keeping: kept, of: hunks) },
                                 reject: { viewModel.reject(proposal) }
                             )
@@ -50,12 +54,14 @@ struct ApprovalList: View {
                             MoveApprovalCard(
                                 proposal: move,
                                 projectPath: projectPath,
+                                isFirst: isFirst,
                                 approve: { viewModel.approve(proposal) },
                                 reject: { viewModel.reject(proposal) }
                             )
                         case .command(let command):
                             CommandApprovalCard(
                                 proposal: command,
+                                isFirst: isFirst,
                                 approve: { viewModel.approve(proposal) },
                                 reject: { viewModel.reject(proposal) },
                                 alwaysAllow: alwaysAllow(command, proposal)
@@ -63,12 +69,14 @@ struct ApprovalList: View {
                         case .question(let question):
                             QuestionCard(
                                 proposal: question,
+                                isFirst: isFirst,
                                 answer: { choices, note in viewModel.answer(proposal, choices: choices, note: note) },
                                 skip: { viewModel.reject(proposal) }
                             )
                         case .external(let call):
                             ExternalToolApprovalCard(
                                 proposal: call,
+                                isFirst: isFirst,
                                 approve: { viewModel.approve(proposal) },
                                 reject: { viewModel.reject(proposal) },
                                 alwaysAllow: {
@@ -140,6 +148,8 @@ private struct ApprovalCard<Details: View, Content: View, Actions: View>: View {
 struct EditApprovalCard: View {
     let proposal: ProjectFileEditProposal
     let projectPath: String?
+    /// The first card waiting. Only it answers to ⌘↩.
+    var isFirst = false
     /// Makes the parts that are kept. Keeping them all makes the whole edit.
     let approve: (Set<LineDiff.Hunk.ID>, [LineDiff.Hunk]) -> Void
     let reject: () -> Void
@@ -220,6 +230,8 @@ struct EditApprovalCard: View {
                 .buttonStyle(.mayuSecondary)
             Button(acceptTitle) { approve(kept, hunks) }
                 .buttonStyle(.mayuPrimary)
+                .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .help(isFirst ? "\(acceptTitle) (⌘↩)" : acceptTitle)
                 .disabled(lines == nil || (isByPart && kept.isEmpty))
         }
         .task(id: proposal.id) {
@@ -308,6 +320,8 @@ private struct HunkSection: View {
 private struct MoveApprovalCard: View {
     let proposal: ProjectFileMoveProposal
     let projectPath: String?
+    /// The first card waiting. Only it answers to ⌘↩.
+    var isFirst = false
     let approve: () -> Void
     let reject: () -> Void
 
@@ -345,6 +359,8 @@ private struct MoveApprovalCard: View {
                 .buttonStyle(.mayuSecondary)
             Button(action.verb, action: approve)
                 .buttonStyle(.mayuPrimary)
+                .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .help(isFirst ? "\(action.verb) (⌘↩)" : action.verb)
         }
     }
 
@@ -370,6 +386,8 @@ private struct MoveApprovalCard: View {
 /// A command the agent wants to run.
 private struct CommandApprovalCard: View {
     let proposal: ProjectCommandProposal
+    /// The first card waiting. Only it answers to ⌘↩.
+    var isFirst = false
     let approve: () -> Void
     let reject: () -> Void
     /// Runs the command and stops asking about it. Nil if that isn't allowed for this command.
@@ -407,8 +425,11 @@ private struct CommandApprovalCard: View {
             Button("Reject", action: reject)
                 .buttonStyle(.mayuSecondary)
             Button("Run", action: approve)
-                // Doesn't look like the obvious choice when the command is risky.
+                // Doesn't look like the obvious choice when the command is risky, and a risky
+                // command is never run by a shortcut.
                 .buttonStyle(MayuButtonStyle(kind: proposal.riskReason == nil ? .primary : .destructive))
+                .keyboardShortcut(isFirst && proposal.riskReason == nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .help(isFirst && proposal.riskReason == nil ? "Run (⌘↩)" : "Run")
         }
     }
 }
@@ -417,6 +438,8 @@ private struct CommandApprovalCard: View {
 /// Skip, as in Claude.
 struct QuestionCard: View {
     let proposal: QuestionProposal
+    /// The first card waiting. Only it answers to ⌘↩.
+    var isFirst = false
     let answer: ([String], String) -> Void
     let skip: () -> Void
     @State private var picked: [String] = []
@@ -487,7 +510,7 @@ struct QuestionCard: View {
                 Button("Send", action: send)
                     .buttonStyle(.mayuPrimary)
                     .disabled(!canSend)
-                    .keyboardShortcut(.return, modifiers: .command)
+                    .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
             }
             .padding(8)
             .padding(.top, 4)
@@ -577,6 +600,8 @@ private struct QuestionOptionRow: View {
 /// A call to a tool on one of the user's MCP servers, with exactly what it will be sent.
 private struct ExternalToolApprovalCard: View {
     let proposal: ExternalToolProposal
+    /// The first card waiting. Only it answers to ⌘↩.
+    var isFirst = false
     let approve: () -> Void
     let reject: () -> Void
     let alwaysAllow: () -> Void
@@ -623,6 +648,8 @@ private struct ExternalToolApprovalCard: View {
                 .buttonStyle(.mayuSecondary)
             Button("Allow", action: approve)
                 .buttonStyle(.mayuPrimary)
+                .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .help(isFirst ? "Allow (⌘↩)" : "Allow")
         }
     }
 }

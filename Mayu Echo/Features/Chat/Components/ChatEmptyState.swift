@@ -172,7 +172,7 @@ private struct SetUpModelPill: View {
         }
         .buttonStyle(MayuPressStyle())
         .onHover { isHovered = $0 }
-        .animation(.mayuSmooth, value: isHovered)
+        .animation(.mayuQuick, value: isHovered)
         .help("Download a model to run on this Mac, or connect to an API")
     }
 }
@@ -230,6 +230,7 @@ struct ChatSuggestions: View {
                         .fixedSize()
                 }
                 .buttonStyle(SuggestionChipStyle())
+                .help("Start with “\(suggestion.prompt.trimmingCharacters(in: .whitespacesAndNewlines))”")
             }
         }
     }

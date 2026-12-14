@@ -1,4 +1,4 @@
-    //
+//
 //  Mayu_EchoApp.swift
 //  Mayu Echo
 //
@@ -40,7 +40,15 @@ struct Mayu_EchoApp: App {
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
-            fatalError("Could not create ModelContainer: \(error)")
+            // Crashing at every launch would leave no way back in. The store is moved aside,
+            // never deleted, and the user is told where it is.
+            guard let movedTo = MayuAppDelegate.moveAsideStore(at: modelConfiguration.url),
+                  let container = try? ModelContainer(for: schema, configurations: [modelConfiguration]) else {
+                fatalError("Could not create ModelContainer: \(error)")
+            }
+
+            MayuAppDelegate.storeProblem = (error.localizedDescription, movedTo)
+            return container
         }
     }()
 
@@ -61,9 +69,67 @@ struct Mayu_EchoApp: App {
     }
 }
 
-/// Asks about unsaved changes in the file editor before quitting.
+/// Asks about agents at work and unsaved changes in the file editor before quitting.
 final class MayuAppDelegate: NSObject, NSApplicationDelegate {
+    /// Set when the chats couldn't be opened at launch: why, and where they were moved.
+    static var storeProblem: (reason: String, movedTo: URL)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let problem = Self.storeProblem else {
+            return
+        }
+
+        Self.storeProblem = nil
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Your chats couldn’t be opened"
+        alert.informativeText = "Mayu Echo started with a new, empty list of chats. The old ones weren’t deleted: they were moved to “\(problem.movedTo.lastPathComponent)”.\n\n\(problem.reason)"
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Show in Finder")
+
+        if alert.runModal() == .alertSecondButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([problem.movedTo])
+        }
+    }
+
+    /// Moves a store that won't open, with its journal files, into a dated folder beside it.
+    ///
+    /// - Returns: The folder, or nil if nothing could be moved.
+    static func moveAsideStore(at url: URL) -> URL? {
+        let fileManager = FileManager.default
+
+        guard fileManager.fileExists(atPath: url.path) else {
+            return nil
+        }
+
+        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
+            .replacingOccurrences(of: ":", with: "-")
+        let folder = url.deletingLastPathComponent()
+            .appending(path: "Chats that couldn’t be opened \(stamp)", directoryHint: .isDirectory)
+
+        do {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+
+            for suffix in ["", "-wal", "-shm"] {
+                let file = URL(filePath: url.path + suffix)
+
+                if fileManager.fileExists(atPath: file.path) {
+                    try fileManager.moveItem(at: file, to: folder.appending(path: file.lastPathComponent))
+                }
+            }
+
+            return folder
+        } catch {
+            return nil
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard confirmStoppingWork() else {
+            return .terminateCancel
+        }
+
         let drafts = EditorDrafts.shared
 
         guard !drafts.drafts.isEmpty else {
@@ -99,5 +165,32 @@ final class MayuAppDelegate: NSObject, NSApplicationDelegate {
         default:
             return .terminateCancel
         }
+    }
+
+    /// Quitting stops every agent and background command, so it asks first.
+    ///
+    /// - Returns: Whether to go on quitting.
+    private func confirmStoppingWork() -> Bool {
+        let work = ChatSessionViewModel.runningWork
+        var parts: [String] = []
+
+        if work.busyChats > 0 {
+            parts.append(work.busyChats == 1 ? "an agent is still working" : "agents are still working in \(work.busyChats) chats")
+        }
+
+        if work.backgroundCommands > 0 {
+            parts.append(work.backgroundCommands == 1 ? "a command is running in the background" : "\(work.backgroundCommands) commands are running in the background")
+        }
+
+        guard !parts.isEmpty else {
+            return true
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Quit while \(parts.joined(separator: " and "))?"
+        alert.informativeText = "Quitting stops them. What they’ve already done is kept."
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }

@@ -78,6 +78,7 @@ private struct MCPServerRow: View {
     @State private var status: MCPServerStatus = .connecting
     @State private var toolNames: [String] = []
     @State private var showsTools = false
+    @State private var isConfirmingRemove = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -103,7 +104,9 @@ private struct MCPServerRow: View {
                     }
                     Button("Edit…", systemImage: "pencil", action: edit)
                     Divider()
-                    Button("Remove", systemImage: "trash", role: .destructive, action: remove)
+                    Button("Remove…", systemImage: "trash", role: .destructive) {
+                        isConfirmingRemove = true
+                    }
                 } label: {
                     Label("More for \(server.name)", systemImage: "ellipsis")
                 }
@@ -111,6 +114,17 @@ private struct MCPServerRow: View {
                 .menuIndicator(.hidden)
                 .buttonStyle(IconButtonStyle(size: 26))
                 .fixedSize()
+                .help("More")
+                .confirmationDialog(
+                    "Remove \(server.name)?",
+                    isPresented: $isConfirmingRemove,
+                    titleVisibility: .visible
+                ) {
+                    Button("Remove", role: .destructive, action: remove)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Chats can’t use its tools any more, and the keys saved for it are deleted from your keychain.")
+                }
 
                 Toggle(server.name, isOn: Binding(get: { server.isEnabled }, set: toggle))
                     .toggleStyle(.switch)

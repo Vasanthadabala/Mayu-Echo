@@ -113,7 +113,7 @@ struct SidebarNavigation {
 
     mutating func goForward(where isAvailable: (SidebarPlace) -> Bool) {
         if let place = Self.takeLast(from: &forwardPlaces, except: current, where: isAvailable) {
-            backPlaces.append(current)
+            backPlaces = (backPlaces + [current]).suffix(Self.historyLimit)
             show(place)
         }
     }

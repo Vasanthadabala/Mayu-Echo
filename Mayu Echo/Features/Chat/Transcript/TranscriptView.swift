@@ -10,6 +10,8 @@ struct TranscriptView: View {
     var showsFindBar = false
     let restore: (LLMMessage) -> Void
     let openReview: (LLMMessage) -> Void
+    /// Starts a new chat with the conversation up to a reply. Nil where there's no saved chat.
+    var branch: ((LLMMessage.ID) -> Void)?
 
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var isAtBottom = true
@@ -110,7 +112,8 @@ struct TranscriptView: View {
                                     isLatest: isLast,
                                     stats: viewModel.generationStats[message.id],
                                     canRegenerate: message.id == regenerableID,
-                                    regenerate: { viewModel.regenerateResponse(for: message.id) }
+                                    regenerate: { viewModel.regenerateResponse(for: message.id) },
+                                    branch: branch.map { branch in { branch(message.id) } }
                                 )
 
                             case .activity(let group):
@@ -387,6 +390,7 @@ private struct AssistantMessageRow: View {
     let stats: GenerationStats?
     let canRegenerate: Bool
     let regenerate: () -> Void
+    let branch: (() -> Void)?
 
     var body: some View {
         AssistantMessageView(
@@ -396,7 +400,9 @@ private struct AssistantMessageRow: View {
             isLatest: isLatest,
             stats: stats,
             canRegenerate: canRegenerate,
-            regenerate: regenerate
+            regenerate: regenerate,
+            // Not while it's being written: the branch would get half a reply.
+            branch: isStreaming ? nil : branch
         )
         // Rows compare their data, so while a reply streams only its own row is redrawn.
         .equatable()

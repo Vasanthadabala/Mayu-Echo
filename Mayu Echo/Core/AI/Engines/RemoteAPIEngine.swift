@@ -83,7 +83,7 @@ actor RemoteAPIEngine: LLMEngine {
         do {
             guard let configID = model.apiProviderConfigID,
                   let config = APIProviderCatalog.config(withID: configID) else {
-                throw LLMEngineError.providerUnavailable(model.displayName)
+                throw LLMEngineError.apiError("The connection for \(model.displayName) was removed. Choose another model, or add the connection again in Models.")
             }
 
             let secret = APIProviderCatalog.apiKey(for: config)?
@@ -91,7 +91,7 @@ actor RemoteAPIEngine: LLMEngine {
 
             // Ollama, LM Studio, and similar servers on this Mac don't use keys.
             guard !secret.isEmpty || config.isLocalServer else {
-                throw LLMEngineError.dependencyMissing("API key for \(config.name)")
+                throw LLMEngineError.missingAPIKey(config.name)
             }
 
             let request = RemoteChatRequest(
