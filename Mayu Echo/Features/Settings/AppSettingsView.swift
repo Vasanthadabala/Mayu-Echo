@@ -60,7 +60,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .models: return ["engine", "default model", "load", "memory", "download", "storage", "folder", "mlx", "gguf"]
         case .responses: return ["intelligence", "effort", "reply length", "tokens", "temperature", "top p", "defaults", "pictures", "image quality"]
         case .agent: return ["editor", "tab", "completion", "suggest", "autocomplete", "build", "terminal", "commands", "approval", "allow", "run without asking", "auto", "web", "search", "internet", "browse", "helper agents", "subagents", "parallel"]
-        case .mcp: return ["mcp", "server", "connector", "integration", "tools", "github", "claude", "cursor", "import", "plugin"]
+        case .mcp: return ["mcp", "server", "connector", "integration", "tools", "github", "cursor", "import", "plugin"]
         case .context: return ["context window", "context size", "memory", "project", "overview", "git", "status", "space", "tokens", "long chats", "compact", "summarize", "auto-compact"]
         case .instructions: return ["rules", "agents.md", "mayurules", "commands", "personal"]
         case .shortcuts: return ["keyboard", "keys"]

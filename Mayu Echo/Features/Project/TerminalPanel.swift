@@ -3,7 +3,7 @@ import Combine
 import SwiftTerm
 import SwiftUI
 
-/// A real terminal for the project, like Terminal or Claude's: the user's shell runs in a
+/// A real terminal for the project, like Terminal: the user's shell runs in a
 /// pseudo-terminal, so prompts, colours, tab completion, and full-screen programs like vim
 /// and top all work. It keeps running while the panel is hidden.
 @MainActor

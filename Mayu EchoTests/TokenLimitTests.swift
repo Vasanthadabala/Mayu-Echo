@@ -381,7 +381,7 @@ struct RequestRecoveryTests {
         #expect((openRouter["reasoning"] as? [String: String]) == ["effort": "high"])
         #expect(openRouter["reasoning_effort"] == nil)
 
-        // Thinking is only turned on if Claude's server says the model supports it.
+        // Thinking is only turned on if Anthropic's server says the model supports it.
         let unknown = payload(request(.anthropicCompatible))
         #expect((unknown["output_config"] as? [String: String]) == ["effort": "max"])
         #expect(unknown["thinking"] == nil && unknown["temperature"] != nil)

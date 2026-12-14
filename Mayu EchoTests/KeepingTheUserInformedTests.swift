@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Mayu_Echo
 
-/// The agent says what it's doing as Claude does: a one-line plan with its task list, what
+/// The agent says what it's doing: a one-line plan with its task list, what
 /// each helper covers, and what's happening in the step it's on.
 struct KeepingTheUserInformedTests {
     private func update(_ json: String) -> LLMMessage {

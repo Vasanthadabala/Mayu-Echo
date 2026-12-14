@@ -435,7 +435,7 @@ private struct CommandApprovalCard: View {
 }
 
 /// The agent's question: a button for each choice, a field to answer in your own words, and
-/// Skip, as in Claude.
+/// Skip.
 struct QuestionCard: View {
     let proposal: QuestionProposal
     /// The first card waiting. Only it answers to ⌘↩.

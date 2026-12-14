@@ -16,7 +16,7 @@ struct ChatTaskList {
     }
 }
 
-/// What's running in the chat, like Claude's background tasks: one line each, with how long
+/// What's running in the chat: one line each, with how long
 /// it has taken and a stop button. Then what has finished since the message it's answering.
 /// The heading opens the Background tasks panel, which lists everything.
 struct TasksSection: View {
@@ -77,7 +77,7 @@ struct TasksSection: View {
     }
 }
 
-/// The chat's work, like Claude's background tasks: what's running, with its time and a stop
+/// The chat's work: what's running, with its time and a stop
 /// button, then what has finished. Each row opens to show more.
 struct TasksPanel: View {
     let list: ChatTaskList

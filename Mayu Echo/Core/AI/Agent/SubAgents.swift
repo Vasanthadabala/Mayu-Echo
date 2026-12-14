@@ -1,6 +1,6 @@
 import Foundation
 
-/// Helper agents, like Claude Code's subagents. For a big job that splits into independent
+/// Helper agents. For a big job that splits into independent
 /// parts, such as auditing different areas of the code, the agent hands each part to a helper.
 /// The helpers run at the same time, each with its own fresh context and read-only tools, and
 /// send back short reports, which the agent combines. One agent alone has to do every step one

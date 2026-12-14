@@ -885,7 +885,7 @@ struct AgentTests {
     }
 
     /// A chat that nearly fills the context window is summarized before the next reply,
-    /// like Claude does, instead of losing its oldest messages.
+    /// instead of losing its oldest messages.
     @Test func fullChatsAreSummarizedBeforeTheNextReply() async throws {
         let session = try Session(script: [
             .text("First answer"),
@@ -954,8 +954,8 @@ struct AgentTests {
         #expect(session.lastReply == "Second.")
     }
 
-    /// A message sent while the agent works doesn't stop it, or wait for it to finish: as in
-    /// Claude Code, it joins the work at the agent's next step, and the agent reads it, told
+    /// A message sent while the agent works doesn't stop it, or wait for it to finish: it joins
+    /// the work at the agent's next step, and the agent reads it, told
     /// when it arrived, before carrying on.
     @Test func aMessageSentWhileWorkingJoinsTheNextStep() async throws {
         let session = try Session(["a.txt": "one"], script: [

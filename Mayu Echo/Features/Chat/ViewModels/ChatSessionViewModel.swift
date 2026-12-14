@@ -414,7 +414,7 @@ final class ChatSessionViewModel: ObservableObject {
     // MARK: - Sending
 
     /// Sends a message. While the agent is busy, it joins the work at the agent's next step,
-    /// as in Claude Code, and the agent decides whether it's about the work at hand or a
+    /// and the agent decides whether it's about the work at hand or a
     /// request for after it. A reply that's only been thinking so far starts again with it
     /// instead, since it's most likely a correction, and nothing on screen is lost. Commands
     /// like /clear or `$ ls` wait until the agent finishes.
@@ -1718,7 +1718,7 @@ final class ChatSessionViewModel: ObservableObject {
                     change = ""
                 }
 
-                // Counts down, like Claude, so it's clear it's still trying.
+                // Counts down, so it's clear it's still trying.
                 for remaining in stride(from: Int(NetworkRetry.delay(beforeRetry: retries)), to: 0, by: -1) {
                     guard isCurrent(turn.id) else {
                         throw CancellationError()

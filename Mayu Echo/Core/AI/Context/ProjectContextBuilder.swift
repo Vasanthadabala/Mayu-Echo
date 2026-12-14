@@ -106,7 +106,7 @@ nonisolated struct PromptInstructions: Sendable {
 }
 
 nonisolated struct ProjectContextBuilder {
-    /// How the agent tells the user what it's doing, as Claude does: a sentence before it
+    /// How the agent tells the user what it's doing: a sentence before it
     /// starts, a task list with a one-line plan for longer work, a short note when something
     /// changes, and an answer that leads with the result.
     static let keepingTheUserInformed = """

@@ -349,7 +349,7 @@ struct MessageComposer: View {
         let suggestions = currentSuggestions
 
         guard !suggestions.isEmpty else {
-            // As in Claude, Escape in an empty message box stops the reply.
+            // Escape in an empty message box stops the reply.
             if key == .escape, showsStop {
                 stopGeneration()
                 return true
