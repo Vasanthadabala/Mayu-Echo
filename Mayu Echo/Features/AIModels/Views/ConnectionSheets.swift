@@ -16,6 +16,9 @@ struct APIProviderDraft: Identifiable {
     var googleCloudProject = ""
     var googleCloudLocation = ""
     var googleCloudAuth: GoogleCloudAuth?
+    /// Offers every model the server lists, kept up to date.
+    var followsServerList = false
+    var freeModelsOnly = false
 
     var config: APIProviderConfig {
         func optional(_ text: String) -> String? {
@@ -33,7 +36,9 @@ struct APIProviderDraft: Identifiable {
             service: service,
             googleCloudProject: optional(googleCloudProject),
             googleCloudLocation: optional(googleCloudLocation),
-            googleCloudAuth: googleCloudAuth
+            googleCloudAuth: googleCloudAuth,
+            followsServerList: followsServerList ? true : nil,
+            freeModelsOnly: followsServerList && freeModelsOnly ? true : nil
         )
     }
 
@@ -58,7 +63,9 @@ extension APIProviderDraft {
             service: config.service,
             googleCloudProject: config.googleCloudProject ?? "",
             googleCloudLocation: config.googleCloudLocation ?? "",
-            googleCloudAuth: config.googleCloudAuth
+            googleCloudAuth: config.googleCloudAuth,
+            followsServerList: config.followsServerList == true,
+            freeModelsOnly: config.freeModelsOnly == true
         )
     }
 }
@@ -196,6 +203,18 @@ struct APIProviderEditorSheet: View {
     let provider: Binding<APIProviderKind>?
     @State private var draft: APIProviderDraft
     let onSave: (APIProviderDraft) -> Void
+    /// The models the server lists, once it has a base URL (and a key, if it needs one).
+    @State private var models: [APIModelOption] = []
+    @State private var status = ModelListStatus.waiting
+    /// Whether the model is typed in rather than picked, for one the server doesn't list.
+    @State private var isTypingModelID = false
+    /// The context window filled in from the picked model, so picking another can replace it
+    /// without overwriting one you typed.
+    @State private var filledContextLength: String?
+
+    /// Picker tags for typing a model ID and for every model the server lists. Can't be real IDs.
+    private static let typedModelTag = "\u{0}typed"
+    private static let serverListTag = "\u{0}all"
 
     init(
         provider: Binding<APIProviderKind>? = nil,
@@ -215,8 +234,13 @@ struct APIProviderEditorSheet: View {
             isValid: !config.name.isEmpty && !config.modelID.isEmpty
                 && URL(string: config.baseURL)?.host != nil
                 && draft.hasValidContextLength,
-            height: provider == nil ? 520 : 600,
+            height: provider == nil ? 580 : 660,
             confirm: {
+                // The model menu has the server's models straight away, without asking again.
+                if draft.followsServerList, !models.isEmpty {
+                    ServerModelCache.store(models, for: draft.id)
+                }
+
                 onSave(draft)
                 dismiss()
             }
@@ -233,7 +257,6 @@ struct APIProviderEditorSheet: View {
                 }
 
                 TextField("Base URL", text: $draft.baseURL, prompt: Text(verbatim: "https://api.example.com/v1"))
-                TextField("Model ID", text: $draft.modelID, prompt: Text("From your provider"))
             } footer: {
                 Text("Most servers are OpenAI-compatible. If an OpenAI model needs the Responses API, Mayu Echo switches to it for you.")
             }
@@ -245,13 +268,41 @@ struct APIProviderEditorSheet: View {
             }
 
             Section {
+                if !models.isEmpty {
+                    Picker("Model", selection: modelChoice) {
+                        Text("Every model the server lists").tag(Self.serverListTag)
+                        Divider()
+
+                        ForEach(models) { model in
+                            Text(model.displayName).tag(model.id)
+                        }
+
+                        Divider()
+                        Text("Enter a model ID…").tag(Self.typedModelTag)
+                    }
+
+                    if draft.followsServerList, ServerModels.hasFreeChoice(models) {
+                        Toggle("Free models only", isOn: $draft.freeModelsOnly)
+                    }
+                }
+
+                if models.isEmpty || modelChoice.wrappedValue == Self.typedModelTag {
+                    TextField("Model ID", text: $draft.modelID, prompt: Text(status == .loading ? "Loading…" : "From your provider"))
+                }
+            } footer: {
+                modelFooter
+            }
+
+            Section {
                 TextField(
                     "Context window",
                     text: $draft.contextLength,
                     prompt: Text("\(LLMModel.defaultAPIContextLength.formatted()) tokens")
                 )
             } footer: {
-                if draft.hasValidContextLength {
+                if draft.hasValidContextLength, draft.followsServerList, !models.isEmpty {
+                    Text("Used for models the server doesn’t give a size for. Such as 200K or 1M.")
+                } else if draft.hasValidContextLength {
                     Text("How much the model can read at once, such as 200K or 1M. Your provider’s model page lists it. Larger sizes fit longer chats, but long chats can cost a lot.")
                 } else {
                     Text("Enter at least \(TokenCount.smallestContext.formatted()) tokens, such as 32768, 200K, or 1M.")
@@ -259,6 +310,151 @@ struct APIProviderEditorSheet: View {
                 }
             }
         }
+        .task(id: modelListID) { await loadModels() }
+        .onChange(of: draft.modelID) { fillContextLength() }
+    }
+
+    /// The picked model, or the typing tag for one the server doesn't list.
+    private var modelChoice: Binding<String> {
+        Binding(
+            get: {
+                if draft.followsServerList {
+                    return Self.serverListTag
+                }
+
+                return isTypingModelID || !models.contains { $0.id == draft.modelID }
+                    ? Self.typedModelTag
+                    : draft.modelID
+            },
+            set: { choice in
+                switch choice {
+                case Self.serverListTag:
+                    draft.followsServerList = true
+                    isTypingModelID = false
+
+                    // Kept as the connection's model if the server's list can't be had later.
+                    if !models.contains(where: { $0.id == draft.modelID }), let first = models.first {
+                        draft.modelID = first.id
+                    }
+                case Self.typedModelTag:
+                    draft.followsServerList = false
+                    isTypingModelID = true
+                default:
+                    draft.followsServerList = false
+                    isTypingModelID = false
+                    draft.modelID = choice
+                }
+            }
+        )
+    }
+
+    @ViewBuilder private var modelFooter: some View {
+        switch status {
+        case .waiting:
+            Text("Enter the base URL to see the server’s models.")
+        case .loading:
+            Text("Checking which models the server offers…")
+        case .loaded:
+            if draft.followsServerList {
+                let count = (draft.freeModelsOnly ? ServerModels.freeOnly(models) : models).count
+                Text("All \(count) appear in the model menu, and new ones show up by themselves.")
+            }
+        case .failed(let message):
+            Text(message)
+        }
+    }
+
+    /// Asks again when anything that changes the answer changes.
+    private var modelListID: String {
+        let config = draft.config
+        return [config.normalizedBaseURL, config.format.rawValue, draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)]
+            .joined(separator: "\n")
+    }
+
+    private func loadModels() async {
+        let config = draft.config
+        let key = draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Google's services list models in their own shape, with their own setup sheets.
+        guard config.service == nil, ServerModels.request(for: config, apiKey: key) != nil else {
+            models = []
+            status = config.service == nil ? .waiting : .loaded
+            return
+        }
+
+        // Waits until typing or pasting stops, so each character doesn't send a request.
+        try? await Task.sleep(for: .milliseconds(500))
+
+        guard !Task.isCancelled else {
+            return
+        }
+
+        status = .loading
+
+        do {
+            let found = try await ServerModels.fetch(config: config, apiKey: key)
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            models = found
+
+            if found.isEmpty {
+                status = .failed("The server didn’t list any models. Enter the model ID.")
+            } else {
+                status = .loaded
+                let typed = draft.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if typed.isEmpty, let first = found.first {
+                    draft.modelID = first.id
+                    isTypingModelID = false
+
+                    // A new connection keeps up with the server unless you pick one model.
+                    if draft.isNew {
+                        draft.followsServerList = true
+                    }
+                } else {
+                    // Keeps a model the server doesn't list in the text field.
+                    isTypingModelID = !found.contains { $0.id == typed }
+                }
+
+                fillContextLength()
+            }
+        } catch {
+            guard !Task.isCancelled else {
+                return
+            }
+
+            models = []
+            status = .failed(key.isEmpty && !config.isLocalServer
+                ? "Add the API key to see the server’s models, or enter the model ID."
+                : "Couldn’t list the server’s models: \(Self.sentence(error.localizedDescription)) Enter the model ID instead.")
+        }
+    }
+
+    /// Ends an error message with a full stop, so another sentence can follow it.
+    private static func sentence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.last.map { ".!?".contains($0) } == true ? trimmed : trimmed + "."
+    }
+
+    /// Fills in the picked model's context window, unless you typed one.
+    private func fillContextLength() {
+        // Each of the server's models brings its own size.
+        guard !draft.followsServerList else {
+            return
+        }
+
+        let current = draft.contextLength.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard current.isEmpty || current == filledContextLength else {
+            return
+        }
+
+        let window = models.first { $0.id == draft.modelID }?.contextLength.map(String.init) ?? ""
+        draft.contextLength = window
+        filledContextLength = window.isEmpty ? nil : window
     }
 }
 

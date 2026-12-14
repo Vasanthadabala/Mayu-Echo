@@ -1330,9 +1330,11 @@ final class ChatSessionViewModel: ObservableObject {
                 }
                 instructions.connectedServers = Array(Set(serverTools.map(\.serverName))).sorted()
                 // The agent can ask the user to decide something, in a chat with a project, and
-                // make documents in any chat.
+                // make a document file in any chat, but only when the user asked for a file.
+                let asksForFile = chatMessages.last { $0.role == .user }
+                    .map { DocumentTools.isRequested(by: $0.content) } ?? false
                 readyTurn.options.externalTools = (turn.toolAccess.allowsTools ? [UserQuestions.spec] : [])
-                    + [DocumentTools.spec]
+                    + (asksForFile ? [DocumentTools.spec] : [])
                     + serverTools
 
                 guard self.isCurrent(turnID) else {
@@ -3372,6 +3374,10 @@ final class ChatSessionViewModel: ObservableObject {
         if catalogModels != availableModels {
             availableModels = catalogModels
         }
+
+        // Connections that follow their server's list ask it again once the list is old. A
+        // change posts `APIProviderCatalog.didChange`, which brings the new models here.
+        Task { await ServerModelRefresher.shared.refreshIfStale() }
 
         modelRefreshTask?.cancel()
         modelRefreshTask = Task { [weak self, engine] in

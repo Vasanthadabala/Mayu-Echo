@@ -64,6 +64,8 @@ struct TranscriptView: View {
                 progress: Self.stepProgress(helpers: viewModel.subAgents)
             )
             : nil
+        // Helpers that haven't reported, while a `run_agents` call is running.
+        let workingHelpers = viewModel.subAgents.isEmpty ? nil : viewModel.subAgents.count { $0.report == nil }
         // Waiting for an approval or an answer isn't working.
         let isWaitingForUser = !viewModel.pendingProposals.isEmpty
         let showsWorkingRow = WorkingRow.isShown(after: items, isGenerating: isGenerating, isWaitingForUser: isWaitingForUser)
@@ -122,6 +124,7 @@ struct TranscriptView: View {
                                     isActive: isLast && isGenerating,
                                     pendingApprovalIDs: pendingApprovalIDs,
                                     taskList: taskPlacement == .inGroup(group.id) ? taskList : nil,
+                                    workingHelpers: isLast && isGenerating ? workingHelpers : nil,
                                     openReview: openReview,
                                     undoEdit: { viewModel.undoEdit($0) }
                                 )

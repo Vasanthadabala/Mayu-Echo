@@ -244,6 +244,17 @@ struct AIModelsView: View {
         }
     }
 
+    /// The connection's model, or how many of the server's models it offers.
+    static func modelSummary(_ connection: APIProviderConfig) -> String {
+        guard connection.followsServerList == true, let listed = ServerModelCache.models(for: connection.id) else {
+            return connection.modelID
+        }
+
+        let count = (connection.freeModelsOnly == true ? ServerModels.freeOnly(listed) : listed).count
+        let models = count == 1 ? "1 model" : "\(count) models"
+        return connection.freeModelsOnly == true ? "\(models), free only" : models
+    }
+
     private func connectionRow(_ connection: APIProviderConfig) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
@@ -256,7 +267,7 @@ struct AIModelsView: View {
                     }
                 }
 
-                Text("\(connection.modelID) · \(URL(string: connection.normalizedBaseURL)?.host ?? connection.normalizedBaseURL)")
+                Text("\(Self.modelSummary(connection)) · \(URL(string: connection.normalizedBaseURL)?.host ?? connection.normalizedBaseURL)")
                     .font(.callout)
                     .foregroundStyle(Color.mayuSecondary)
                     .lineLimit(1)
@@ -265,8 +276,9 @@ struct AIModelsView: View {
 
             Spacer(minLength: 8)
 
-            UseModelButton(isInUse: appSettings.selectedModelID == connection.llmModelID) {
-                appSettings.selectModel(connection.asLLMModel)
+            UseModelButton(isInUse: appSettings.selectedModelID.map(connection.offers) ?? false) {
+                let models = connection.asLLMModels
+                appSettings.selectModel(models.first { $0.repository == connection.modelID } ?? models[0])
             }
 
             RowMenu(title: connection.name) {

@@ -82,7 +82,7 @@ actor RemoteAPIEngine: LLMEngine {
     ) async {
         do {
             guard let configID = model.apiProviderConfigID,
-                  let config = APIProviderCatalog.config(withID: configID) else {
+                  let config = APIProviderCatalog.config(withID: configID)?.resolved(for: model) else {
                 throw LLMEngineError.apiError("The connection for \(model.displayName) was removed. Choose another model, or add the connection again in Models.")
             }
 

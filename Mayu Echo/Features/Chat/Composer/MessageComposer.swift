@@ -222,7 +222,10 @@ struct MessageComposer: View {
             help: "\(selectedModel.displayName), \(intelligence.rawValue) intelligence",
             accessibilityLabel: "Model: \(selectedModel.displayName), intelligence: \(intelligence.rawValue)"
         ) {
-            ModelMenuBuilder.make(
+            // A connection that follows its server's list picks up new models for next time.
+            Task { await ServerModelRefresher.shared.refreshIfStale() }
+
+            return ModelMenuBuilder.make(
                 selectedID: selectedModel.id,
                 quickModels: quickModels.filter { model in readyModels.contains { $0.id == model.id } },
                 readyModels: readyModels,

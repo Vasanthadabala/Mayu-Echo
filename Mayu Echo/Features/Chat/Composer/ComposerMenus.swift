@@ -212,9 +212,17 @@ enum ModelMenuBuilder {
             let connection = APIProviderCatalog.all().first {
                 $0.id == model.apiProviderConfigID || $0.llmModelID == model.id
             }
+            // A server's whole list goes under the connection's own name.
+            if let connection, connection.followsServerList == true {
+                return connection.name
+            }
+
             return connection?.providerTag ?? "API"
         }
     }
+
+    /// More models than this under one name go in a submenu.
+    static let largeGroup = 12
 
     private static func moreModelsMenu(
         _ models: [LLMModel],
@@ -239,6 +247,23 @@ enum ModelMenuBuilder {
         for group in groups {
             if menu.numberOfItems > 0 {
                 menu.addItem(.separator())
+            }
+
+            // A server's whole list can run to hundreds, so it gets a menu of its own.
+            if group.models.count > largeGroup {
+                let item = NSMenuItem(title: group.name, action: nil, keyEquivalent: "")
+                let submenu = NSMenu(title: group.name)
+                submenu.autoenablesItems = false
+
+                for model in group.models {
+                    submenu.addItem(modelItem(model, selectedID: selectedID, number: nil, choose: choose))
+                }
+
+                item.submenu = submenu
+                item.state = group.models.contains { $0.id == selectedID } ? .on : .off
+                item.badge = NSMenuItemBadge(count: group.models.count)
+                menu.addItem(item)
+                continue
             }
 
             menu.addItem(.sectionHeader(title: group.name))

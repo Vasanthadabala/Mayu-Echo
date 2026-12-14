@@ -59,14 +59,14 @@ nonisolated enum DocumentTools {
     static let schema: [String: Any] = [
         "name": toolName,
         "description": """
-        Make a finished, well-designed document for the user: a report, summary, guide, plan, \
-        resume, letter or anything else they'd want as a file. Write the content in Markdown and \
-        the app lays it out with proper typography: headings, paragraphs, bold and italic, links, \
-        bulleted, numbered and task lists, tables, quotes, code blocks and horizontal rules. Make \
-        it rich and complete: start with a short overview, organize it with headings, and use \
-        tables and lists where they help. The user sees it in the chat and can open or save it. \
-        Use this whenever they ask for a PDF, a Word document or a document to share, rather \
-        than putting the content in your reply.
+        Make a file for the user, but only when they ask for one: a PDF, a Word document, a \
+        Markdown or HTML file, or something to download, print or share as a file. Reports, \
+        audits, reviews, summaries and plans go in your reply, however long, unless they ask for \
+        a file. Write the content in Markdown and the app lays it out with proper typography: \
+        headings, paragraphs, bold and italic, links, bulleted, numbered and task lists, tables, \
+        quotes, code blocks and horizontal rules. Make it complete: start with a short overview, \
+        organize it with headings, and use tables and lists where they help. The user sees it in \
+        the chat and can open or save it.
         """,
         "parameters": [
             "type": "object",
@@ -82,6 +82,15 @@ nonisolated enum DocumentTools {
             "required": ["title", "content"]
         ]
     ]
+
+    /// Whether a message asks for a file, so the tool is only offered then. A report or a
+    /// summary asked for in the chat belongs in the reply.
+    static func isRequested(by text: String) -> Bool {
+        text.range(of: fileRequest, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static let fileRequest =
+        #"\b(pdfs?|docx|word|documents?|docs?|files?|markdown|md|html|export|download|printable|print|save (it )?as|resume|cv)\b"#
 
     /// Offered like a tool from outside the project, so every engine and tool format carries it.
     static let spec: ExternalToolSpec = {

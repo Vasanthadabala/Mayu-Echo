@@ -1108,6 +1108,16 @@ struct AgentTests {
         #expect(ScriptedProvider.requests.first.map { Self.offers(DocumentTools.toolName, in: $0) } == true)
     }
 
+    /// A report asked for in the chat comes back in the reply: the file tool isn't offered.
+    @Test func aReportStaysInTheChat() async throws {
+        let session = try Session(mode: .ask, script: [.text("Here's the report.")])
+        session.viewModel.send("Scan the whole codebase and give me a detailed report of memory leaks")
+        try await session.finish()
+
+        #expect(session.lastReply == "Here's the report.")
+        #expect(ScriptedProvider.requests.first.map { Self.offers(DocumentTools.toolName, in: $0) } == false)
+    }
+
     private static func offers(_ tool: String, in request: [String: Any]) -> Bool {
         (request["tools"] as? [[String: Any]] ?? []).contains { entry in
             (entry["function"] as? [String: Any])?["name"] as? String == tool

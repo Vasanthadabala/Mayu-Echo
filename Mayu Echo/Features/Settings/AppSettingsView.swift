@@ -607,7 +607,7 @@ private struct PrivacySettings: View {
         }
 
         // An "API" connection can still be a server on this Mac, like Ollama.
-        let config = APIProviderCatalog.all().first { $0.llmModelID == appSettings.selectedModelID }
+        let config = APIProviderCatalog.all().first { config in appSettings.selectedModelID.map(config.offers) ?? false }
 
         guard let config else {
             return "An API provider"

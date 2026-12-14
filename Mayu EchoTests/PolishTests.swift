@@ -127,3 +127,35 @@ struct EditorIndentTests {
         EditorDrafts.shared.discardAll()
     }
 }
+
+struct WorkingHelpersTitleTests {
+    @Test func countsOnlyHelpersStillWorking() {
+        let call = ToolCallRequest(
+            id: "1",
+            name: SubAgents.toolName,
+            argumentsJSON: #"{"agents":[{"title":"a","task":"x"},{"title":"b","task":"y"},{"title":"c","task":"z"}]}"#
+        )
+
+        // Asked for three; the row follows how many haven't reported.
+        #expect(ToolCallSummary(call: call).activeTitle == "Running 3 helper agents…")
+        #expect(ToolCallSummary.workingHelpersTitle(call: call, working: 2) == "Running 2 helper agents")
+        #expect(ToolCallSummary.workingHelpersTitle(call: call, working: 1) == "Running 1 helper agent")
+        #expect(ToolCallSummary.workingHelpersTitle(call: call, working: 0) == "Reading the helper agents’ reports")
+        #expect(ToolCallSummary.workingHelpersTitle(call: call, working: nil) == nil)
+
+        let other = ToolCallRequest(id: "2", name: "read_file", argumentsJSON: "{}")
+        #expect(ToolCallSummary.workingHelpersTitle(call: other, working: 1) == nil)
+    }
+}
+
+struct DocumentRequestTests {
+    @Test func onlyAskingForAFileOffersTheDocumentTool() {
+        for asks in ["Make a PDF summary", "export this as docx", "Give me a Word document", "save as markdown", "Write it to a file", "make a printable checklist"] {
+            #expect(DocumentTools.isRequested(by: asks), "\(asks)")
+        }
+
+        for chats in ["scan whole code base find and give detailed report", "Summarize the project", "Review my changes and list the bugs", "give a plan for the refactor"] {
+            #expect(!DocumentTools.isRequested(by: chats), "\(chats)")
+        }
+    }
+}
