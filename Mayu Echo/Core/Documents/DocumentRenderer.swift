@@ -187,6 +187,9 @@ enum DocumentRenderer {
                 case .task(let isDone):
                     markerText = isDone ? "☑" : "☐"
                     format = .box
+                case .continued:
+                    markerText = ""
+                    format = .disc
                 }
 
                 let list = listsByDepth[depth] ?? NSTextList(markerFormat: format, options: 0)
@@ -219,7 +222,7 @@ enum DocumentRenderer {
                 // the paragraphs' around it.
                 addSpace(before: 10, in: result)
 
-                let lines = text.components(separatedBy: "\n")
+                let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
                 for (index, line) in lines.enumerated() {
                     let style = Style.paragraph(after: index == lines.count - 1 ? 0 : 4, blocks: [quote])
                     result.append(inline(line, font: Style.font(Style.bodySize), color: Style.quoteText, style: style))
@@ -525,6 +528,8 @@ enum DocumentRenderer {
                 switch marker {
                 case .number: tag = "ol"
                 case .bullet, .task: tag = "ul"
+                // In whatever list it continues.
+                case .continued: tag = openLists.indices.contains(depth) ? openLists[depth] : "ul"
                 }
 
                 closeLists(to: depth + 1)
@@ -545,11 +550,13 @@ enum DocumentRenderer {
                 switch marker {
                 case .task(let isDone):
                     body += "<li class=\"task\"><input type=\"checkbox\" disabled\(isDone ? " checked" : "")> \(inlineHTML(text))</li>\n"
+                case .continued:
+                    body += "<li style=\"list-style: none\">\(inlineHTML(text))</li>\n"
                 default:
                     body += "<li>\(inlineHTML(text))</li>\n"
                 }
             case .quote(let text):
-                body += "<blockquote>\(text.components(separatedBy: "\n").map { "<p>\(inlineHTML($0))</p>" }.joined())</blockquote>\n"
+                body += "<blockquote>\(text.components(separatedBy: "\n").filter { !$0.isEmpty }.map { "<p>\(inlineHTML($0))</p>" }.joined())</blockquote>\n"
             case .code(let language, let text, _):
                 let className = language.isEmpty ? "" : " class=\"language-\(escape(language))\""
                 body += "<pre><code\(className)>\(escape(text.trimmingCharacters(in: .newlines)))</code></pre>\n"

@@ -54,15 +54,9 @@ extension Color {
         dark: NSColor(srgbRed: 0.43, green: 0.80, blue: 0.55, alpha: 1)
     )
     /// Removed lines, errors, and actions that destroy something.
-    static let mayuRemoved = adaptive(
-        light: NSColor(srgbRed: 0.74, green: 0.15, blue: 0.16, alpha: 1),
-        dark: NSColor(srgbRed: 0.98, green: 0.53, blue: 0.51, alpha: 1)
-    )
+    static let mayuRemoved = Color(nsColor: .mayuRemoved)
     /// Something to check before continuing, like a risky command.
-    static let mayuCaution = adaptive(
-        light: NSColor(srgbRed: 0.55, green: 0.33, blue: 0.00, alpha: 1),
-        dark: NSColor(srgbRed: 0.96, green: 0.74, blue: 0.36, alpha: 1)
-    )
+    static let mayuCaution = Color(nsColor: .mayuCaution)
 
     private static func gray(light: CGFloat, dark: CGFloat) -> Color {
         adaptive(light: NSColor(white: light, alpha: 1), dark: NSColor(white: dark, alpha: 1))
@@ -74,8 +68,30 @@ extension Color {
     }
 
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+        Color(nsColor: .adaptive(light: light, dark: dark))
+    }
+}
+
+/// The colours AppKit text needs, the same as the ones above.
+extension NSColor {
+    static let mayuRemoved = adaptive(
+        light: NSColor(srgbRed: 0.74, green: 0.15, blue: 0.16, alpha: 1),
+        dark: NSColor(srgbRed: 0.98, green: 0.53, blue: 0.51, alpha: 1)
+    )
+    static let mayuCaution = adaptive(
+        light: NSColor(srgbRed: 0.55, green: 0.33, blue: 0.00, alpha: 1),
+        dark: NSColor(srgbRed: 0.96, green: 0.74, blue: 0.36, alpha: 1)
+    )
+    static let mayuSecondary = adaptive(light: NSColor(white: 0.29, alpha: 1), dark: NSColor(white: 0.76, alpha: 1))
+    static let mayuTertiary = adaptive(light: NSColor(white: 0.40, alpha: 1), dark: NSColor(white: 0.63, alpha: 1))
+    static let mayuHairline = adaptive(light: NSColor(white: 0, alpha: 0.09), dark: NSColor(white: 1, alpha: 0.10))
+    /// Behind `code` in a line of text.
+    static let mayuCodeSpan = adaptive(light: NSColor(white: 0, alpha: 0.055), dark: NSColor(white: 1, alpha: 0.08))
+    static let mayuCodeSpanEdge = adaptive(light: NSColor(white: 0, alpha: 0.07), dark: NSColor(white: 1, alpha: 0.07))
+
+    static func adaptive(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-        })
+        }
     }
 }

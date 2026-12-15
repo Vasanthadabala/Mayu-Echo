@@ -10,9 +10,10 @@ actor RemoteAPIEngine: LLMEngine {
     /// Quick tries for a connection that couldn't be opened, often a reused one the server
     /// had already closed. Longer outages are tried again by the agent, which says so.
     private static let maximumRetries = 2
-    /// How long to keep trying when the server says it's busy or over its limit, which
-    /// helpers working at once can run into.
-    private static let busyServerWindow: TimeInterval = 90
+    /// How long to keep trying quietly when the server says it's busy or over its limit,
+    /// which helpers working at once can run into. Past that it throws `serverBusy`, and
+    /// whoever asked goes on trying where the user can see it (see `NetworkRetry.patience`).
+    private static let busyServerWindow: TimeInterval = 20
     /// How long to go without a model's details after asking for them failed. Without this,
     /// they'd be asked for again before every step of an agent's turn.
     private static let failedInfoLifetime: TimeInterval = 60
@@ -194,15 +195,41 @@ actor RemoteAPIEngine: LLMEngine {
                 continue
             }
 
-            if let delay = Self.retryDelay(for: http, attempt: busyRetries),
+            // A used-up quota won't come back in the next few seconds, so that isn't waited
+            // for quietly: the reason is shown while it's tried again.
+            if !Self.isHardLimit(body, statusCode: http.statusCode),
+               let delay = Self.retryDelay(for: http, attempt: busyRetries),
                Date().timeIntervalSince(start) + delay < Self.busyServerWindow {
                 busyRetries += 1
                 try await Task.sleep(for: .seconds(delay))
                 continue
             }
 
-            throw LLMEngineError.apiError(message)
+            if Self.isContextOverflow(message, statusCode: http.statusCode) {
+                throw LLMEngineError.contextOverflow(message)
+            }
+
+            // The server's own trouble, or a limit that resets: worth trying again for a
+            // while. A wrong key or a request it can't accept isn't.
+            throw Self.mayPass(statusCode: http.statusCode)
+                ? LLMEngineError.serverBusy(message)
+                : LLMEngineError.apiError(message)
         }
+    }
+
+    /// Whether the server refused the request because it's longer than the model's context
+    /// window. Sizes are estimated before sending, and code uses more tokens than prose.
+    static func isContextOverflow(_ message: String, statusCode: Int) -> Bool {
+        guard [400, 413, 422].contains(statusCode) else {
+            return false
+        }
+
+        let text = message.lowercased()
+        return [
+            "prompt is too long", "context length", "context window", "context_length_exceeded",
+            "too many tokens", "input is too long", "maximum context", "exceeds the maximum number of tokens",
+            "input token count"
+        ].contains { text.contains($0) }
     }
 
     private func info(for request: RemoteChatRequest, key: String) async -> APIModelInfo? {
@@ -239,8 +266,20 @@ actor RemoteAPIEngine: LLMEngine {
         }
     }
 
-    /// How long to wait before trying again, or nil if waiting won't help.
+    /// Whether a refusal with this status might not be refused next time: a timeout, a rate
+    /// limit, or a fault on the server's side.
+    static func mayPass(statusCode: Int) -> Bool {
+        [408, 425, 429].contains(statusCode) || (500...599).contains(statusCode)
+    }
+
+    /// How long to wait before trying again quietly, or nil to leave it to the caller.
     static func retryDelay(for response: HTTPURLResponse, attempt: Int) -> TimeInterval? {
+        // A 500 is the server's own fault and often passes, but it can also be how a server
+        // reports a request it can't handle, so it's only tried once more quietly.
+        if response.statusCode == 500 {
+            return attempt == 0 ? 1.5 : nil
+        }
+
         guard [429, 502, 503, 504, 529].contains(response.statusCode) else {
             return nil
         }
@@ -254,13 +293,33 @@ actor RemoteAPIEngine: LLMEngine {
         return min(1.5 * pow(2, Double(attempt)), 20)
     }
 
+    /// A 429 that means the account's quota or credit is used up, not that the server is busy
+    /// for a moment. Waiting and trying again only delays the message.
+    static func isHardLimit(_ body: String, statusCode: Int) -> Bool {
+        guard statusCode == 429 else {
+            return false
+        }
+
+        let error = errorJSON(in: body)?["error"] as? [String: Any]
+
+        if [error?["code"] as? String, error?["type"] as? String].contains("insufficient_quota") {
+            return true
+        }
+
+        let text = (explanation(in: body) ?? body).lowercased()
+        return ["insufficient_quota", "billing", "credit", "per day", "per-day", "daily", "limit: 0", "quota exceeded"]
+            .contains { text.contains($0) }
+    }
+
     private static func errorBody(from bytes: URLSession.AsyncBytes) async throws -> String {
         var body = ""
 
+        // Enough for a server that repeats the request in its error, which a shorter read cut
+        // off mid-JSON and so lost the reason.
         for try await line in bytes.lines {
-            body += line
+            body += line + "\n"
 
-            if body.count > 4_000 {
+            if body.utf8.count > 64_000 {
                 break
             }
         }
@@ -277,8 +336,39 @@ actor RemoteAPIEngine: LLMEngine {
     }
 
     /// What the server says went wrong. Nil if it doesn't say.
-    private static func explanation(in bodyText: String) -> String? {
-        errorJSON(in: bodyText).flatMap(errorMessage)
+    static func explanation(in bodyText: String) -> String? {
+        if let message = errorJSON(in: bodyText).flatMap(errorMessage), !message.isEmpty {
+            return message
+        }
+
+        let trimmed = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // JSON that was cut off or has a shape of its own: take the first message in it.
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            let pattern = #""(?:message|msg)"\s*:\s*"((?:[^"\\]|\\.)*)""#
+
+            guard let match = trimmed.range(of: pattern, options: .regularExpression) else {
+                return nil
+            }
+
+            let matched = String(trimmed[match])
+
+            guard let value = matched.range(of: #":\s*""#, options: .regularExpression) else {
+                return nil
+            }
+
+            let raw = String(matched[value.upperBound...].dropLast())
+            let decoded = (try? JSONSerialization.jsonObject(with: Data("[\"\(raw)\"]".utf8))) as? [String]
+            let message = decoded?.first ?? raw
+            return message.isEmpty ? nil : message
+        }
+
+        // A short plain-text reply, such as a proxy's. A web page isn't worth showing.
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("<") else {
+            return nil
+        }
+
+        return trimmed.count > 300 ? String(trimmed.prefix(300)) + "…" : trimmed
     }
 
     /// The setting the server says is wrong. Nil if it doesn't say.
@@ -293,6 +383,23 @@ actor RemoteAPIEngine: LLMEngine {
         return object as? [String: Any] ?? (object as? [[String: Any]])?.first
     }
 
+    /// Whether an error sent partway through a reply is the server's own trouble (overloaded,
+    /// or a fault upstream), so the same request is worth sending again.
+    static func isServerFault(_ json: [String: Any]) -> Bool {
+        guard let error = json["error"] as? [String: Any] else {
+            return false
+        }
+
+        if let type = error["type"] as? String,
+           ["overloaded_error", "api_error", "server_error", "service_unavailable", "internal_server_error",
+            "rate_limit_error", "rate_limit_exceeded", "timeout_error"].contains(type) {
+            return true
+        }
+
+        let code = (error["code"] as? Int) ?? (error["code"] as? String).flatMap(Int.init)
+        return code.map(mayPass(statusCode:)) ?? false
+    }
+
     static func errorMessage(in json: [String: Any]) -> String? {
         if let error = json["error"] as? [String: Any] {
             // OpenRouter puts the upstream provider's actual reason in the metadata.
@@ -303,6 +410,11 @@ actor RemoteAPIEngine: LLMEngine {
             }
 
             return error["message"] as? String
+        }
+
+        // A list of problems, as Cloudflare's gateway sends.
+        if let first = (json["errors"] as? [[String: Any]])?.first, let message = first["message"] as? String {
+            return message
         }
 
         // Servers built with FastAPI list each field that has a problem. Only the name and
@@ -362,7 +474,7 @@ actor RemoteAPIEngine: LLMEngine {
 
             // Servers can fail partway through, after the response already started as a 200.
             if json["error"] != nil, let message = Self.errorMessage(in: json) {
-                throw LLMEngineError.apiError(message)
+                throw Self.isServerFault(json) ? LLMEngineError.serverBusy(message) : LLMEngineError.apiError(message)
             }
 
             // Usage usually comes in its own event with no choices.
@@ -621,9 +733,8 @@ actor RemoteAPIEngine: LLMEngine {
                 }
 
             case "error":
-                throw LLMEngineError.apiError(
-                    Self.errorMessage(in: json) ?? "The provider stopped responding partway through."
-                )
+                let message = Self.errorMessage(in: json) ?? "The provider stopped responding partway through."
+                throw Self.isServerFault(json) ? LLMEngineError.serverBusy(message) : LLMEngineError.apiError(message)
 
             case "message_stop":
                 break stream

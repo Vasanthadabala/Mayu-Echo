@@ -385,7 +385,7 @@ private struct BackgroundTaskRow: View {
 
     private var stopButton: some View {
         IconButton(
-            task.id.hasPrefix(ChatTasks.backgroundTaskPrefix) ? "Stop this command" : "Stop the agent's work (⌘.)",
+            task.id.hasPrefix(ChatTasks.backgroundTaskPrefix) ? "Stop this command" : "Stop the agent’s work (⌘.)",
             systemImage: "stop.fill",
             size: 20,
             action: stop
@@ -541,23 +541,21 @@ private struct FinishedTaskRow: View {
     }
 }
 
-/// What a helper agent found, as it reported it.
+/// What a helper agent found, as it reported it. Helpers write Markdown, so it's shown like
+/// a reply, in full, and scrolls once it's long.
 private struct ReportDetails: View {
     let report: String
 
-    private static let lineCount = 40
-
     var body: some View {
-        let lines = report.split(separator: "\n", omittingEmptySubsequences: false)
-        let shown = lines.count > Self.lineCount
-            ? lines.prefix(Self.lineCount).joined(separator: "\n") + "\n…"
-            : report
-
-        Text(shown.isEmpty ? "No report" : shown)
-            .font(.system(size: 12))
-            .foregroundStyle(shown.isEmpty ? Color.mayuTertiary : Color.mayuSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
+        if report.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text("No report")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.mayuTertiary)
+        } else {
+            FittingScrollView(maxHeight: 320) {
+                MarkdownView(text: report)
+            }
+        }
     }
 }
 

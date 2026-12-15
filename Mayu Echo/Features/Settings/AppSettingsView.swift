@@ -126,6 +126,9 @@ struct SettingsOverlay: View {
                         width: min(max(proxy.size.width - 80, 600), 1_000),
                         height: min(max(proxy.size.height - 56, 440), 760)
                     )
+                    // Switches and sliders in the app's ink, not the accent colour chosen in
+                    // System Settings.
+                    .tint(Color.mayuInk)
                     .mayuPopIn()
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -522,6 +525,10 @@ private struct NotificationSettings: View {
             }
         }
         .task { isAllowed = await AttentionAlert.isAllowed() }
+        // Back from System Settings, where they may just have been allowed.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { isAllowed = await AttentionAlert.isAllowed() }
+        }
     }
 
     private var notificationDetail: String {
@@ -584,13 +591,13 @@ private struct PrivacySettings: View {
                     Button("Delete All…", role: .destructive) {
                         isConfirmingDelete = true
                     }
-                    .buttonStyle(.mayuSecondary)
+                    .buttonStyle(.mayuDestructive)
                     .disabled(chatCount == 0)
                 }
             }
         }
         .confirmationDialog(
-            "Delete all \(chatCount) chats?",
+            chatCount == 1 ? "Delete your chat?" : "Delete all \(chatCount) chats?",
             isPresented: $isConfirmingDelete,
             titleVisibility: .visible
         ) {
@@ -910,7 +917,7 @@ private struct AgentSettings: View {
 
             SettingsSection(
                 "Web",
-                footer: "Each chat uses only its own connection, never another one's key. Chats with a Google model search Google through their own connection, and Google counts the searches toward its usage. Every other chat, including ones with a model on this Mac, searches DuckDuckGo from your Mac, with no key. Pages are opened from your Mac, without your cookies. Addresses on this Mac or your local network are never opened."
+                footer: "Each chat uses only its own connection, never another one’s key. Chats with a Google model search Google through their own connection, and Google counts the searches toward its usage. Every other chat, including ones with a model on this Mac, searches DuckDuckGo from your Mac, with no key. Pages are opened from your Mac, without your cookies. Addresses on this Mac or your local network are never opened."
             ) {
                 SettingsToggleRow(
                     "Search the web and open pages",

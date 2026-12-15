@@ -526,7 +526,7 @@ struct MessageComposer: View {
             if let attachment {
                 addAttachment(attachment)
             } else {
-                showNotice("Couldn't read the pasted image.")
+                showNotice("Couldn’t read the pasted image.")
             }
         }
 

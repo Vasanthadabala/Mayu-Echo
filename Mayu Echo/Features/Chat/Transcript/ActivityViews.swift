@@ -257,7 +257,8 @@ struct ActivityRow: View {
                 .buttonStyle(.plain)
                 // Not disabled, because that would fade the step the agent is working on.
                 .allowsHitTesting(step.result != nil)
-                .help(step.isEdit ? "Review this change" : (step.result == nil ? "" : "Show the result"))
+                // The title too: it's cut short in the middle when it's long.
+                .help(step.isEdit ? "Review this change: \(title)" : (step.result == nil ? title : "Show the result: \(title)"))
 
                 // A file the agent created has no earlier version to undo to. Restoring the
                 // checkpoint removes it instead.
@@ -274,10 +275,20 @@ struct ActivityRow: View {
             .onHover { isHovered = $0 }
 
             if isExpanded, let result = step.result {
-                CommandOutputView(text: result.content)
-                    .mayuCard(fill: .mayuCode, radius: 10)
-                    .padding(.leading, 23)
-                    .padding(.bottom, 6)
+                Group {
+                    if step.call.name == SubAgents.toolName {
+                        // The helpers' reports are Markdown, like a reply.
+                        FittingScrollView(maxHeight: 420) {
+                            MarkdownView(text: result.content)
+                                .padding(14)
+                        }
+                    } else {
+                        CommandOutputView(text: result.content)
+                    }
+                }
+                .mayuCard(fill: .mayuCode, radius: 10)
+                .padding(.leading, 23)
+                .padding(.bottom, 6)
             }
         }
         // The path is there once a change has been made, and gone again once it's undone.

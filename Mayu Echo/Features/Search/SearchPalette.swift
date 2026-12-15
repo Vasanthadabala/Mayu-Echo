@@ -12,6 +12,8 @@ struct SearchPaletteOverlay: View {
     @Environment(\.modelContext) private var modelContext
     @State private var query = ""
     @State private var results: [SearchResult] = []
+    /// What `results` are for. They arrive a moment after the text changes.
+    @State private var searchedQuery = ""
     @State private var highlightedIndex = 0
     @FocusState private var isFieldFocused: Bool
 
@@ -73,10 +75,20 @@ struct SearchPaletteOverlay: View {
             Hairline()
 
             if results.isEmpty {
-                Text(query.isEmpty ? "Your chats will appear here" : "No results for “\(query)”")
-                    .font(.mayuLabel)
-                    .foregroundStyle(Color.mayuSecondary)
-                    .frame(maxWidth: .infinity, minHeight: 88)
+                Group {
+                    if query.isEmpty {
+                        Text("Your chats will appear here")
+                    } else if isCurrent {
+                        Text("No results for “\(trimmedQuery)”")
+                    } else {
+                        // Still searching: "No results" would be about the last search.
+                        InlineSpinner()
+                            .accessibilityLabel("Searching")
+                    }
+                }
+                .font(.mayuLabel)
+                .foregroundStyle(Color.mayuSecondary)
+                .frame(maxWidth: .infinity, minHeight: 88)
             } else {
                 resultList
             }
@@ -136,8 +148,17 @@ struct SearchPaletteOverlay: View {
         item.folder?.name ?? item.parentProjectPath.map { ($0 as NSString).lastPathComponent }
     }
 
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether the results are for what's typed now, not for an earlier search.
+    private var isCurrent: Bool {
+        searchedQuery == trimmedQuery
+    }
+
     private func search() async {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimmedQuery
 
         if !text.isEmpty {
             // Searching every message takes a moment, so wait for a pause in typing.
@@ -150,6 +171,7 @@ struct SearchPaletteOverlay: View {
 
         guard !text.isEmpty else {
             results = items.prefix(Self.maximumResults).map { SearchResult(item: $0, snippet: nil) }
+            searchedQuery = text
             highlightedIndex = 0
             return
         }
@@ -175,6 +197,7 @@ struct SearchPaletteOverlay: View {
         }
 
         results = found
+        searchedQuery = text
         highlightedIndex = 0
     }
 
@@ -231,7 +254,8 @@ struct SearchPaletteOverlay: View {
     }
 
     private func openHighlighted() {
-        if results.indices.contains(highlightedIndex) {
+        // Not a result of an earlier search, which Return would open by surprise.
+        if isCurrent, results.indices.contains(highlightedIndex) {
             open(results[highlightedIndex])
         }
     }
@@ -271,12 +295,14 @@ private struct SearchResultRow: View {
                     Text(result.item.title)
                         .font(.mayuLabel)
                         .lineLimit(1)
+                        .help(result.item.title)
 
                     if let detail = result.snippet ?? placeName {
                         Text(detail)
                             .font(.mayuCaption)
                             .foregroundStyle(Color.mayuSecondary)
                             .lineLimit(1)
+                            .help(detail)
                     }
                 }
 

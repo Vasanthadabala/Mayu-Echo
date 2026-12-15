@@ -1,3 +1,4 @@
+import SwiftData
 import SwiftUI
 
 /// The conversation. Follows new text as it arrives, unless the user has scrolled up.
@@ -32,6 +33,14 @@ struct TranscriptView: View {
     /// down could land on an empty stretch and the chat looked blank. Showing the latest items
     /// in pages keeps a long chat quick to open without guessing.
     private static let pageSize = 40
+    /// How far the shown items grow as new ones arrive, before the oldest drop off the top.
+    private static let growthLimit = 160
+
+    /// Which chat is open and how long it is.
+    private struct ShownKey: Equatable {
+        let chat: PersistentIdentifier?
+        let count: Int
+    }
 
     private struct ScrollMetrics: Equatable {
         let contentHeight: CGFloat
@@ -203,9 +212,16 @@ struct TranscriptView: View {
                 settlesUntil = Date().addingTimeInterval(Self.settlingTime)
             }
         }
-        .onChange(of: viewModel.activeChatID) {
-            // Another chat starts with its latest messages.
-            shownCount = Self.pageSize
+        .onChange(of: ShownKey(chat: viewModel.activeChatID, count: allItems.count)) { old, new in
+            if old.chat != new.chat {
+                // Another chat starts with its latest messages.
+                shownCount = Self.pageSize
+            } else if new.count > old.count, shownCount < Self.growthLimit {
+                // New items add to what's shown instead of pushing the oldest rows out, which
+                // closed whatever was open in them and moved the text for anyone reading
+                // further up. Only up to a point, so a long run of agent work stays quick.
+                shownCount = min(shownCount + new.count - old.count, Self.growthLimit)
+            }
         }
         // Also as the conversation appears, when a search opened the chat at a message.
         .onChange(of: findTarget, initial: true) {
@@ -258,13 +274,10 @@ struct TranscriptView: View {
         } label: {
             Label(count == 1 ? "Show 1 earlier message" : "Show \(count) earlier messages", systemImage: "arrow.up")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.mayuSecondary)
                 .padding(.horizontal, 12)
                 .frame(height: 28)
-                .background(Color.mayuFill, in: .capsule)
-                .contentShape(.capsule)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.mayuChip)
         .frame(maxWidth: .infinity)
         .padding(.bottom, 18)
     }

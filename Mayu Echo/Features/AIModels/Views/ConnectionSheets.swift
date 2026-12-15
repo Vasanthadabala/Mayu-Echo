@@ -107,6 +107,8 @@ struct SetupSheet<Content: View>: View {
                 }
             }
         }
+        // With only Done, there's no Cancel for Escape to press.
+        .onExitCommand { dismiss() }
         .frame(width: 500, height: height)
     }
 }
@@ -181,7 +183,7 @@ private struct ProviderPickerSection: View {
 /// A link to where a provider's keys are made, after a note that the key stays on this Mac.
 private struct KeyFooter: View {
     let url: URL?
-    var note = "Saved in your Mac’s Keychain."
+    var note = "Saved in your Mac’s keychain."
     var linkTitle = "Get a key"
 
     var body: some View {
@@ -264,7 +266,7 @@ struct APIProviderEditorSheet: View {
             Section {
                 APIKeyField(key: $draft.apiKey, prompt: config.isLocalServer ? "Optional" : "Required")
             } footer: {
-                Text("Saved in your Mac’s Keychain. Servers on this Mac usually don’t need one.")
+                Text("Saved in your Mac’s keychain. Servers on this Mac usually don’t need one.")
             }
 
             Section {
@@ -924,7 +926,7 @@ struct VertexAISetupSheet: View {
         if auth == .apiKey {
             KeyFooter(
                 url: GoogleAI.vertexKeyPageURL,
-                note: "A Vertex AI API key from Google Cloud. Saved in your Mac’s Keychain."
+                note: "A Vertex AI API key from Google Cloud. Saved in your Mac’s keychain."
             )
         } else {
             VStack(alignment: .leading, spacing: 4) {
@@ -935,7 +937,7 @@ struct VertexAISetupSheet: View {
 
                 KeyFooter(
                     url: GoogleAI.serviceAccountHelpURL,
-                    note: "The JSON key from Google Cloud. It’s saved in your Mac’s Keychain, and the account needs the Vertex AI User role.",
+                    note: "The JSON key from Google Cloud. It’s saved in your Mac’s keychain, and the account needs the Vertex AI User role.",
                     linkTitle: "How to create one"
                 )
             }

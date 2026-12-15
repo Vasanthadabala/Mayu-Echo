@@ -52,7 +52,7 @@ struct UserMessageView: View, Equatable {
                     .fixedSize(horizontal: attachments.count < 5, vertical: true)
             }
 
-            if isEditing {
+            if isEditing, canEdit {
                 editor
             } else {
                 if !message.content.isEmpty {
@@ -92,6 +92,13 @@ struct UserMessageView: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .trailing)
         .contentShape(.rect)
         .onHover { isHovered = $0 }
+        // Sending something else meanwhile means this message can't be edited any more.
+        // Its Send would delete the messages after it.
+        .onChange(of: canEdit) {
+            if !canEdit {
+                isEditing = false
+            }
+        }
     }
 
     private var editor: some View {
@@ -174,6 +181,9 @@ struct AssistantMessageView: View, Equatable {
                         .font(.mayuCaption)
                         .monospacedDigit()
                         .foregroundStyle(Color.mayuTertiary)
+                        // One line, so a narrow column doesn't push it out of its row.
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.leading, 6)
                         .help(stats?.details ?? "")
                 }

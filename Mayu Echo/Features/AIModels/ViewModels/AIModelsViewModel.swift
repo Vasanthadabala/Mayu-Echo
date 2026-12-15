@@ -102,7 +102,10 @@ final class AIModelsViewModel: ObservableObject {
     }
 
     func deleteDownloadedModel(_ model: LLMModel) {
-        guard state(for: model) == .downloaded else {
+        // Also one that's on disk but failed to load: deleting it is how to start over.
+        let isFailedLoad = if case .failed = state(for: model) { model.isDownloaded } else { false }
+
+        guard state(for: model) == .downloaded || isFailedLoad else {
             return
         }
 

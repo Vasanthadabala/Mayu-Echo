@@ -166,7 +166,7 @@ private struct RecentTaskRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("Show in Tasks")
+        .help("Show in Background tasks")
     }
 
     private var title: String {

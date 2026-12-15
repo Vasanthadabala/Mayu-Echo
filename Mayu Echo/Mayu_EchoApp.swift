@@ -75,6 +75,10 @@ final class MayuAppDelegate: NSObject, NSApplicationDelegate {
     static var storeProblem: (reason: String, movedTo: URL)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !AppEnvironment.isRunningTests {
+            TitleBarDoubleClick.install()
+        }
+
         guard let problem = Self.storeProblem else {
             return
         }
@@ -123,6 +127,11 @@ final class MayuAppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             return nil
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // The quit dialog promises that what's been done is kept.
+        ChatSessionViewModel.stopAllForQuit()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

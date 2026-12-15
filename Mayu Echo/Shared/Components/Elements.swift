@@ -3,7 +3,7 @@ import SwiftUI
 /// A short label, like a status or a type.
 struct Tag: View {
     let text: String
-    var color: Color = .secondary
+    var color: Color = .mayuSecondary
 
     var body: some View {
         Text(text)

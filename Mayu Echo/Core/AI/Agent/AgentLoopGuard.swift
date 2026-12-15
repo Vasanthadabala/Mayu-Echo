@@ -9,8 +9,16 @@ nonisolated enum AgentLoopGuard {
     static let stepLimit = 200
 
     /// What a step asked for. Two steps with the same signature made the same requests.
+    ///
+    /// Checking on a background command is the same request each time, with a different
+    /// answer: an agent waiting for a build or a server to start isn't going round in
+    /// circles. Those steps never match one another.
     static func signature(of calls: [ToolCallRequest]) -> String {
-        calls
+        if calls.contains(where: { $0.name == BackgroundCommandTools.readToolName }) {
+            return UUID().uuidString
+        }
+
+        return calls
             .map { "\($0.name)\u{1F}\($0.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines))" }
             .sorted()
             .joined(separator: "\u{1E}")

@@ -884,7 +884,7 @@ struct ChatView: View {
 
     private func deletionMessage(for item: Item) -> String {
         guard item.isProject else {
-            return "This deletes the chat and all its messages. You can't undo this."
+            return "This deletes the chat and all its messages. You can’t undo this."
         }
 
         let count = chats(in: item).count
@@ -892,7 +892,7 @@ struct ChatView: View {
 
         return count == 0
             ? keepsFiles
-            : "This also deletes its \(count) chat\(count == 1 ? "" : "s"), which you can't undo. \(keepsFiles)"
+            : "This also deletes its \(count) chat\(count == 1 ? "" : "s"), which you can’t undo. \(keepsFiles)"
     }
 
     /// Asks before deleting. A second request is ignored while the first is still being

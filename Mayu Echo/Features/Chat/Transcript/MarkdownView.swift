@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Shows Markdown.
@@ -66,8 +67,9 @@ struct MarkdownView: View {
     private func spacing(before block: MarkdownBlock, after previous: MarkdownBlock) -> CGFloat {
         switch (previous, block) {
         case (.listItem, .listItem): return 6
-        case (_, .heading(let level, _)): return level <= 2 ? 24 : 18
-        case (.heading, _): return 8
+        case (_, .heading(let level, _)): return level <= 2 ? 30 : 20
+        // Room for the rule under a large heading.
+        case (.heading(let level, _), _): return level <= 2 ? 20 : 8
         case (_, .code), (.code, _), (_, .table), (.table, _): return 14
         case (_, .rule), (.rule, _): return 18
         default: return 12
@@ -75,38 +77,12 @@ struct MarkdownView: View {
     }
 }
 
+/// A block that stands on its own. Text blocks are drawn together by `SelectableText`.
 private struct MarkdownBlockView: View {
     let block: MarkdownBlock
 
     var body: some View {
         switch block {
-        case .heading(let level, let text):
-            InlineText(text, font: headingFont(level))
-                .padding(.bottom, level == 1 ? 2 : 0)
-                .accessibilityAddTraits(.isHeader)
-
-        case .paragraph(let text):
-            InlineText(text)
-
-        case .listItem(let marker, let depth, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                ListMarkerView(marker: marker)
-                    .frame(minWidth: 18, alignment: .trailing)
-
-                InlineText(text)
-            }
-            .padding(.leading, CGFloat(depth) * 22)
-
-        case .quote(let text):
-            InlineText(text)
-                .foregroundStyle(Color.mayuSecondary)
-                .padding(.leading, 14)
-                .overlay(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.mayuOutline)
-                        .frame(width: 3)
-                }
-
         case .code(let language, let text, let isClosed):
             CodeBlockView(language: language, code: text, isComplete: isClosed)
 
@@ -115,61 +91,43 @@ private struct MarkdownBlockView: View {
 
         case .rule:
             Hairline()
+
+        case .heading, .paragraph, .listItem, .quote:
+            EmptyView()
         }
-    }
-
-    private func headingFont(_ level: Int) -> Font {
-        switch level {
-        case 1: return .system(size: 20, weight: .semibold)
-        case 2: return .system(size: 17, weight: .semibold)
-        case 3: return .system(size: 15, weight: .semibold)
-        default: return .system(size: 14, weight: .semibold)
-        }
-    }
-}
-
-private struct ListMarkerView: View {
-    let marker: MarkdownBlock.ListMarker
-
-    var body: some View {
-        switch marker {
-        case .bullet:
-            Text("•")
-                .foregroundStyle(Color.mayuSecondary)
-        case .number(let number):
-            Text("\(number).")
-                .monospacedDigit()
-                .foregroundStyle(Color.mayuSecondary)
-        case .task(let isDone):
-            Image(systemName: isDone ? "checkmark.square.fill" : "square")
-                .font(.system(size: 12))
-                .foregroundStyle(Color.mayuSecondary)
-                .accessibilityLabel(isDone ? "Done" : "Not done")
-        }
-    }
-}
-
-/// Text with bold, italic, `code`, and links.
-private struct InlineText: View {
-    let text: String
-    let font: Font
-
-    init(_ text: String, font: Font = .mayuBody) {
-        self.text = text
-        self.font = font
-    }
-
-    var body: some View {
-        Text(InlineMarkdown.attributed(text))
-            .font(font)
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 enum InlineMarkdown {
+    /// A table's cells are read again whenever its width changes, and on every update while
+    /// a reply streams.
+    private static let cache: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 2_000
+        return cache
+    }()
+
+    private final class Box {
+        let value: AttributedString
+
+        init(_ value: AttributedString) {
+            self.value = value
+        }
+    }
+
     static func attributed(_ text: String) -> AttributedString {
+        if let cached = cache.object(forKey: text as NSString) {
+            return cached.value
+        }
+
+        let styled = parse(text)
+        cache.setObject(Box(styled), forKey: text as NSString)
+        return styled
+    }
+
+    private static func parse(_ text: String) -> AttributedString {
+        // `<br>` is the only way to break a line inside a cell.
+        let text = text.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
@@ -202,8 +160,16 @@ private struct MarkdownTableView: View {
     let headers: [String]
     let rows: [[String]]
 
+    /// The width the reply offers, so the table can fill it.
+    @State private var available: CGFloat = 0
+
+    /// The columns whose "High" and "Low" are severities, going by their headings.
+    private var severityColumns: Set<Int> {
+        Set(headers.indices.filter { Severity.isColumn(headers[$0]) })
+    }
+
     var body: some View {
-        let widths = headers.indices.map(columnWidth)
+        let widths = TableLayout.columnWidths(natural: headers.indices.map(naturalWidth), available: available)
 
         ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 0) {
@@ -219,26 +185,142 @@ private struct MarkdownTableView: View {
             .mayuCard(fill: .mayuSurface, radius: 10)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
     }
 
     private func row(_ cells: [String], widths: [CGFloat], isHeader: Bool) -> some View {
         HStack(alignment: .top, spacing: 0) {
             ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
-                Text(InlineMarkdown.attributed(cell))
-                    .font(.system(size: 13, weight: isHeader ? .semibold : .regular))
-                    .lineSpacing(2)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(width: widths[index], alignment: .leading)
+                Group {
+                    if !isHeader, severityColumns.contains(index), let label = Severity.label(cell) {
+                        SeverityBadge(word: label.word, severity: label.severity)
+                    } else {
+                        Text(InlineMarkdown.attributed(cell))
+                            .font(.system(size: isHeader ? 12 : 13, weight: isHeader ? .semibold : .regular))
+                            .foregroundStyle(isHeader ? Color.mayuSecondary : Color.primary)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, Self.cellPadding)
+                .padding(.vertical, isHeader ? 8 : 10)
+                .frame(width: index < widths.count ? widths[index] : 120, alignment: .leading)
             }
         }
     }
 
-    /// Based on the longest cell, within limits.
-    private func columnWidth(_ column: Int) -> CGFloat {
-        let longest = ([headers] + rows).map { $0[column].count }.max() ?? 0
-        return min(max(CGFloat(longest) * 7 + 28, 96), 300)
+    static let cellPadding: CGFloat = 12
+
+    /// The width a column takes with every cell on one line.
+    private func naturalWidth(_ column: Int) -> CGFloat {
+        let cells = ([headers] + rows).compactMap { column < $0.count ? $0[column] : nil }
+        let font = NSFont.systemFont(ofSize: 13)
+        let isSeverity = column < headers.count && Severity.isColumn(headers[column])
+        let widest = cells.map { cell -> CGFloat in
+            let key = "\(isSeverity)\u{1}\(cell)" as NSString
+
+            // Measured once: the table asks again on every change of width.
+            if let width = Self.widths.object(forKey: key) {
+                return CGFloat(width.doubleValue)
+            }
+
+            let text = MarkdownText.inline(cell, font: font, color: .labelColor)
+            // A badge's capsule is wider than its word.
+            let width = ceil(text.size().width) + (isSeverity && Severity.label(cell) != nil ? 16 : 0)
+            Self.widths.setObject(NSNumber(value: Double(width)), forKey: key)
+            return width
+        }.max() ?? 0
+
+        return widest + Self.cellPadding * 2
+    }
+
+    private static let widths: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 4_000
+        return cache
+    }()
+}
+
+/// How wide a table's columns are.
+nonisolated enum TableLayout {
+    /// Fills the width offered. Columns that fit on one line keep their width, and the others
+    /// share what's left, so a long column wraps instead of a short one. When even that's too
+    /// wide, the table scrolls sideways.
+    ///
+    /// - Parameter available: Zero before the width is known.
+    static func columnWidths(natural: [CGFloat], available: CGFloat) -> [CGFloat] {
+        guard !natural.isEmpty else {
+            return []
+        }
+
+        guard available > 0 else {
+            return natural.map { min($0, 300) }
+        }
+
+        let total = natural.reduce(0, +)
+
+        // A small table stays compact instead of spreading a few words across the reply.
+        if total <= available * 0.6 {
+            return natural
+        }
+
+        // Everything fits: the extra goes to the columns in proportion to their width.
+        if total <= available {
+            return natural.map { $0 + (available - total) * $0 / total }
+        }
+
+        // Too wide: the narrow columns keep their width and the rest share what's left, but
+        // none goes below a readable width.
+        var widths = natural
+        var open = Set(natural.indices)
+        var budget = available
+
+        while !open.isEmpty {
+            let share = budget / CGFloat(open.count)
+            let fitting = open.filter { natural[$0] <= share }
+
+            if fitting.isEmpty {
+                for index in open {
+                    widths[index] = max(share, min(natural[index], 140))
+                }
+
+                break
+            }
+
+            for index in fitting {
+                widths[index] = natural[index]
+                budget -= natural[index]
+                open.remove(index)
+            }
+        }
+
+        return widths
+    }
+}
+
+/// "High", "Medium" or "Low" in a table, as a coloured label.
+private struct SeverityBadge: View {
+    let word: String
+    let severity: Severity
+
+    var body: some View {
+        Text(word)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(color.opacity(severity == .high || severity == .medium ? 0.14 : 0.1), in: Capsule())
+            .fixedSize()
+            .accessibilityLabel("Severity: \(word)")
+    }
+
+    private var color: Color {
+        switch severity {
+        case .high: .mayuRemoved
+        case .medium: .mayuCaution
+        case .low: .mayuSecondary
+        case .info: .mayuTertiary
+        }
     }
 }

@@ -57,8 +57,12 @@ struct StatusTray: View {
     private var rows: some View {
         if let error = viewModel.turnError {
             TrayMessage(text: error, isError: true, dismiss: viewModel.dismissError) {
-                Button("Try Again", action: viewModel.retry)
+                // With steps already done, it carries on from the one that failed.
+                Button(viewModel.retryContinues ? "Continue" : "Try Again", action: viewModel.retry)
                     .buttonStyle(.mayuSecondary)
+                    .help(viewModel.retryContinues
+                        ? "Carry on from where it stopped. What’s been done is kept."
+                        : "Send the message again")
             }
         }
 
@@ -140,6 +144,8 @@ private struct TrayMessage<Actions: View>: View {
 
             Text(text)
                 .lineLimit(5)
+                // The rest of a long error, which stops at five lines.
+                .help(text)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -250,6 +256,7 @@ private struct QueuedPromptRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(prompt.text)
 
             if !prompt.attachments.isEmpty {
                 HStack(spacing: 3) {
@@ -316,6 +323,7 @@ private struct LiveCommandRow: View {
                     .font(.mayuCodeText)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(command.command)
 
                 Spacer(minLength: 8)
 

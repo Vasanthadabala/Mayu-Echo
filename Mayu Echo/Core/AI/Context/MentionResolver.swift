@@ -78,6 +78,15 @@ nonisolated enum MentionResolver {
                 return nil
             }
 
+            // Nor is pasted code like `@Environment(\.dismiss)` or a package name like
+            // `@types/node`: a mistyped path has no brackets or quotes, and its folder exists.
+            let folder = (fullPath as NSString).deletingLastPathComponent
+
+            guard path.rangeOfCharacter(from: CharacterSet(charactersIn: "()\\\"'<>{}[]=,;")) == nil,
+                  ProjectFileAccess.kind(atPath: folder, bookmarkData: bookmarkData) == .directory else {
+                return nil
+            }
+
             return "--- \(path) ---\n[Not attached: no file or folder with this path was found.]"
 
         case .directory:

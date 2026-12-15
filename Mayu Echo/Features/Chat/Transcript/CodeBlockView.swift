@@ -328,8 +328,35 @@ struct HighlightedCode: View {
         return text
     }
 
+    /// A diff's lines in the colours for added and removed, the one place in code where
+    /// colour means something.
+    static func styledDiff(_ code: String) -> AttributedString {
+        let lines = code.components(separatedBy: "\n")
+
+        return lines.enumerated().reduce(into: AttributedString()) { result, line in
+            var piece = AttributedString(line.element + (line.offset < lines.count - 1 ? "\n" : ""))
+
+            if line.element.hasPrefix("+++") || line.element.hasPrefix("---") || line.element.hasPrefix("diff ")
+                || line.element.hasPrefix("index ") {
+                piece.foregroundColor = .mayuSecondary
+            } else if line.element.hasPrefix("@@") {
+                piece.foregroundColor = .mayuTertiary
+            } else if line.element.hasPrefix("+") {
+                piece.foregroundColor = .mayuAdded
+            } else if line.element.hasPrefix("-") {
+                piece.foregroundColor = .mayuRemoved
+            }
+
+            result += piece
+        }
+    }
+
     private static func styled(_ code: String, language: String) -> AttributedString {
-        SyntaxHighlighter.tokens(in: code, language: language).reduce(into: AttributedString()) { result, token in
+        if ["diff", "patch"].contains(language.lowercased()) {
+            return styledDiff(code)
+        }
+
+        return SyntaxHighlighter.tokens(in: code, language: language).reduce(into: AttributedString()) { result, token in
             var piece = AttributedString(token.text)
 
             switch token.kind {
@@ -338,7 +365,7 @@ struct HighlightedCode: View {
             case .keyword:
                 piece.font = .system(size: 12.5, weight: .bold, design: .monospaced)
             case .string:
-                piece.foregroundColor = .secondary
+                piece.foregroundColor = .mayuSecondary
             case .comment:
                 piece.foregroundColor = .mayuTertiary
                 piece.font = .system(size: 12.5, design: .monospaced).italic()

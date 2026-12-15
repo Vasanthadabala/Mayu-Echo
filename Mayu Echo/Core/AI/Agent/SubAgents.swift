@@ -35,6 +35,43 @@ nonisolated enum SubAgents {
         let steps: Int
     }
 
+    /// Where a helper had got to when it was cut short: its conversation so far, with
+    /// everything it read. With this it carries on from there instead of starting again.
+    struct Checkpoint: Sendable {
+        let messages: [LLMMessage]
+        let steps: Int
+    }
+
+    /// How a helper ended.
+    struct Outcome: Sendable {
+        let report: Report
+        /// Set when it didn't finish and has something to carry on from.
+        var checkpoint: Checkpoint?
+        /// Set when it stopped because nothing got through for minutes (see
+        /// `NetworkRetry.patience`). The agent that started it would only run into the same
+        /// trouble, so the whole turn stops there.
+        var stalled: String?
+    }
+
+    /// How a helper is told apart when it's run again: by its title, whatever the case or
+    /// spacing.
+    static func key(for title: String) -> String {
+        title.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// The conversation as far as it's whole. A helper can be cut short between running the
+    /// tools of one step, which leaves calls without results. Those are dropped, and the
+    /// step is asked for again.
+    static func resumable(_ messages: [LLMMessage]) -> [LLMMessage] {
+        guard let index = messages.lastIndex(where: { $0.role == .assistant }),
+              let calls = messages[index].toolCalls, !calls.isEmpty else {
+            return messages
+        }
+
+        let answered = Set(messages[index...].compactMap(\.toolCallID))
+        return calls.allSatisfy { answered.contains($0.id) } ? messages : Array(messages[..<index])
+    }
+
     // MARK: - The tool
 
     static let schema: [String: Any] = [
@@ -138,11 +175,20 @@ nonisolated enum SubAgents {
 
     /// What the agent gets back, and what the chat keeps. Each report has a heading the Tasks
     /// panel reads back.
-    static func resultText(_ reports: [Report]) -> String {
+    ///
+    /// - Parameter resumable: The titles of helpers that were cut short and can carry on.
+    static func resultText(_ reports: [Report], resumable: Set<String> = []) -> String {
         let finished = reports.filter { $0.status == .done }.count
         var text = reports.count == 1
             ? (finished == 1 ? "The helper agent finished." : "The helper agent didn't finish.")
             : "\(finished) of \(reports.count) helper agents finished."
+
+        let unfinished = reports.filter { $0.status != .done && resumable.contains(key(for: $0.title)) }
+
+        if !unfinished.isEmpty {
+            let titles = unfinished.map { "\"\($0.title)\"" }.joined(separator: ", ")
+            text += " Cut short, with what they had read kept: \(titles). To let them carry on from where they stopped, call \(toolName) again with only those agents, each with exactly the same title. Don't run the finished ones again: their reports below are complete."
+        }
 
         for (index, report) in reports.enumerated() {
             let body = report.text.count > maximumReportLength

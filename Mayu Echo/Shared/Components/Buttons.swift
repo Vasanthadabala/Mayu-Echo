@@ -80,10 +80,41 @@ struct MayuButtonStyle: ButtonStyle {
     }
 }
 
+/// A quiet capsule in the flow of content, like "Show earlier messages". The label sets its
+/// own font and size.
+struct MayuChipStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Chip(configuration: configuration)
+    }
+
+    private struct Chip: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+
+        var body: some View {
+            let isHighlighted = isHovered || configuration.isPressed
+
+            configuration.label
+                .foregroundStyle(isHighlighted ? Color.primary : Color.mayuSecondary)
+                .background(isHighlighted ? Color.mayuFillStrong : Color.mayuFill, in: .capsule)
+                .contentShape(.capsule)
+                .mayuPressFeedback(configuration.isPressed)
+                .onHover { isHovered = $0 }
+                .animation(.mayuQuick, value: isHovered)
+        }
+    }
+}
+
+extension ButtonStyle where Self == MayuChipStyle {
+    static var mayuChip: MayuChipStyle { MayuChipStyle() }
+}
+
 extension ButtonStyle where Self == MayuButtonStyle {
     static var mayuPrimary: MayuButtonStyle { MayuButtonStyle(kind: .primary) }
     static var mayuSecondary: MayuButtonStyle { MayuButtonStyle(kind: .secondary) }
     static var mayuQuiet: MayuButtonStyle { MayuButtonStyle(kind: .quiet) }
+    /// For an action that deletes something.
+    static var mayuDestructive: MayuButtonStyle { MayuButtonStyle(kind: .destructive) }
 }
 
 /// For a button that draws itself, like the send button. It only shrinks a little while

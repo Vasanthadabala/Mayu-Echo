@@ -239,6 +239,8 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
 
         storeDraft()
         resetEditing()
+        // The last file's unsaved dot doesn't belong to this one, which hasn't loaded yet.
+        isDirty = false
 
         self.path = path
         self.projectPath = projectPath
@@ -258,6 +260,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         guard let loaded else {
             setText("")
             content = .unavailable
+            updateDirty()
             return
         }
 
@@ -292,6 +295,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         path = nil
         setText("")
         content = .none
+        isDirty = false
     }
 
     /// The text as the user sees it, without a suggestion or an edit being reviewed.

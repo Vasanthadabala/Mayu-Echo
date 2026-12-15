@@ -267,6 +267,8 @@ nonisolated struct ResponsesStream {
     }
 
     private static func failure(in json: [String: Any]) -> LLMEngineError {
-        .apiError(RemoteAPIEngine.errorMessage(in: json) ?? stoppedMessage)
+let message = RemoteAPIEngine.errorMessage(in: json) ?? stoppedMessage
+        // The server's own trouble is worth another try; a request it can't accept isn't.
+        return RemoteAPIEngine.isServerFault(json) ? .serverBusy(message) : .apiError(message)
     }
 }
