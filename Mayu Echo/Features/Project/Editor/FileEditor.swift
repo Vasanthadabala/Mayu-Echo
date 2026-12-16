@@ -30,7 +30,7 @@ struct FileEditor: View {
             }
 
             if let error = editor.saveError {
-                notice(error, action: "Try Again") { editor.save() }
+                notice(error, action: "Try Again", isError: true) { editor.save() }
             }
 
             ZStack(alignment: .bottom) {
@@ -174,11 +174,16 @@ struct FileEditor: View {
         .frame(height: 24)
     }
 
-    private func notice(_ text: String, action: String, perform: @escaping () -> Void) -> some View {
+    private func notice(
+        _ text: String,
+        action: String,
+        isError: Bool = false,
+        perform: @escaping () -> Void
+    ) -> some View {
         HStack(spacing: 8) {
             Text(text)
                 .font(.mayuCaption)
-                .foregroundStyle(Color.mayuSecondary)
+                .foregroundStyle(isError ? Color.mayuRemoved : Color.mayuSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 8)

@@ -382,14 +382,21 @@ struct SidebarChatRow: View {
 
     var body: some View {
         if renamingID == chat.persistentModelID {
-            SidebarRenameField(
-                title: chat.title,
-                commit: {
-                    renamingID = nil
-                    rename($0)
-                },
-                cancel: { renamingID = nil }
-            )
+            // The icon stays, so the name doesn't jump sideways when renaming starts.
+            HStack(spacing: SidebarMetrics.iconSpacing) {
+                if style == .icon {
+                    SidebarIcon(systemImage: "bubble")
+                }
+
+                SidebarRenameField(
+                    title: chat.title,
+                    commit: {
+                        renamingID = nil
+                        rename($0)
+                    },
+                    cancel: { renamingID = nil }
+                )
+            }
             .modifier(SidebarRowFrame(isSelected: true, indent: indent))
         } else {
             row
@@ -592,6 +599,7 @@ struct SidebarProjectRow: View {
     var body: some View {
         Group {
             if renamingID == project.persistentModelID {
+                // The heading's own size and height, so the list below doesn't move.
                 SidebarRenameField(
                     title: project.title,
                     commit: {
@@ -600,7 +608,14 @@ struct SidebarProjectRow: View {
                     },
                     cancel: { renamingID = nil }
                 )
-                .modifier(SidebarRowFrame(isSelected: true))
+                .font(.system(size: 12.5, weight: .medium))
+                .padding(.horizontal, SidebarMetrics.rowPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: SidebarMetrics.headingHeight)
+                .background(
+                    Color.mayuFill,
+                    in: .rect(cornerRadius: SidebarMetrics.rowRadius, style: .continuous)
+                )
             } else {
                 row
             }

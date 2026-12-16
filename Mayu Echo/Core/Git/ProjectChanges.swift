@@ -123,6 +123,16 @@ final class ProjectChangesViewModel: ObservableObject {
     @Published private(set) var isCommitting = false
     /// The result of the last git action, shown in the panel.
     @Published var actionMessage: String?
+    /// False from when a project is chosen until Git has answered once, so the panel doesn't
+    /// say everything is committed before it knows. It changes once per project.
+    @Published private(set) var hasLoaded = true
+
+    static let committedMessage = "Committed."
+
+    /// Whether `actionMessage` is Git's account of what went wrong.
+    var actionFailed: Bool {
+        actionMessage != nil && actionMessage != Self.committedMessage
+    }
 
     private var projectPath: String?
     private var bookmarkData: Data?
@@ -145,6 +155,7 @@ final class ProjectChangesViewModel: ObservableObject {
         refreshTask?.cancel()
         pollingTask?.cancel()
         actionMessage = nil
+        hasLoaded = projectPath == nil
 
         guard let projectPath else {
             snapshot = .empty
@@ -187,6 +198,10 @@ final class ProjectChangesViewModel: ObservableObject {
             }
 
             self.isLoading = false
+
+            if !self.hasLoaded {
+                self.hasLoaded = true
+            }
         }
     }
 
@@ -239,7 +254,10 @@ final class ProjectChangesViewModel: ObservableObject {
                 GitClient.hasCommits(projectPath, bookmarkData: bookmark)
             }.value
 
-            self?.runAction([Self.unstageCommand([file.path], hasCommits: hasCommits)])
+            // A renamed file's old path too. Otherwise its deletion stayed staged, and the
+            // row split in two.
+            let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
+            self?.runAction([Self.unstageCommand(paths, hasCommits: hasCommits)])
         }
     }
 
@@ -281,6 +299,13 @@ final class ProjectChangesViewModel: ObservableObject {
         ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
             func git(_ arguments: [String]) -> GitResult {
                 GitClient.run(arguments, in: projectPath, bookmarkData: nil, timeout: 900)
+            }
+
+            // Before the first commit there's nothing to go back to, and `restore` fails with
+            // "could not resolve HEAD". Everything is unstaged, and the files stay as they are.
+            guard GitClient.hasCommits(projectPath, bookmarkData: nil) else {
+                let unstaged = git(["rm", "--cached", "-r", "--quiet", "--force", "--ignore-unmatch", "--", "."])
+                return unstaged.succeeded ? nil : unstaged.failureMessage
             }
 
             // Without rename detection, a renamed file's old path counts as deleted too.
@@ -387,7 +412,7 @@ final class ProjectChangesViewModel: ObservableObject {
 
         // The user may have switched projects while a slow commit hook was running.
         if self.projectPath == projectPath {
-            actionMessage = failure ?? "Committed."
+            actionMessage = failure ?? Self.committedMessage
             refresh()
         }
 

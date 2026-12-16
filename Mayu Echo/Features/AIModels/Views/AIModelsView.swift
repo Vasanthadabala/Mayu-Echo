@@ -57,7 +57,7 @@ struct AIModelsView: View {
             case .deletePartialDownload:
                 return "Downloading it again will start from the beginning."
             case .removeConnection:
-                return "This also deletes its API key from your Keychain."
+                return "This also deletes its API key from your keychain."
             }
         }
     }
@@ -554,7 +554,19 @@ private struct LocalModelRow: View {
             // A model that's on disk failed to load, so try loading it, not downloading it.
             Button("Try Again", action: model.isDownloaded ? load : download)
                 .buttonStyle(.mayuSecondary)
-            removeMenu
+
+            // What's on disk can still be deleted, to download it again.
+            if model.isDownloaded {
+                RowMenu(title: model.shortDisplayName) {
+                    if isImportedFile {
+                        Button("Remove from List", role: .destructive, action: remove)
+                    } else {
+                        Button("Delete…", role: .destructive, action: deleteFiles)
+                    }
+                }
+            } else {
+                removeMenu
+            }
 
         case .downloading(let progress):
             HStack(spacing: 10) {
@@ -569,6 +581,7 @@ private struct LocalModelRow: View {
                 }
 
                 ProgressView(value: min(max(progress.fraction, 0), 1))
+                    .tint(Color.mayuInk)
                     .frame(width: 90)
 
                 Text(progress.fraction.formatted(.percent.precision(.fractionLength(0))))
@@ -580,7 +593,7 @@ private struct LocalModelRow: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Downloading")
 
-            IconButton("Stop Downloading", systemImage: "xmark", size: 24, action: cancelDownload)
+            IconButton("Stop downloading", systemImage: "xmark", size: 24, action: cancelDownload)
 
         case .loading, .unloading:
             HStack(spacing: 8) {

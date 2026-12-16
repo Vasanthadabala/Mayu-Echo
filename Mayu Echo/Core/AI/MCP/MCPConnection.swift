@@ -595,7 +595,9 @@ nonisolated enum MCPProcesses {
         let running = lock.withLock { identifiers }
 
         for identifier in running {
-            kill(identifier, SIGTERM)
+            // Its whole group when it leads one, so a server started by a script, or one with
+            // a reloader, doesn't outlive the app and keep its port.
+            kill(getpgid(identifier) == identifier ? -identifier : identifier, SIGTERM)
         }
     }
 }

@@ -73,6 +73,15 @@ enum LLMEngineError: LocalizedError, Sendable {
     /// string is already a clean, human-readable message (extracted from the response
     /// body's JSON where possible), not a connectivity problem.
     case apiError(String)
+    /// The server said it's overloaded or had a fault of its own, partway through a reply.
+    /// Unlike `apiError`, the same request is worth sending again.
+    case serverBusy(String)
+    /// Trying again for minutes didn't get through, so the work stopped where it was. The
+    /// string says why. What was done is kept, and Continue carries on from there.
+    case stalled(String)
+    /// The server turned the request down as too long for the model. Sending less of the
+    /// earlier conversation can get it through.
+    case contextOverflow(String)
     /// Auto-load is off, so the user has to load the model first.
     case modelNeedsManualLoad(String)
     case busy
@@ -103,7 +112,7 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "\(provider) is not reachable. Make sure its local server is running."
         case .unsupportedModel(let model):
             return "\(model) is not supported by this engine."
-        case .apiError(let message):
+        case .apiError(let message), .serverBusy(let message), .contextOverflow(let message), .stalled(let message):
             return message
         case .modelNeedsManualLoad(let model):
             return "\(model) isn't loaded. Load it in Models, or turn on “Load automatically” in Settings → Models."

@@ -159,6 +159,8 @@ struct EditApprovalCard: View {
     /// Each place the edit touches, which can be kept or left out on its own.
     @State private var hunks: [LineDiff.Hunk] = []
     @State private var kept: Set<LineDiff.Hunk.ID> = []
+    /// Of the whole change, not only the lines shown.
+    @State private var counts = LineDiff.Counts()
 
     private nonisolated static let lineLimit = 400
     /// Past this many, an edit is reviewed as a whole: too many parts to go through one by one.
@@ -183,11 +185,8 @@ struct EditApprovalCard: View {
 
             Spacer(minLength: 8)
 
-            if let lines {
-                ChangeCounts(
-                    additions: lines.count { $0.kind == .added },
-                    deletions: lines.count { $0.kind == .removed }
-                )
+            if lines != nil {
+                ChangeCounts(additions: counts.additions, deletions: counts.deletions)
             }
         } content: {
             if let lines {
@@ -237,15 +236,18 @@ struct EditApprovalCard: View {
         .task(id: proposal.id) {
             let proposal = proposal
 
-            let (diff, parts) = await Task.detached(priority: .userInitiated) {
+            let (diff, parts, total) = await Task.detached(priority: .userInitiated) {
                 let diff = LineDiff.lines(from: proposal.originalContent, to: proposal.proposedContent, limit: Self.lineLimit)
                 // A new file is one part.
                 let parts = proposal.originalContent == nil
                     ? []
                     : LineDiff.hunks(from: proposal.originalContent, to: proposal.proposedContent)
-                return (diff, parts.count <= Self.hunkLimit ? parts : [])
+                // Counted apart from the lines shown, which stop at a limit.
+                let total = LineDiff.counts(from: proposal.originalContent, to: proposal.proposedContent)
+                return (diff, parts.count <= Self.hunkLimit ? parts : [], total)
             }.value
 
+            counts = total
             hunks = parts
             kept = Set(parts.map(\.id))
             lines = diff
@@ -402,6 +404,8 @@ private struct CommandApprovalCard: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.mayuCaution)
                     .lineLimit(1)
+                    .layoutPriority(1)
+                    .help(risk)
             }
         } content: {
             // Always shown in full: part of a command isn't enough to approve it.

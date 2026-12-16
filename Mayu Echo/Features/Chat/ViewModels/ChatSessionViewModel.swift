@@ -98,6 +98,9 @@ private struct AgentTurn {
     var stepSignatures: [String] = []
     /// How many times the agent was asked to carry on after stopping short.
     var nudges = 0
+    /// Set when helper agents couldn't get through for minutes. The turn stops there instead
+    /// of running into the same trouble itself.
+    var stalled: String?
     /// How the chat searches the web, if it does (see `ChatFeatures`).
     var searchMethod: WebAccess.SearchMethod?
 }
@@ -326,6 +329,19 @@ final class ChatSessionViewModel: ObservableObject {
             sessions.count(where: \.isGenerating),
             sessions.reduce(0) { $0 + $1.backgroundCommands.count(where: \.isRunning) }
         )
+    }
+
+    /// Stops every agent and command as the app quits. Stopping saves what a reply has written
+    /// so far, which otherwise lived only in memory, and ends the command an agent is running
+    /// along with everything that command started.
+    static func stopAllForQuit() {
+        for session in liveSessions.allObjects {
+            if session.isGenerating {
+                session.cancel()
+            }
+
+            session.stopAllBackgroundCommands()
+        }
     }
 
     /// The chat this session is working on.
@@ -807,6 +823,13 @@ final class ChatSessionViewModel: ObservableObject {
         turnError = nil
     }
 
+    /// Whether trying again carries on with work already done in this turn, rather than
+    /// starting the reply afresh: the steps that finished are kept, so the button says Continue.
+    var retryContinues: Bool {
+        let turn = messages.lastIndex { $0.role == .user }.map { messages[$0...] } ?? messages[...]
+        return turn.contains { $0.role == .tool }
+    }
+
     // MARK: - Commands the user types
 
     private func startTerminalCommand(_ rawCommand: String, userPrompt: String) {
@@ -1056,6 +1079,16 @@ final class ChatSessionViewModel: ObservableObject {
             return false
         }
 
+        // A command is run again, as if it had just been typed. Sent on as a message, the
+        // model was asked to reply to the text "$ git status" and nothing ran.
+        if Self.runsWithoutTheModel(editedContent, commands: slashCommands) {
+            let kept = (messages[index].attachments ?? []).filter { $0.kind != .command }
+            removeMessages(from: index)
+            activeItem?.timestamp = Date()
+            dispatch(editedContent, attachments: kept)
+            return true
+        }
+
         updateMessage(id) { message in
             message.content = editedContent
             // The old command's instructions include the text that was just edited, so
@@ -1066,6 +1099,23 @@ final class ChatSessionViewModel: ObservableObject {
         activeItem?.timestamp = Date()
         streamAssistantResponse()
         return true
+    }
+
+    /// Whether a message is something the app does itself: `$ command`, or a slash command
+    /// that runs a command, compacts, clears, or changes the mode.
+    static func runsWithoutTheModel(_ text: String, commands: [SlashCommand]) -> Bool {
+        if text.hasPrefix("$ ") {
+            return true
+        }
+
+        guard let invocation = SlashCommandCatalog.invocation(for: text, commands: commands) else {
+            return false
+        }
+
+        switch invocation.command.behavior {
+        case .terminal, .compact, .clear, .mode: return true
+        case .prompt: return false
+        }
     }
 
     private func attachments(
@@ -1331,8 +1381,10 @@ final class ChatSessionViewModel: ObservableObject {
                 instructions.connectedServers = Array(Set(serverTools.map(\.serverName))).sorted()
                 // The agent can ask the user to decide something, in a chat with a project, and
                 // make a document file in any chat, but only when the user asked for a file.
-                let asksForFile = chatMessages.last { $0.role == .user }
-                    .map { DocumentTools.isRequested(by: $0.content) } ?? false
+                // Or when the chat already made one: "make it shorter" means the file again.
+                let asksForFile = (chatMessages.last { $0.role == .user }
+                    .map { DocumentTools.isRequested(by: $0.content) } ?? false)
+                    || chatMessages.contains { $0.toolCalls?.contains { $0.name == DocumentTools.toolName } == true }
                 readyTurn.options.externalTools = (turn.toolAccess.allowsTools ? [UserQuestions.spec] : [])
                     + (asksForFile ? [DocumentTools.spec] : [])
                     + serverTools
@@ -1494,7 +1546,7 @@ final class ChatSessionViewModel: ObservableObject {
                     continue
                 }
 
-                finishReply(assistantID)
+                finishReply(assistantID, afterSteps: turn.iteration > 0)
                 endTurn(turn.id)
                 return
             }
@@ -1522,6 +1574,13 @@ final class ChatSessionViewModel: ObservableObject {
             }
 
             saveContext()
+
+            // The helpers kept what they read, and the chat has their reports so far.
+            // Continue carries on from here.
+            if let reason = turn.stalled {
+                endTurn(turn.id, error: LLMEngineError.stalled(reason))
+                return
+            }
 
             guard undecided.isEmpty else {
                 pausedTurn = PausedTurn(turn: turn, undecided: Set(undecided.map(\.id)))
@@ -1643,6 +1702,9 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         var attempt = turn
+        var overflowRetries = 0
+        /// How long nothing has got through in this step (see `NetworkRetry.patience`).
+        var stalled: TimeInterval = 0
 
         while true {
             let attemptStart = Date()
@@ -1657,17 +1719,49 @@ final class ChatSessionViewModel: ObservableObject {
                 }
 
                 return reply
+            } catch LLMEngineError.contextOverflow where overflowRetries < 2 && isCurrent(turn.id) {
+                // The request was estimated to fit, but the server counted more. Send less of
+                // the earlier conversation instead of ending the turn; the chat keeps all of it.
+                overflowRetries += 1
+                tokenBudget = tokenBudget * 7 / 10
+                reducedTokenBudget = (turn.id, tokenBudget)
+                liveEditPreview = nil
+                updateMessage(assistantID) { message in
+                    message.content = ""
+                    message.reasoning = nil
+                }
+                notice = "\(Self.overflowNoticePrefix) Trying again with less of the earlier conversation…"
             } catch where NetworkRetry.isTransient(error) && isCurrent(turn.id) {
-                // A network failure never ends the turn, so the steps before this one are kept:
-                // this step is tried again until it works, or the user stops it.
+                // A failure that might pass doesn't end the turn: this step is tried again for
+                // a few minutes, and the steps before it are kept either way.
                 retries += 1
+
+                // How long nothing has got through. A reply that was arriving before it
+                // dropped was progress, so its time doesn't count.
+                if lastStreamEventAt == nil {
+                    stalled += Date().timeIntervalSince(attemptStart)
+                }
+
+                // Still nothing after minutes of trying: stop here. Continue carries on from
+                // this step, with everything before it kept.
+                if let failure = NetworkRetry.failure(for: error, stalledFor: stalled, isOnline: NetworkWatcher.shared.isOnline) {
+                    if Self.isRetryNotice(notice) {
+                        notice = nil
+                    }
+
+                    throw failure
+                }
+
                 liveEditPreview = nil
                 updateMessage(assistantID) { message in
                     message.content = ""
                     message.reasoning = nil
                 }
 
-                let offline = !NetworkWatcher.shared.isOnline || NetworkRetry.isOffline(error)
+                // Only when the Mac really is offline. A server that isn't running also fails
+                // to connect, and calling that "No internet" hid the real cause.
+                let offline = !NetworkWatcher.shared.isOnline
+                let isBusy = if case LLMEngineError.serverBusy = error { true } else { false }
 
                 NetworkLog.dropped(
                     error,
@@ -1677,13 +1771,20 @@ final class ChatSessionViewModel: ObservableObject {
                     silence: lastStreamEventAt.map { Date().timeIntervalSince($0) }
                 )
 
-                // Without internet, it waits for it to come back, however long that takes.
-                if !NetworkWatcher.shared.isOnline {
+                // Without internet, it waits for it to come back, for what's left of the time.
+                if offline {
                     notice = "No internet connection. Waiting for it to come back…"
-                    try await NetworkWatcher.shared.waitUntilOnline()
+                    let waitStart = Date()
+                    let isBack = try await NetworkWatcher.shared.waitUntilOnline(timeout: NetworkRetry.patience - stalled)
+                    stalled += Date().timeIntervalSince(waitStart)
 
                     guard isCurrent(turn.id) else {
                         throw CancellationError()
+                    }
+
+                    guard isBack else {
+                        notice = nil
+                        throw NetworkRetry.failure(for: error, stalledFor: NetworkRetry.patience, isOnline: false) ?? error
                     }
 
                     notice = "Back online. Trying again…"
@@ -1691,59 +1792,66 @@ final class ChatSessionViewModel: ObservableObject {
                     continue
                 }
 
-                // A big request can keep the model quiet until the server gives up, so the
-                // next try sends less of the earlier conversation. The chat keeps all of it.
-                let sent = ConversationHistory.estimatedTokens(
-                    in: ConversationHistory.fitted(
-                        turn.requestMessages,
-                        tokenBudget: tokenBudget,
-                        currentTurnStart: turn.turnStart
-                    )
-                )
-
-                // A reply that thought for minutes before it dropped would likely drop again,
-                // so the next try thinks less.
-                let lowered = attempt.model.provider == .api
-                    ? NetworkRetry.reducedIntelligence(attempt.options.intelligence, afterAttemptOf: Date().timeIntervalSince(attemptStart))
-                    : nil
-
                 let change: String
 
-                if let smaller = NetworkRetry.reducedBudget(afterSending: sent) {
-                    tokenBudget = smaller
-                    reducedTokenBudget = (turn.id, smaller)
-                    change = " with less of the earlier conversation"
-                } else if let lowered {
-                    attempt.options.applyIntelligencePreset(lowered)
-                    change = " with \(lowered.rawValue) Intelligence, so it doesn’t think as long"
-                } else {
+                if isBusy || NetworkRetry.isUnreachableServer(error) {
+                    // The request never got as far as being too big or too slow.
                     change = ""
+                } else {
+                    // A big request can keep the model quiet until the server gives up, so the
+                    // next try sends less of the earlier conversation. The chat keeps all of it.
+                    let sent = ConversationHistory.estimatedTokens(
+                        in: ConversationHistory.fitted(
+                            turn.requestMessages,
+                            tokenBudget: tokenBudget,
+                            currentTurnStart: turn.turnStart
+                        )
+                    )
+
+                    // A reply that thought for minutes before it dropped would likely drop
+                    // again, so the next try thinks less.
+                    let lowered = attempt.model.provider == .api
+                        ? NetworkRetry.reducedIntelligence(attempt.options.intelligence, afterAttemptOf: Date().timeIntervalSince(attemptStart))
+                        : nil
+
+                    if let smaller = NetworkRetry.reducedBudget(afterSending: sent) {
+                        tokenBudget = smaller
+                        reducedTokenBudget = (turn.id, smaller)
+                        change = " with less of the earlier conversation"
+                    } else if let lowered {
+                        attempt.options.applyIntelligencePreset(lowered)
+                        change = " with \(lowered.rawValue) Intelligence, so it doesn’t think as long"
+                    } else {
+                        change = ""
+                    }
                 }
 
-                // Counts down, so it's clear it's still trying.
-                for remaining in stride(from: Int(NetworkRetry.delay(beforeRetry: retries)), to: 0, by: -1) {
+                // Says what went wrong and counts down, so it's clear it's still trying.
+                let reason = NetworkRetry.reason(for: error, isOnline: true)
+                let delay = NetworkRetry.delay(beforeRetry: retries)
+
+                for remaining in stride(from: Int(delay), to: 0, by: -1) {
                     guard isCurrent(turn.id) else {
                         throw CancellationError()
                     }
 
-                    notice = offline
-                        ? "No internet connection. Trying again in \(remaining)s (attempt \(retries + 1))…"
-                        : "\(Self.retryNoticePrefix) Trying again\(change) in \(remaining)s (attempt \(retries + 1))…"
+                    notice = "\(reason) Trying again\(change) in \(remaining)s (attempt \(retries + 1))…"
                     try await Task.sleep(for: .seconds(1))
                 }
+
+                stalled += delay
 
                 guard isCurrent(turn.id) else {
                     throw CancellationError()
                 }
 
-                notice = offline
-                    ? "Trying again (attempt \(retries + 1))…"
-                    : "\(Self.retryNoticePrefix) Trying again\(change) (attempt \(retries + 1))…"
+                notice = "\(reason) Trying again\(change) (attempt \(retries + 1))…"
             }
         }
     }
 
     private static let retryNoticePrefix = "The connection dropped."
+    private static let overflowNoticePrefix = "That was too long for the model."
 
     /// Whether the notice is only about trying again, which goes once the reply arrives.
     private static func isRetryNotice(_ notice: String?) -> Bool {
@@ -1751,8 +1859,9 @@ final class ChatSessionViewModel: ObservableObject {
             return false
         }
 
-        return notice.hasPrefix(retryNoticePrefix) || notice.hasPrefix("No internet connection")
-            || notice.hasPrefix("Back online") || notice.hasPrefix("Trying again")
+        // Each says why first, then that it's trying again.
+        return notice.contains("Trying again") || notice.hasPrefix("No internet connection")
+            || notice.hasPrefix("Back online")
     }
     /// When the reply being streamed last sent something, to tell how long it was quiet
     /// before a connection dropped.
@@ -1907,7 +2016,8 @@ final class ChatSessionViewModel: ObservableObject {
     }
 
     /// Explains an empty reply, which would otherwise look like it's still loading.
-    private func finishReply(_ assistantID: LLMMessage.ID) {
+    /// - Parameter afterSteps: Whether the agent used tools in this turn before this reply.
+    private func finishReply(_ assistantID: LLMMessage.ID, afterSteps: Bool = false) {
         currentAssistantMessageID = nil
 
         guard let message = messages.first(where: { $0.id == assistantID }) else {
@@ -1922,8 +2032,20 @@ final class ChatSessionViewModel: ObservableObject {
 
         let didThink = parts.reasoning != nil || message.reasoning?.isEmpty == false
 
+        // The work was done; the model only left out its closing words, as some do after
+        // making a file or their last edit. That isn't a failed turn, and calling it one also
+        // held back any messages waiting to be sent.
+        if afterSteps, !didThink {
+            if let index = messages.firstIndex(where: { $0.id == assistantID }) {
+                removeMessages(from: index)
+            }
+
+            notice = "The agent finished without a closing message."
+            return
+        }
+
         turnError = didThink
-            ? "The model finished thinking but didn't write an answer. Try again, choose a lower Intelligence, or raise Maximum reply length in Settings → Responses."
+            ? "The model finished thinking but didn’t write an answer. Try again, choose a lower Intelligence, or raise Maximum reply length in Settings → Responses."
             : "The model returned an empty response."
 
         if !didThink, let index = messages.firstIndex(where: { $0.id == assistantID }) {
@@ -1958,13 +2080,20 @@ final class ChatSessionViewModel: ObservableObject {
             }
 
             if call.name == SubAgents.toolName {
-                let result = await runSubAgents(call, turn: turn, resultLimit: resultLimit)
+                let (result, stalled) = await runSubAgents(call, turn: turn, resultLimit: resultLimit)
 
                 guard isCurrent(turn.id) else {
                     return nil
                 }
 
                 addToolResult(result, callID: call.id, to: &turn)
+
+                if let stalled {
+                    // The rest of this step would only wait on the same server.
+                    turn.stalled = stalled
+                    return []
+                }
+
                 continue
             }
 
@@ -2241,15 +2370,21 @@ final class ChatSessionViewModel: ObservableObject {
 
     /// Runs the helper agents a `run_agents` call asks for, all at once, and returns their
     /// reports for the agent. Stopping the turn stops them too.
-    private func runSubAgents(_ call: ToolCallRequest, turn: AgentTurn, resultLimit: Int) async -> String {
+    /// - Returns: What the agent gets back, and why the helpers gave up if they couldn't get
+    ///   through for minutes.
+    private func runSubAgents(
+        _ call: ToolCallRequest,
+        turn: AgentTurn,
+        resultLimit: Int
+    ) async -> (result: String, stalled: String?) {
         guard turn.options.canRunAgents, turn.model.provider == .api, let projectContext = turn.projectContext else {
-            return "Error: helper agents aren’t available here. Do the work yourself."
+            return ("Error: helper agents aren’t available here. Do the work yourself.", nil)
         }
 
         let assignments = SubAgents.assignments(argumentsJSON: call.argumentsJSON)
 
         guard !assignments.isEmpty else {
-            return "Error: \(SubAgents.toolName) needs a list of agents, each with a title and a task."
+            return ("Error: \(SubAgents.toolName) needs a list of agents, each with a title and a task.", nil)
         }
 
         // Helpers think less, so they finish sooner, and they can't start helpers of their own.
@@ -2268,35 +2403,58 @@ final class ChatSessionViewModel: ObservableObject {
         let runner = SubAgentRunner(model: turn.model, options: options, context: projectContext, resultLimit: resultLimit)
         let ids = assignments.indices.map { "\(call.id)-\($0)" }
         let start = Date()
+        let chatID = activeItemID
+        // A helper that was cut short last time carries on from what it had read.
+        let checkpoints = assignments.map { HelperCheckpoints.take(chat: chatID, title: $0.title) }
         subAgents = zip(ids, assignments).map { SubAgentStatus(id: $0, title: $1.title, startedAt: start) }
 
-        // The chat keeps the reports once they're added, and the panel reads them from there.
-        defer { subAgents = [] }
-
-        let reports = await withTaskGroup(of: (Int, SubAgents.Report).self) { group in
+        let outcomes = await withTaskGroup(of: (Int, SubAgents.Outcome).self) { group in
             for (index, assignment) in assignments.enumerated() {
                 let id = ids[index]
+                let checkpoint = checkpoints[index]
 
                 group.addTask {
-                    let report = await runner.run(assignment) { progress in
+                    let outcome = await runner.run(assignment, resuming: checkpoint) { progress in
                         await self.updateSubAgent(id) { $0.progress = progress }
                     }
 
-                    return (index, report)
+                    return (index, outcome)
                 }
             }
 
-            var reports = [SubAgents.Report?](repeating: nil, count: assignments.count)
+            var outcomes = [SubAgents.Outcome?](repeating: nil, count: assignments.count)
 
-            for await (index, report) in group {
-                reports[index] = report
-                updateSubAgent(ids[index]) { $0.report = report }
+            for await (index, outcome) in group {
+                outcomes[index] = outcome
+                updateSubAgent(ids[index]) { $0.report = outcome.report }
             }
 
-            return reports.compactMap(\.self)
+            return outcomes.compactMap(\.self)
         }
 
-        return SubAgents.resultText(reports)
+        // Whatever was cut short is kept for next time: by a failing connection, or by Stop.
+        var resumable: Set<String> = []
+
+        for outcome in outcomes where outcome.report.status != .done {
+            if let checkpoint = outcome.checkpoint {
+                HelperCheckpoints.save(checkpoint, chat: chatID, title: outcome.report.title)
+                resumable.insert(SubAgents.key(for: outcome.report.title))
+            }
+        }
+
+        let result = SubAgents.resultText(outcomes.map(\.report), resumable: resumable)
+
+        if isCurrent(turn.id) {
+            // The chat keeps the reports once they're added, and the panel reads them from there.
+            subAgents = []
+        } else if let stopped = messages.first(where: { $0.toolCallID == call.id && $0.content == ToolOutcome.cancelledMessage }) {
+            // Stopped while they worked. The reports that were finished, and which helpers can
+            // carry on, replace the bare "cancelled", so going on doesn't start them all again.
+            updateMessage(stopped.id) { $0.content = result }
+            saveContext()
+        }
+
+        return (result, outcomes.lazy.compactMap(\.stalled).first)
     }
 
     private func updateSubAgent(_ id: String, _ change: (inout SubAgentStatus) -> Void) {
@@ -2383,6 +2541,8 @@ final class ChatSessionViewModel: ObservableObject {
 
         var busyRetries = 0
         var networkRetries = 0
+        /// When the network first failed for this picture.
+        var networkFailingSince: Date?
 
         while true {
             do {
@@ -2417,20 +2577,22 @@ final class ChatSessionViewModel: ObservableObject {
                 guard (try? await countDown(delay, turnID: turn.id, notice: { "\(Self.busyPictureNotice) \(reason) Trying the picture again in \($0)s (attempt \(busyRetries + 1))…" })) != nil else {
                     return
                 }
-            } catch where NetworkRetry.isTransient(error) && isCurrent(turn.id) {
+            } catch where NetworkRetry.isTransient(error) && isCurrent(turn.id)
+                && Date().timeIntervalSince(networkFailingSince ?? Date()) < NetworkRetry.patience {
                 networkRetries += 1
+                networkFailingSince = networkFailingSince ?? Date()
 
-                // Only chats with online models draw, and they need the internet anyway, so a
-                // picture never fails because of the network.
-
+                // The network is tried again for a few minutes before the picture is marked
+                // as failed.
                 if !NetworkWatcher.shared.isOnline {
                     notice = "No internet connection. Waiting for it to come back…"
+                    let left = NetworkRetry.patience - Date().timeIntervalSince(networkFailingSince ?? Date())
 
-                    guard (try? await NetworkWatcher.shared.waitUntilOnline()) != nil, isCurrent(turn.id) else {
+                    guard let isBack = try? await NetworkWatcher.shared.waitUntilOnline(timeout: left), isCurrent(turn.id) else {
                         return
                     }
 
-                    notice = "Back online. Trying again…"
+                    notice = isBack ? "Back online. Trying again…" : nil
                     continue
                 }
 
@@ -2640,7 +2802,7 @@ final class ChatSessionViewModel: ObservableObject {
                 ProjectAgentTools.applyMove(moveBack, context: $0)
             }
             outcome = "The file was moved back to where it was."
-            conflict = "\(name) has changed since it was moved, or its old place has been taken, so it wasn't moved back. Undo the newer changes first."
+            conflict = "\(name) has changed since it was moved, or its old place has been taken, so it wasn’t moved back. Undo the newer changes first."
         } else {
             // After a delete there's no file, and the edit is only made if that's still so.
             let restoreProposal = ProjectFileEditProposal(
@@ -2656,10 +2818,10 @@ final class ChatSessionViewModel: ObservableObject {
 
             if message.diffProposedContent == nil {
                 outcome = "The file was put back."
-                conflict = "There's a file named \(name) there again, so the deleted one wasn't put back."
+                conflict = "There’s a file named \(name) there again, so the deleted one wasn’t put back."
             } else {
                 outcome = "The file was restored to its previous contents."
-                conflict = "\(name) has changed since this edit, so it wasn't undone. Undo the newer edits first."
+                conflict = "\(name) has changed since this edit, so it wasn’t undone. Undo the newer edits first."
             }
         }
 
@@ -2983,10 +3145,10 @@ final class ChatSessionViewModel: ObservableObject {
                 case .skipped:
                     skipped.append(restoration.location)
                 case .permissionDenied:
-                    notice = "Couldn't restore \(name) because Mayu Echo can't write to this folder. The chat was kept."
+                    notice = "Couldn’t restore \(name) because Mayu Echo can’t write to this folder. The chat was kept."
                     return nil
                 case .failed(let reason):
-                    notice = "Couldn't restore \(name): \(reason) The chat was kept."
+                    notice = "Couldn’t restore \(name): \(reason) The chat was kept."
                     return nil
                 }
             }
@@ -3024,7 +3186,7 @@ final class ChatSessionViewModel: ObservableObject {
         let activeMessages = ConversationHistory.activeMessages(in: transcript)
 
         guard activeMessages.contains(where: { $0.role == .assistant }) else {
-            notice = "There's nothing to summarize yet."
+            notice = "There’s nothing to summarize yet."
             return
         }
 

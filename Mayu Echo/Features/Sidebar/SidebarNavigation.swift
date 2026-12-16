@@ -85,7 +85,8 @@ struct SidebarNavigation {
 
     /// Returns to the chat, or blank page, that was last open in a mode.
     mutating func switchMode(to mode: SidebarMode, where isAvailable: (SidebarPlace) -> Bool) {
-        guard mode != current.mode else {
+        // Models keeps the mode it was opened from, so choosing that mode again leaves Models.
+        guard mode != current.mode || current.selection == .models else {
             return
         }
 

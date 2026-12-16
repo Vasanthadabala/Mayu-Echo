@@ -21,7 +21,11 @@ struct ChangesPanel: View {
 
     var body: some View {
         Group {
-            if let error = snapshot.errorMessage {
+            if !changes.hasLoaded {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Loading changes")
+            } else if let error = snapshot.errorMessage {
                 ContentUnavailableView(
                     error,
                     systemImage: "arrow.triangle.branch",
@@ -190,7 +194,7 @@ struct ChangesPanel: View {
                 if let message = changes.actionMessage {
                     Text(message)
                         .font(.mayuCaption)
-                        .foregroundStyle(Color.mayuSecondary)
+                        .foregroundStyle(changes.actionFailed ? Color.mayuRemoved : Color.mayuSecondary)
                         .lineLimit(4)
                         .textSelection(.enabled)
                 }

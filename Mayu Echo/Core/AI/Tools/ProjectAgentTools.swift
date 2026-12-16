@@ -877,7 +877,12 @@ nonisolated enum ProjectAgentTools {
             }
 
             let visible = entries
-                .filter { !$0.hasPrefix(".") }
+                .filter { entry in
+                    var isDirectory: ObjCBool = false
+                    let path = (resolvedPath as NSString).appendingPathComponent(entry)
+                    FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                    return !isHiddenEntry(entry, isDirectory: isDirectory.boolValue)
+                }
                 .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
 
             return visible.isEmpty ? "(empty directory)" : visible.joined(separator: "\n")
@@ -890,8 +895,33 @@ nonisolated enum ProjectAgentTools {
     /// don't drown in build artifacts, dependencies, or binary blobs.
     private static let ignoredDirectoryNames: Set<String> = [
         ".git", ".build", ".swiftpm", ".vscode", "build", "DerivedData",
-        "node_modules", "Pods", ".index-build", "vendor", ".next", "dist", "out"
+        "node_modules", "Pods", ".index-build", "vendor", ".next", "dist", "out",
+        "target", "venv", "__pycache__", "Carthage", "coverage"
     ]
+
+    /// Folders starting with a dot that hold things the agent is asked about, like CI
+    /// workflows. Other dot-folders are caches and tool state.
+    private static let visibleDotDirectoryNames: Set<String> = [
+        ".github", ".gitlab", ".circleci", ".husky", ".devcontainer", ".cursor", ".claude"
+    ]
+
+    /// Whether listing, finding and searching leave an entry out. Dotfiles like
+    /// `.gitlab-ci.yml` and `.swiftlint.yml` are part of the project; files that usually hold
+    /// secrets, and Finder's own, stay out.
+    static func isHiddenEntry(_ name: String, isDirectory: Bool) -> Bool {
+        guard name.hasPrefix(".") else {
+            return false
+        }
+
+        if isDirectory {
+            return !visibleDotDirectoryNames.contains(name)
+        }
+
+        let lowered = name.lowercased()
+        return lowered == ".ds_store" || lowered == ".localized" || lowered.hasPrefix(".env")
+            || [".netrc", ".npmrc", ".pypirc", ".htpasswd"].contains(lowered)
+            || lowered.hasPrefix("._")
+    }
 
     private static let binaryFileExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "bmp", "tiff", "webp", "heic", "ico", "svg",
@@ -1154,7 +1184,7 @@ nonisolated enum ProjectAgentTools {
                 continue
             }
 
-            for entry in entries where !entry.hasPrefix(".") {
+            for entry in entries {
                 // Checked here too: one folder can hold far more files than the limit.
                 guard results.count < maxFilesToScan else {
                     return (results, false)
@@ -1163,7 +1193,8 @@ nonisolated enum ProjectAgentTools {
                 let fullPath = (current as NSString).appendingPathComponent(entry)
                 var isDirectory: ObjCBool = false
 
-                guard fileManager.fileExists(atPath: fullPath, isDirectory: &isDirectory) else {
+                guard fileManager.fileExists(atPath: fullPath, isDirectory: &isDirectory),
+                      !isHiddenEntry(entry, isDirectory: isDirectory.boolValue) else {
                     continue
                 }
 
@@ -1439,7 +1470,12 @@ nonisolated enum ProjectAgentTools {
         }
 
         var oldText = oldStr
-        var newText = newStr
+        // What's written always has the file's line endings. Otherwise a one-line `old_str`
+        // with several new lines left the file with both kinds, and later edits couldn't
+        // find their text.
+        var newText = usesWindowsLineEndings(originalContent) && !newStr.utf8.contains(0x0D)
+            ? withWindowsLineEndings(newStr)
+            : newStr
         var occurrences = originalContent.components(separatedBy: oldText).count - 1
 
         // In a file with Windows line endings, text written with plain line breaks is never
@@ -1557,9 +1593,23 @@ nonisolated enum ProjectAgentTools {
         var cleaned = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let rootURL = URL(fileURLWithPath: context.rootPath, isDirectory: true).standardizedFileURL
 
+        // The home folder is never in the project. Taken literally, this made a folder
+        // named "~" inside it.
+        if cleaned == "~" || cleaned.hasPrefix("~/") {
+            return nil
+        }
+
         // Models often write a leading "/" meaning "from the project root," not the
         // filesystem root — treat it that way unless it's already under the root.
         if cleaned.hasPrefix("/"), cleaned != rootURL.path, !cleaned.hasPrefix(rootURL.path + "/") {
+            // But "/tmp/notes.txt" means the real /tmp: don't quietly write it into the project.
+            let first = cleaned.split(separator: "/").first.map(String.init) ?? ""
+            let isInProject = FileManager.default.fileExists(atPath: rootURL.appending(path: first).path)
+
+            if !first.isEmpty, !isInProject, FileManager.default.fileExists(atPath: "/" + first) {
+                return nil
+            }
+
             cleaned.removeFirst()
         }
 

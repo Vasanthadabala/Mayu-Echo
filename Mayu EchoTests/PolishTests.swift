@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import Mayu_Echo
 
@@ -157,5 +158,177 @@ struct DocumentRequestTests {
         for chats in ["scan whole code base find and give detailed report", "Summarize the project", "Review my changes and list the bugs", "give a plan for the refactor"] {
             #expect(!DocumentTools.isRequested(by: chats), "\(chats)")
         }
+    }
+}
+
+/// Double-clicking the title bar.
+struct TitleBarDoubleClickTests {
+    @Test func followsTheSystemSetting() {
+        #expect(TitleBarDoubleClick.action(for: nil, minimizes: false) == .zoom)
+        #expect(TitleBarDoubleClick.action(for: nil, minimizes: true) == .minimize)
+        #expect(TitleBarDoubleClick.action(for: "Maximize", minimizes: true) == .zoom)
+        #expect(TitleBarDoubleClick.action(for: "Fill", minimizes: false) == .zoom)
+        #expect(TitleBarDoubleClick.action(for: "Minimize", minimizes: false) == .minimize)
+        #expect(TitleBarDoubleClick.action(for: "None", minimizes: false) == .nothing)
+    }
+
+    @Test func zoomsOnlyFromEmptySpace() {
+        let title = ["NSToolbarPrimaryTitleContainerView", "NSToolbarTitleStackView", "NSToolbarTitleView", "NSToolbarView", "NSTitlebarView", "NSTitlebarContainerView"]
+        let item = ["NSToolbarItemViewer", "NSView", "NSGlassContainerView", "NSToolbarView", "NSTitlebarView", "NSTitlebarContainerView"]
+
+        #expect(TitleBarDoubleClick.isEmptyTitleBar(title))
+        #expect(TitleBarDoubleClick.isEmptyTitleBar(["NSTitlebarView", "NSTitlebarContainerView"]))
+        #expect(!TitleBarDoubleClick.isEmptyTitleBar(item))
+        #expect(!TitleBarDoubleClick.isEmptyTitleBar(["_NSHostingView<AnyView>"] + title))
+        #expect(!TitleBarDoubleClick.isEmptyTitleBar(["ChatHeaderView"] + title))
+        #expect(!TitleBarDoubleClick.isEmptyTitleBar([]))
+    }
+}
+
+/// Severity labels in reviews, and tables that fill the reply.
+struct ReportFormattingTests {
+    @Test func readsSeverityLabelsInTables() {
+        #expect(Severity.label("High")?.severity == .high)
+        #expect(Severity.label("🔴 **Critical**")?.severity == .high)
+        #expect(Severity.label("Medium")?.severity == .medium)
+        #expect(Severity.label("Medium-low")?.severity == .low)
+        #expect(Severity.label("Info")?.severity == .info)
+        #expect(Severity.label("High memory use") == nil)
+        #expect(Severity.label("1.1") == nil)
+    }
+
+    @Test func readsSeverityLabelsAtTheStartOfABoldLeadIn() throws {
+        let lead = "7.1 HIGH — Entire reviews thread is one lazy item."
+        let found = try #require(Severity.leadingLabel(in: lead))
+        #expect(found.severity == .high)
+        #expect(lead[found.range] == "HIGH")
+
+        #expect(Severity.leadingLabel(in: "4.2 Medium-low — String re-parsing")?.severity == .low)
+        #expect(Severity.leadingLabel(in: "8.1 HIGH (latent) — Destructive migration")?.severity == .high)
+        #expect(Severity.leadingLabel(in: "P0 — before the next schema bump:")?.severity == .high)
+        #expect(Severity.leadingLabel(in: "Medium:")?.severity == .medium)
+        #expect(Severity.leadingLabel(in: "High memory use") == nil)
+        #expect(Severity.leadingLabel(in: "Higher — not a label") == nil)
+        #expect(Severity.leadingLabel(in: "Fix: move it") == nil)
+    }
+
+    @Test @MainActor func colorsTheLabelInReplyText() throws {
+        let blocks = MarkdownParser.parse("- **2.1 Medium — Coil cache.** Plain `code` after.")
+        let text = MarkdownText.attributedString(for: blocks) { _, _ in 12 }
+        let string = text.string as NSString
+
+        let label = text.attribute(.foregroundColor, at: string.range(of: "Medium").location, effectiveRange: nil) as? NSColor
+        #expect(label == .mayuCaution)
+        let rest = text.attribute(.foregroundColor, at: string.range(of: "Coil").location, effectiveRange: nil) as? NSColor
+        #expect(rest == .labelColor)
+        let code = text.attribute(.mayuDecoration, at: string.range(of: "code").location, effectiveRange: nil) as? String
+        #expect(code == TextDecoration.codeSpan.rawValue)
+    }
+
+    @Test func tablesFillTheReplyAndWrapTheLongColumn() {
+        // "#", "Severity" and a long "Finding" column, in a 700-point reply.
+        let widths = TableLayout.columnWidths(natural: [50, 90, 1_400], available: 700)
+        #expect(abs(widths.reduce(0, +) - 700) < 0.5)
+        #expect(widths[0] == 50 && widths[1] == 90)
+
+        // A table that fits on one line fills the width.
+        let fitting = TableLayout.columnWidths(natural: [100, 200, 300], available: 700)
+        #expect(abs(fitting.reduce(0, +) - 700) < 0.5)
+
+        // A small one stays compact.
+        #expect(TableLayout.columnWidths(natural: [80, 60], available: 700) == [80, 60])
+
+        // Too many long columns: none goes below a readable width, and the table scrolls.
+        let crowded = TableLayout.columnWidths(natural: [600, 600, 600, 600, 600, 600], available: 700)
+        #expect(crowded.allSatisfy { $0 >= 140 })
+    }
+}
+
+/// Lists, quotes and line breaks in replies, and where severity colours don't belong.
+struct ReplyRenderingTests {
+    @Test func ordinaryBoldTextIsNotASeverity() {
+        #expect(Severity.leadingLabel(in: "High-level overview") == nil)
+        #expect(Severity.leadingLabel(in: "Low-latency audio") == nil)
+        #expect(Severity.leadingLabel(in: "Critical-path analysis") == nil)
+        #expect(Severity.leadingLabel(in: "Medium-sized teams") == nil)
+        #expect(Severity.leadingLabel(in: "High - spaced hyphen")?.severity == .high)
+    }
+
+    @Test func onlySeverityColumnsGetBadges() {
+        #expect(Severity.isColumn("Severity"))
+        #expect(Severity.isColumn("Priority"))
+        #expect(Severity.isColumn("Risk level"))
+        #expect(!Severity.isColumn("Confidence"))
+        #expect(!Severity.isColumn("Finding"))
+    }
+
+    @Test func aParagraphAfterABlankLineStaysInItsListItem() {
+        let blocks = MarkdownParser.parse("1. Install it\n\n   Then run the tool.\n   It takes a minute.\n\n   - nested\n2. Next")
+
+        #expect(blocks == [
+            .listItem(marker: .number(1), depth: 0, text: "Install it"),
+            .listItem(marker: .continued, depth: 0, text: "Then run the tool. It takes a minute."),
+            .listItem(marker: .bullet, depth: 1, text: "nested"),
+            .listItem(marker: .number(2), depth: 0, text: "Next")
+        ])
+    }
+
+    @Test func anIndentedParagraphWithNoListIsAParagraph() {
+        #expect(MarkdownParser.parse("Intro.\n\n   Indented.") == [.paragraph("Intro."), .paragraph("Indented.")])
+    }
+
+    @Test func aListNumberedWithOnesCountsUp() {
+        let numbers = MarkdownParser.parse("1. a\n1. b\n1. c\n\nText.\n\n1. d\n2. e").compactMap { block -> Int? in
+            if case .listItem(.number(let number), _, _) = block { number } else { nil }
+        }
+
+        #expect(numbers == [1, 2, 3, 1, 2])
+    }
+
+
+    @Test @MainActor func codeKeepsItsBoxInAHeadingAndAQuote() {
+        let text = MarkdownText.attributedString(for: MarkdownParser.parse("## Using `foo`\n\n> call `bar()`")) { _, _ in 12 }
+        let string = text.string as NSString
+
+        for word in ["foo", "bar()"] {
+            let at = string.range(of: word).location
+            #expect(text.attribute(.mayuDecoration, at: at, effectiveRange: nil) as? String == TextDecoration.codeSpan.rawValue)
+        }
+
+        #expect(text.attribute(.mayuBlockDecoration, at: 0, effectiveRange: nil) as? String == TextDecoration.ruleBelow.rawValue)
+        #expect(text.attribute(.mayuBlockDecoration, at: string.range(of: "call").location, effectiveRange: nil) as? String == TextDecoration.quoteBar.rawValue)
+    }
+
+    @Test @MainActor func aLineBreakStaysInsideItsParagraph() {
+        let text = MarkdownText.attributedString(for: MarkdownParser.parse("> one\n>\n> two\n\nA<br>B")) { _, _ in 12 }
+
+        // Paragraph breaks only between blocks: within one, line separators.
+        #expect(text.string == "one\u{2028}\u{2028}two\nA\u{2028}B")
+    }
+
+    @Test @MainActor func headingNumbersAreDimmedOnlyWithADot() {
+        func firstColor(_ markdown: String) -> NSColor? {
+            MarkdownText.attributedString(for: MarkdownParser.parse(markdown)) { _, _ in 12 }
+                .attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        }
+
+        #expect(firstColor("## 3. Performance") == .mayuTertiary)
+        #expect(firstColor("## 2.4 Notes") == .mayuTertiary)
+        #expect(firstColor("## 3 ways to fix it") == .labelColor)
+        #expect(firstColor("## 2024 roadmap") == .labelColor)
+    }
+
+    @Test @MainActor func diffBlocksAreColoured() {
+        let styled = HighlightedCode.styledDiff("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same")
+
+        func color(of text: String) -> Color? {
+            styled.range(of: text).flatMap { styled[$0].foregroundColor }
+        }
+
+        #expect(color(of: "-old") == .mayuRemoved)
+        #expect(color(of: "+new") == .mayuAdded)
+        #expect(color(of: "+++ b/x") == .mayuSecondary)
+        #expect(color(of: " same") == nil)
+        #expect(String(styled.characters) == "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same")
     }
 }

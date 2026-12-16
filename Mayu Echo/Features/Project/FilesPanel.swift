@@ -25,11 +25,19 @@ struct FilesPanel: View {
     @State private var childrenByPath: [String: [ProjectFileNode]] = [:]
     @State private var listingTask: Task<Void, Never>?
 
-    private var matches: [MentionCandidate]? {
-        let query = filter.trimmingCharacters(in: .whitespaces)
-        return query.isEmpty
-            ? nil
-            : MentionCandidate.ranked(allFiles, query: query, limit: 60).filter { $0.kind == .file }
+    /// The files matching what's typed in "Find a file"; nil when nothing is typed. Worked out
+    /// when the text or the files change, not in `body`: the editor redraws this panel on every
+    /// keystroke, and ranking thousands of files each time made typing lag.
+    @State private var matches: [MentionCandidate]?
+
+    private var query: String {
+        filter.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The files matching `query`, best first.
+    nonisolated static func matches(in files: [MentionCandidate], query: String) -> [MentionCandidate] {
+        // Files only, before the limit, so folders don't take the places of files.
+        MentionCandidate.ranked(files.filter { $0.kind == .file }, query: query, limit: 60)
     }
 
     var body: some View {
@@ -91,6 +99,35 @@ struct FilesPanel: View {
         .onChange(of: isEnabled) {
             if isEnabled {
                 reloadTree()
+                Task { await reloadFilesToFind() }
+            }
+        }
+        // While it's showing, look again every few seconds. Without Git there are no changed
+        // paths to say that the agent made or deleted a file.
+        .task(id: isEnabled) {
+            while isEnabled, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+
+                if !Task.isCancelled, NSApp.isActive {
+                    reloadTree()
+                }
+            }
+        }
+        .task(id: FindKey(query: query, files: allFiles.count)) {
+            let query = query
+
+            guard !query.isEmpty else {
+                matches = nil
+                return
+            }
+
+            let files = allFiles
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.matches(in: files, query: query)
+            }.value
+
+            if !Task.isCancelled {
+                matches = found
             }
         }
         // Opening a folder lists it fresh, along with the others that are open.
@@ -181,6 +218,18 @@ struct FilesPanel: View {
                     .padding(6)
                 }
             }
+        } else if let root = childrenByPath[projectPath], root.isEmpty {
+            ContentUnavailableView(
+                "No files",
+                systemImage: "folder",
+                description: Text("Files in this project appear here.")
+            )
+            .frame(maxHeight: .infinity)
+        } else if childrenByPath[projectPath] == nil {
+            ProgressView()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel("Loading files")
         } else {
             ScrollView {
                 LazyVStack(spacing: 1) {
@@ -197,6 +246,12 @@ struct FilesPanel: View {
             }
         }
     }
+}
+
+/// What "Find a file" is looking for, and in how many files.
+private struct FindKey: Equatable {
+    let query: String
+    let files: Int
 }
 
 /// One folder's contents, including those of any folders open inside it. A folder that hasn't
@@ -298,6 +353,7 @@ private struct FileRow: View {
             )
             .contentShape(.rect)
         }
+        .help(node.path)
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityAddTraits(isSelected ? .isSelected : [])

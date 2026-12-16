@@ -105,7 +105,7 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
         let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         view.nativeBackgroundColor = NSColor(white: isDark ? 0.112 : 0.965, alpha: 1)
         view.nativeForegroundColor = NSColor(white: isDark ? 0.92 : 0.12, alpha: 1)
-        view.caretColor = NSColor.controlAccentColor
+        view.caretColor = NSColor.labelColor
         view.selectedTextBackgroundColor = NSColor.selectedTextBackgroundColor
     }
 

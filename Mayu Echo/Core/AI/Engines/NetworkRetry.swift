@@ -6,9 +6,9 @@ import OSLog
 /// couldn't be made. A long silence while a model thinks can be enough for a router or VPN
 /// to close the connection, and the next try usually works.
 nonisolated enum NetworkRetry {
-    // A network failure never ends the work, so what's been done isn't lost: it's tried
-    // again, waiting longer each time, and without internet it waits for it to come back.
-    // Only Stop ends it.
+    // A failure that might pass doesn't end the work at once: it's tried again, waiting
+    // longer each time, for as long as `patience`. Then the work stops where it is, with
+    // everything it did kept, and Continue carries on from there.
 
     /// Failures that mean there's no internet at all, even if the Mac thinks it's connected,
     /// like a name that can't be looked up.
@@ -21,7 +21,80 @@ nonisolated enum NetworkRetry {
             .contains(code)
     }
 
+    /// The server itself can't be reached: it isn't running, the address is wrong, or its
+    /// certificate is. With the Mac online, trying for ever doesn't help.
+    static func isUnreachableServer(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else {
+            return false
+        }
+
+        return [.cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed].contains(code)
+    }
+
+    /// How long work keeps trying when nothing gets through, before it stops. Long enough for
+    /// a rate limit to reset, a server to restart, or Wi-Fi to come back, so a blip doesn't
+    /// throw away a long task. Past that, it stops with everything it did kept, and carries
+    /// on from there when the user says to.
+    static let patience: TimeInterval = 300
+
+    /// What to report instead of trying again, or nil to keep trying.
+    ///
+    /// - Parameter stalledFor: How long nothing has got through: failed attempts and the
+    ///   waits between them. Time a reply spent arriving before it dropped doesn't count.
+    static func failure(for error: Error, stalledFor: TimeInterval, isOnline: Bool) -> LLMEngineError? {
+        guard stalledFor >= patience else {
+            return nil
+        }
+
+        let minutes = Int((patience / 60).rounded())
+        let tried = "after trying for \(minutes) minutes"
+        let resume = "Nothing done so far is lost."
+
+        if case LLMEngineError.serverBusy(let message) = error {
+            return .stalled("The server kept refusing \(tried): \(brief(message)) \(resume)")
+        }
+
+        guard isOnline else {
+            return .stalled("There’s been no internet connection for \(minutes) minutes, so the work stopped here. \(resume)")
+        }
+
+        guard isUnreachableServer(error) else {
+            return .stalled("The connection kept dropping, so the work stopped \(tried). \(resume)")
+        }
+
+        let url = (error as? URLError)?.failingURL
+        let host = url?.host().map { $0 + (url?.port.map { ":\($0)" } ?? "") } ?? "the server"
+
+        return .stalled((error as? URLError)?.code == .secureConnectionFailed
+            ? "Couldn’t make a secure connection to \(host) \(tried). Check the address, and whether it should start with http:// instead of https://. \(resume)"
+            : "Couldn’t reach \(host) \(tried). Check that the server is running and the address is right. \(resume)")
+    }
+
+    /// A server's message, short enough for a notice, ending in a full stop.
+    static func brief(_ message: String) -> String {
+        let line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? message
+        let short = line.count > 140 ? String(line.prefix(140)).trimmingCharacters(in: .whitespaces) + "…" : line
+        return short.hasSuffix(".") || short.hasSuffix("…") || short.hasSuffix("!") || short.hasSuffix("?") ? short : short + "."
+    }
+
+    /// What's shown while it tries again, by what went wrong.
+    static func reason(for error: Error, isOnline: Bool) -> String {
+        if !isOnline {
+            return "No internet connection."
+        }
+
+        if case LLMEngineError.serverBusy(let message) = error {
+            return "The server said: \(brief(message))"
+        }
+
+        return isUnreachableServer(error) ? "Couldn’t reach the server." : "The connection dropped."
+    }
+
     static func isTransient(_ error: Error) -> Bool {
+        if case LLMEngineError.serverBusy = error {
+            return true
+        }
+
         guard let code = (error as? URLError)?.code else {
             return false
         }
@@ -77,7 +150,7 @@ nonisolated enum NetworkRetry {
 }
 
 /// Whether the Mac is online. When it isn't, work that lost its connection waits for the
-/// network to come back, however long that takes, instead of failing and losing what it did.
+/// network to come back, for as long as `NetworkRetry.patience`, instead of failing at once.
 nonisolated final class NetworkWatcher: @unchecked Sendable {
     static let shared = NetworkWatcher()
 
@@ -107,12 +180,23 @@ nonisolated final class NetworkWatcher: @unchecked Sendable {
 
     /// Returns once the Mac is online again, after a moment for names to resolve. Throws if
     /// the work is stopped first.
-    func waitUntilOnline() async throws {
+    ///
+    /// - Parameter timeout: How long to wait at most.
+    /// - Returns: False if it was still offline when the time ran out.
+    @discardableResult
+    func waitUntilOnline(timeout: TimeInterval = .infinity) async throws -> Bool {
+        let start = Date()
+
         while !isOnline {
+            guard Date().timeIntervalSince(start) < timeout else {
+                return false
+            }
+
             try await Task.sleep(for: .seconds(1))
         }
 
         try await Task.sleep(for: .seconds(2))
+        return true
     }
 }
 

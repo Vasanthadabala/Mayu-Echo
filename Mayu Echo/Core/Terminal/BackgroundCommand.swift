@@ -131,12 +131,21 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
             return
         }
 
+        // Whether it leads its own group, asked while the shell is still there to ask.
+        let isLeader = getpgid(pid) == pid
         Self.signal(pid, SIGTERM)
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
-            if self?.isRunning == true {
-                Self.signal(pid, SIGKILL)
+        // Doesn't depend on this object: the chat may be deleted, or its window closed, right
+        // after stopping. And it looks at the whole group, because the shell can exit on the
+        // first signal while a server it started ignores it.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            let target = isLeader ? -pid : pid
+
+            if kill(target, 0) == 0 {
+                kill(target, SIGKILL)
             }
+
+            MCPProcesses.forget(pid)
         }
     }
 

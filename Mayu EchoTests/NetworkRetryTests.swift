@@ -15,9 +15,9 @@ struct NetworkRetryTests {
         #expect(!NetworkRetry.isTransient(CancellationError()))
     }
 
-    @Test func waitsLongerEachTimeAndNeverGivesUp() {
+    @Test func waitsLongerEachTime() {
         #expect((1...7).map(NetworkRetry.delay(beforeRetry:)) == [2, 4, 8, 15, 30, 30, 30])
-        // After a long while it tries once a minute, for as long as it takes.
+        // After a long while it tries once a minute, until `patience` runs out.
         #expect(NetworkRetry.delay(beforeRetry: 11) == 60)
         #expect(NetworkRetry.delay(beforeRetry: 500) == 60)
     }

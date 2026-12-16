@@ -800,6 +800,70 @@ struct AgentTests {
         #expect(result.contains("## Agent 1: Memory — done"))
     }
 
+    /// A server error that may pass doesn't end the turn: it's tried again, and the reply
+    /// arrives as if nothing had happened.
+    @Test func aFailingServerIsTriedAgainNotGivenUpOn() async throws {
+        let session = try Session(script: [
+            .error(500, "Internal server error"),
+            .error(500, "Internal server error"),
+            .text("Hello")
+        ])
+        session.viewModel.send("Hi")
+        try await session.wait("the reply after the server recovered", seconds: 30) { !session.viewModel.isGenerating }
+
+        #expect(session.viewModel.turnError == nil)
+        #expect(session.lastReply == "Hello")
+        #expect(session.viewModel.notice == nil, "The notice about trying again goes once the reply arrives")
+    }
+
+    /// A wrong key won't fix itself, so it's reported at once.
+    @Test func aRefusedKeyIsReportedAtOnce() async throws {
+        let session = try Session(script: [.error(401, "Invalid API key"), .text("unused")])
+        session.viewModel.send("Hi")
+        try await session.finish()
+
+        #expect(session.viewModel.turnError == "Invalid API key")
+        #expect(ScriptedProvider.requests.count == 1)
+    }
+
+    /// A helper that's stopped keeps what it read. Run again with the same title, it carries
+    /// on from there instead of reading everything again.
+    @Test func aStoppedHelperCarriesOnFromWhereItStopped() async throws {
+        let agents: [String: Any] = ["agents": [["title": "Reader", "task": "Look for leaks in a.txt"]]]
+        let session = try Session(["a.txt": "LEAK-MARKER"], mode: .ask, script: [
+            .tools([("run_agents", agents)]),
+            // The helper reads the file, then is still thinking when the user stops it.
+            .tools([("read_file", ["path": "a.txt"])]),
+            .hang,
+            // After "continue": the agent runs the helper again, and it reports.
+            .tools([("run_agents", agents)]),
+            .text("Found a leak in a.txt"),
+            .text("Done.")
+        ])
+        session.viewModel.send("Audit")
+        try await session.wait("the helper's second step") { ScriptedProvider.requests.count == 3 }
+        session.viewModel.cancel()
+
+        // What the chat keeps says the helper can carry on, not just "cancelled".
+        try await session.wait("the helper's work to be kept") {
+            session.viewModel.messages.contains { $0.role == .tool && $0.content.contains("exactly the same title") }
+        }
+
+        session.viewModel.send("continue")
+        try await session.finish()
+
+        #expect(session.lastReply == "Done.")
+        #expect(ScriptedProvider.requests.count == 6, "The helper didn't read the file again")
+
+        // The helper's next request has what it read before it was stopped.
+        let resumed = ScriptedProvider.messages(inRequest: 4)
+        #expect(resumed.contains { ($0["role"] as? String) == "tool" && (($0["content"] as? String)?.contains("LEAK-MARKER") ?? false) })
+        #expect((resumed.first { ($0["role"] as? String) == "user" }?["content"] as? String) == "Look for leaks in a.txt")
+
+        let result = ScriptedProvider.messages(inRequest: 5).last?["content"] as? String ?? ""
+        #expect(result.contains("## Agent 1: Reader — done"))
+    }
+
     /// A chat only uses its own connection. The scripted model's can't draw, so the chat doesn't
     /// draw, even if another connection could; it searches without a key, and is told it can't
     /// draw.

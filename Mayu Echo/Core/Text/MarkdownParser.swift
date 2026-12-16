@@ -7,6 +7,8 @@ nonisolated enum MarkdownBlock: Equatable, Sendable {
         case bullet
         case number(Int)
         case task(isDone: Bool)
+        /// A further paragraph of the item above, with no marker of its own.
+        case continued
     }
 
     case heading(level: Int, text: String)
@@ -34,7 +36,15 @@ nonisolated enum MarkdownParser {
         private var blocks: [MarkdownBlock] = []
         private var paragraph: [String] = []
         /// How far each open level of the list is indented.
-        private var listIndents: [Int] = []
+        private var listIndents: [Int] = [] {
+            didSet {
+                if listIndents.isEmpty {
+                    lastNumbers = [:]
+                }
+            }
+        }
+        /// The last number at each level of the list: as written, and as shown.
+        private var lastNumbers: [Int: (written: Int, shown: Int)] = [:]
 
         init(lines: [String]) {
             self.lines = lines
@@ -73,7 +83,15 @@ nonisolated enum MarkdownParser {
                 parseTable()
             } else if let item = Self.listItem(trimmed) {
                 endParagraph()
-                blocks.append(.listItem(marker: item.marker, depth: listDepth(forIndent: indent), text: item.text))
+                let depth = listDepth(forIndent: indent)
+                blocks.append(.listItem(marker: numbered(item.marker, depth: depth), depth: depth, text: item.text))
+                index += 1
+            } else if indent > 0, paragraph.isEmpty, index > 0,
+                      lines[index - 1].trimmingCharacters(in: .whitespaces).isEmpty,
+                      blocks.last?.isInList ?? false,
+                      let depth = listIndents.lastIndex(where: { $0 < indent }) {
+                // An indented paragraph after a blank line is still part of the item above.
+                blocks.append(.listItem(marker: .continued, depth: min(depth, 5), text: trimmed))
                 index += 1
             } else if indent > 0, paragraph.isEmpty,
                       case .listItem(let marker, let depth, let text)? = blocks.last,
@@ -129,6 +147,20 @@ nonisolated enum MarkdownParser {
             return min(listIndents.count - 1, 5)
         }
 
+        /// A list written "1. 1. 1." counts up, as Markdown means it to.
+        private mutating func numbered(_ marker: MarkdownBlock.ListMarker, depth: Int) -> MarkdownBlock.ListMarker {
+            // A deeper list starts again under each item.
+            lastNumbers = lastNumbers.filter { $0.key <= depth }
+
+            guard case .number(let written) = marker else {
+                return marker
+            }
+
+            let shown = lastNumbers[depth].map { $0.written == written ? $0.shown + 1 : written } ?? written
+            lastNumbers[depth] = (written, shown)
+            return .number(shown)
+        }
+
         private mutating func parseCode(fence: String, language: String, indent: Int) {
             var body: [String] = []
             var isClosed = false
@@ -158,6 +190,7 @@ nonisolated enum MarkdownParser {
         }
 
         private mutating func parseQuote() {
+            // Each line stays a line: models quote logs, verse and lists of points this way.
             var quote: [String] = []
 
             while index < lines.count {
@@ -332,5 +365,13 @@ private nonisolated extension MarkdownBlock {
         }
 
         return false
+    }
+
+    /// A list item, or code that follows one: what an indented paragraph can continue.
+    var isInList: Bool {
+        switch self {
+        case .listItem, .code: true
+        default: false
+        }
     }
 }
