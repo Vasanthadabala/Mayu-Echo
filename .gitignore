@@ -14,3 +14,14 @@ DerivedData/
 
 # Release installers
 *.dmg
+
+# Promo material and the tool that makes it
+docs/promo/
+Tools/Promo/
+
+# Video and audio files
+*.mp4
+*.mov
+*.m4v
+*.webm
+*.m4a
