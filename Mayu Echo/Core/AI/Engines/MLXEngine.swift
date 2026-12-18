@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 
 actor MLXEngine: LLMEngine {
     private var loadedModel: LLMModel?
@@ -72,10 +73,21 @@ actor MLXEngine: LLMEngine {
             pendingLoad = nil
         }
 
-        let container = try await LLMModelFactory.shared.loadContainer(
-            from: localDirectory,
-            using: tokenizerLoader
-        )
+        let container: ModelContainer
+
+        // Text models load as language models. Models that also read images, like Inkling 2,
+        // are only known to MLX's vision-language library, so those load there instead.
+        do {
+            container = try await LLMModelFactory.shared.loadContainer(
+                from: localDirectory,
+                using: tokenizerLoader
+            )
+        } catch ModelFactoryError.unsupportedModelType {
+            container = try await VLMModelFactory.shared.loadContainer(
+                from: localDirectory,
+                using: tokenizerLoader
+            )
+        }
 
         var loaded = downloader.modelWithLocalStatus(model)
         loaded.localPath = localDirectory.path
@@ -317,12 +329,16 @@ private nonisolated struct TemplateContext: Sendable {
         in container: ModelContainer
     ) async -> TemplateContext {
         let preferred: [String: any Sendable] = switch (allowsThinking, intelligence) {
-        case (false, _), (true, .low): ["enable_thinking": false]
+        case (false, _), (true, .low): ["enable_thinking": false, "reasoning_effort": "none"]
         case (true, .max): ["enable_thinking": true, "reasoning_effort": "xhigh"]
         case (true, _): ["enable_thinking": true]
         }
+        // Without the effort, for templates that don't know the one asked for. (Inkling 2
+        // only stops thinking for "none", which Qwen3.8 doesn't accept.)
+        var withoutEffort = preferred
+        withoutEffort["reasoning_effort"] = nil
 
-        for values in [preferred, nil] {
+        for values in [preferred, withoutEffort, nil] {
             if let promptEnd = await promptEnd(with: values, in: container) {
                 return TemplateContext(
                     values: values,
@@ -396,7 +412,7 @@ private nonisolated enum MLXReply {
             topP: Float(options.topP),
             repetitionPenalty: Float(options.repetitionPenalty)
         )
-        let cache = context.model.newCache(parameters: parameters)
+        let cache = try context.model.newCache(parameters: parameters)
 
         // The thinking can only be ended where it's a single token, as in Qwen's models.
         let closeTag = template.thinkingCloseTag.flatMap { tag in
@@ -464,7 +480,7 @@ private nonisolated enum MLXReply {
         // The iterator works out the next token ahead of time. Wait for that, so the cache
         // is no longer in use when the answer starts.
         defer {
-            MLX.Stream().synchronize()
+            MLX.Stream.defaultStream.synchronize()
         }
 
         let tokenizer = context.tokenizer
@@ -531,9 +547,14 @@ private nonisolated enum MLXReply {
             cache: cache,
             parameters: parameters
         )
+        // The thinking stays in the text, in its tags, as the app reads it. (MLX would
+        // otherwise take `<think>` blocks out and send them as reasoning.)
+        var configuration = context.configuration
+        configuration.reasoningConfig = nil
+
         let (stream, task) = MLXLMCommon.generateTask(
             promptTokenCount: input.text.tokens.size,
-            modelConfiguration: context.configuration,
+            modelConfiguration: configuration,
             tokenizer: context.tokenizer,
             iterator: iterator
         )
@@ -544,10 +565,20 @@ private nonisolated enum MLXReply {
             switch item {
             case .chunk(let text):
                 writer.write(text)
+            case .reasoning(let text):
+                // Models with their own message framing, like Inkling 2, send their thinking
+                // apart from the answer. It goes back in thinking tags, so it's shown the same.
+                writer.writeThinking(text)
             case .toolCall(let call):
                 // Written back as the block the local tool protocol reads, so it's handled
                 // like a call from llama.cpp (and shown as written when tools are off).
                 writer.write(toolCallBlock(for: call))
+            case .rejectedToolCall(let rejected):
+                // Not a call MLX could read. The text is passed on, so the app's own reading
+                // of tool calls gets its chance at it.
+                writer.write(rejected.rawTextPreview)
+            case .steering:
+                break
             case .info(let info):
                 // MLX counts the limit on a copy of the iterator, so a reply that reached it
                 // is reported as stopped. Its own count of the tokens written is right.
@@ -609,7 +640,7 @@ private nonisolated enum MLXReply {
 }
 
 /// Sends a reply's text on, holding back tool calls so they never flash into the chat.
-private nonisolated struct ReplyWriter {
+nonisolated struct ReplyWriter {
     let continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     let offersTools: Bool
     /// The prompt already opened the thinking block, so the reply only closes it. The
@@ -629,7 +660,37 @@ private nonisolated struct ReplyWriter {
         self.thinkingOpenTag = thinkingOpenTag
     }
 
+    /// Whether thinking sent apart from the answer is being written, so its tag is open.
+    private var isWritingThinking = false
+
+    /// Writes thinking the model sent apart from its answer, inside thinking tags.
+    mutating func writeThinking(_ text: String) {
+        guard !text.isEmpty else {
+            return
+        }
+
+        if !isWritingThinking {
+            isWritingThinking = true
+            // A prompt that opened thinking already has its tag written in front.
+            let tag = thinkingOpenTag == nil ? ReasoningText.tags[0].0 : ""
+            emit(tag + text)
+            return
+        }
+
+        emit(text)
+    }
+
     mutating func write(_ text: String) {
+        if isWritingThinking, !text.isEmpty {
+            isWritingThinking = false
+            // The answer, or a tool call, follows the thinking.
+            emit(ReasoningText.tags[0].1 + "\n\n")
+        }
+
+        emit(text)
+    }
+
+    private mutating func emit(_ text: String) {
         var text = text
 
         if let openTag = thinkingOpenTag {
@@ -650,6 +711,11 @@ private nonisolated struct ReplyWriter {
     }
 
     mutating func finish(reachedLimit: Bool) {
+        if isWritingThinking {
+            isWritingThinking = false
+            emit(ReasoningText.tags[0].1)
+        }
+
         if offersTools {
             continuation.finishToolAwareStream(&filter)
         }
