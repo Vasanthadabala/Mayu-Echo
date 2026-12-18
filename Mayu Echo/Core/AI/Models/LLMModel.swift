@@ -151,7 +151,8 @@ nonisolated extension LLMModel {
             ?? min(defaultLength, supported)
     }
 
-    // MLX runs the newest Qwen models. Each one is for a different amount of memory.
+    // MLX runs the newest Qwen models, and Inkling 2. Each one is for a different amount of
+    // memory.
 
     /// For Macs with 8 GB or more.
     static let qwen35_4B4Bit = LLMModel(
@@ -185,11 +186,21 @@ nonisolated extension LLMModel {
         isRecommendedForCoding: true
     )
 
+    /// For Macs with 32 GB or more. Thinking Machines' 26B model, which uses about 3B
+    /// parameters for each token and runs its middle layers three times over. About 17 GB.
+    static let inkling2Mini4Bit = LLMModel(
+        id: "inkling-2-mini-4bit",
+        displayName: "Inkling 2 Mini 4-bit",
+        repository: "mlx-community/Inkling-2-Mini-4bit",
+        isRecommendedForCoding: true
+    )
+
     static let defaultMLXModels: [LLMModel] = [
         .qwen35_4B4Bit,
         .qwen35_9B4Bit,
         .qwen38_27B4Bit,
-        .qwen36_35BA3B4Bit
+        .qwen36_35BA3B4Bit,
+        .inkling2Mini4Bit
     ]
 
     // The llama.cpp built into LLM.swift predates Qwen3.5 and Gemma 4, so its models are

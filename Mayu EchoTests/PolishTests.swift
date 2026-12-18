@@ -332,3 +332,60 @@ struct ReplyRenderingTests {
         #expect(String(styled.characters) == "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same")
     }
 }
+
+/// Models with their own message framing, like Inkling 2, send their thinking apart from the
+/// answer. It goes back in thinking tags, so the app hides it like any other model's.
+struct SeparateThinkingTests {
+    private func written(
+        thinkingOpenTag: String? = nil,
+        _ steps: (inout ReplyWriter) -> Void
+    ) async -> String {
+        let (stream, continuation) = AsyncThrowingStream<LLMStreamEvent, Error>.makeStream()
+        var writer = ReplyWriter(continuation: continuation, offersTools: false, thinkingOpenTag: thinkingOpenTag)
+        steps(&writer)
+        writer.finish(reachedLimit: false)
+
+        var text = ""
+        do {
+            for try await event in stream {
+                if case .token(let token) = event {
+                    text += token
+                }
+            }
+        } catch {}
+        return text
+    }
+
+    @Test func wrapsThinkingBeforeTheAnswer() async {
+        let text = await written {
+            $0.writeThinking("Seventeen ")
+            $0.writeThinking("times 23.")
+            $0.write("391.")
+        }
+
+        #expect(text == "<think>Seventeen times 23.</think>\n\n391.")
+        #expect(ReasoningText.hasAnswer(text))
+    }
+
+    @Test func closesThinkingThatEndsTheReply() async {
+        let text = await written { $0.writeThinking("Still thinking") }
+
+        #expect(text == "<think>Still thinking</think>")
+        #expect(!ReasoningText.hasAnswer(text))
+    }
+
+    @Test func usesTheTagThePromptOpened() async {
+        let text = await written(thinkingOpenTag: "<think>\n") {
+            $0.writeThinking("Hmm.")
+            $0.write("Done.")
+        }
+
+        #expect(text == "<think>\nHmm.</think>\n\nDone.")
+    }
+
+    @Test func leavesPlainAnswersAlone() async {
+        let text = await written { $0.write("Just an answer.") }
+
+        #expect(text == "Just an answer.")
+    }
+}

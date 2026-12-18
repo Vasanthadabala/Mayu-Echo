@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		6AF100012FAC000100000001 /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000100000006 /* MLXLLM */; };
 		6AF100012FAC000100000002 /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000100000007 /* MLXLMCommon */; };
+		6AF100012FAC000100000009 /* MLXVLM in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC00010000000A /* MLXVLM */; };
 		6AF100012FAC000100000003 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000100000008 /* Tokenizers */; };
 		6AF100012FAC000200000001 /* LLM in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000200000002 /* LLM */; };
 		6AF100012FAC000300000001 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 6AF100012FAC000300000002 /* SwiftTerm */; };
@@ -62,6 +63,7 @@
 			files = (
 				6AF100012FAC000100000001 /* MLXLLM in Frameworks */,
 				6AF100012FAC000100000002 /* MLXLMCommon in Frameworks */,
+				6AF100012FAC000100000009 /* MLXVLM in Frameworks */,
 				6AF100012FAC000100000003 /* Tokenizers in Frameworks */,
 				6AF100012FAC000200000001 /* LLM in Frameworks */,
 				6AF100012FAC000300000001 /* SwiftTerm in Frameworks */,
@@ -127,6 +129,7 @@
 			packageProductDependencies = (
 				6AF100012FAC000100000006 /* MLXLLM */,
 				6AF100012FAC000100000007 /* MLXLMCommon */,
+				6AF100012FAC00010000000A /* MLXVLM */,
 				6AF100012FAC000100000008 /* Tokenizers */,
 				6AF100012FAC000200000002 /* LLM */,
 				6AF100012FAC000300000002 /* SwiftTerm */,
@@ -605,8 +608,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/ml-explore/mlx-swift-lm";
 			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 3.31.3;
+				kind = revision;
+				revision = 0cbfdffd5ccc218a28effa110ae2ac3e22629f03;
 			};
 		};
 		6AF100012FAC000100000005 /* XCRemoteSwiftPackageReference "swift-transformers" */ = {
@@ -645,6 +648,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 6AF100012FAC000100000004 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
 			productName = MLXLMCommon;
+		};
+		6AF100012FAC00010000000A /* MLXVLM */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 6AF100012FAC000100000004 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			productName = MLXVLM;
 		};
 		6AF100012FAC000100000008 /* Tokenizers */ = {
 			isa = XCSwiftPackageProductDependency;

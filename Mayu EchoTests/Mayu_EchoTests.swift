@@ -652,6 +652,14 @@ struct BuiltInModelTests {
         #expect(Set(ids).count == ids.count)
     }
 
+    /// Inkling 2 Mini runs with MLX, from the conversion MLX's own library was tried with.
+    @Test func offersInkling2Mini() {
+        let inkling = LLMModel.inkling2Mini4Bit
+        #expect(LLMModel.defaultMLXModels.contains { $0.id == inkling.id })
+        #expect(inkling.provider == .mlx)
+        #expect(inkling.repository == "mlx-community/Inkling-2-Mini-4bit")
+    }
+
     /// A retired built-in model that's on this Mac stays in the list, so it can be used or
     /// deleted. One that isn't downloaded doesn't come back.
     @Test func keepsOnlyDownloadedRetiredModels() {
