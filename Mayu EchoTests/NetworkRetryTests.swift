@@ -22,15 +22,6 @@ struct NetworkRetryTests {
         #expect(NetworkRetry.delay(beforeRetry: 500) == 60)
     }
 
-    /// These mean there's no internet, so the work waits for it instead of failing.
-    @Test func knowsWhenThereIsNoInternet() {
-        #expect(NetworkRetry.isOffline(URLError(.cannotFindHost)))
-        #expect(NetworkRetry.isOffline(URLError(.notConnectedToInternet)))
-        #expect(NetworkRetry.isOffline(URLError(.dnsLookupFailed)))
-        #expect(!NetworkRetry.isOffline(URLError(.networkConnectionLost)))
-        #expect(!NetworkRetry.isOffline(URLError(.timedOut)))
-    }
-
     // MARK: - Gemini's thinking
 
     /// Otherwise nothing arrives while Gemini thinks, which can take minutes.

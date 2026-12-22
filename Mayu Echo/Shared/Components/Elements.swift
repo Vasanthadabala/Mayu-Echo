@@ -83,12 +83,13 @@ struct Hairline: View {
     }
 }
 
-/// A small spinner that fits in a line of text.
+/// A small spinner that fits in a line of text. It's as wide as the icons beside it, so text
+/// doesn't move when one replaces the other.
 struct InlineSpinner: View {
     var body: some View {
         ProgressView()
             .controlSize(.mini)
-            .frame(width: 14, height: 14)
+            .frame(width: MayuMetrics.iconWidth, height: 14)
     }
 }
 

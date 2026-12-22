@@ -5,7 +5,7 @@ import Foundation
 nonisolated struct ContextBreakdown: Equatable, Sendable {
     enum Part: String, CaseIterable, Identifiable, Sendable {
         case messages = "Messages"
-        case instructions = "Instructions and project"
+        case instructions = "Instructions & project"
         case tools = "Tools"
         case reply = "Kept for the reply"
         case free = "Free space"
@@ -16,11 +16,18 @@ nonisolated struct ContextBreakdown: Equatable, Sendable {
     /// The system prompt and tool descriptions of the last request. Nil until a message has
     /// been sent in this chat.
     var overhead: RequestOverhead?
-    /// The conversation, and what's being written.
+    /// The conversation, and what's being written once `including(draft:)` has added it.
     var messages: Int
     /// Room the reply needs, which messages can't use.
     var replyReserve: Int
     var contextLength: Int
+
+    /// The same with the message being written, which will take up room too.
+    func including(draft: String) -> ContextBreakdown {
+        var breakdown = self
+        breakdown.messages += ConversationHistory.estimatedTokens(in: draft)
+        return breakdown
+    }
 
     var used: Int {
         messages + (overhead?.instructions ?? 0) + (overhead?.tools ?? 0)

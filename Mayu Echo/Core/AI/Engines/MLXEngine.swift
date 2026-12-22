@@ -102,7 +102,8 @@ actor MLXEngine: LLMEngine {
     }
 
     func unload(model: LLMModel) async {
-        guard isLoaded(model) else {
+        // Also one that's still loading, which would otherwise stay in memory once it had.
+        guard isLoaded(model) || pendingLoad?.modelID == model.id else {
             return
         }
 
@@ -118,13 +119,22 @@ actor MLXEngine: LLMEngine {
 
     /// Frees whichever model is loaded, stopping any reply that's using it.
     func unloadCurrentModel() async {
-        guard loadedContainer != nil else {
+        guard loadedContainer != nil || pendingLoad != nil else {
             return
         }
 
         generationTask?.cancel()
         await waitForIdle()
         releaseModel()
+    }
+
+    /// Frees a model once nothing is using it. Never cuts a reply short.
+    func unloadWhenIdle(model: LLMModel) async {
+        await waitForIdle()
+
+        if isLoaded(model) {
+            releaseModel()
+        }
     }
 
     private func releaseModel() {
@@ -134,10 +144,17 @@ actor MLXEngine: LLMEngine {
         Memory.clearCache()
     }
 
-    /// Waits until no reply is running, including one that was cancelled but hasn't stopped.
+    /// Waits until no reply is running, including one that was cancelled but hasn't stopped,
+    /// and no model is loading. A load can't be stopped partway.
     private func waitForIdle() async {
-        while let generationTask {
-            await generationTask.value
+        while true {
+            if let generationTask {
+                await generationTask.value
+            } else if let pendingLoad {
+                _ = try? await pendingLoad.task.value
+            } else {
+                return
+            }
         }
     }
 

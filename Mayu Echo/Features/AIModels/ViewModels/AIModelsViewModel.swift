@@ -57,13 +57,17 @@ final class AIModelsViewModel: ObservableObject {
 
     /// Deletes what a stopped download left, freeing its space.
     func deletePartialDownload(_ model: LLMModel) {
-        guard case .stopped = state(for: model) else {
-            return
+        switch state(for: model) {
+        case .stopped: break
+        // One that failed leaves the same behind.
+        case .failed where !model.isDownloaded: break
+        default: return
         }
 
         do {
             try downloader.deletePartialDownload(of: model)
             partialDownloads[model.id] = nil
+            downloadStates[model.id] = nil
         } catch {
             downloadStates[model.id] = .failed(error.localizedDescription)
         }
@@ -241,18 +245,11 @@ final class AIModelsViewModel: ObservableObject {
 
         var model = LLMModel.customLlamaCppModel(name: fileName, localPath: url.path)
 
-        // Without this, the file can't be opened after the app is relaunched, so it's not
-        // worth adding.
-        do {
-            model.bookmarkData = try url.bookmarkData(
-                options: .withSecurityScope,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
-        } catch {
-            addModelError = "Mayu Echo can’t keep access to \(fileName) after it quits: \(error.localizedDescription)"
+        guard let bookmark = bookmark(for: url) else {
             return false
         }
+
+        model.bookmarkData = bookmark
 
         guard !models.contains(where: { $0.id == model.id }) else {
             addModelError = "This model is already in your library."
@@ -264,6 +261,48 @@ final class AIModelsViewModel: ObservableObject {
         persistCustomModels()
         addModelError = nil
         return true
+    }
+
+    /// Points an added model at its file again, after it was moved somewhere its bookmark
+    /// couldn't follow, or replaced.
+    @discardableResult
+    func locateGGUFFile(of model: LLMModel, at url: URL) -> Bool {
+        guard let index = models.firstIndex(where: { $0.id == model.id }) else {
+            return false
+        }
+
+        guard url.pathExtension.lowercased() == "gguf" else {
+            addModelError = "The selected file is not a .gguf model."
+            return false
+        }
+
+        guard let bookmark = bookmark(for: url) else {
+            return false
+        }
+
+        var found = models[index]
+        found.localPath = url.path
+        found.bookmarkData = bookmark
+        models[index] = downloader.ggufModelWithLocalStatus(found)
+        downloadStates[model.id] = nil
+        persistCustomModels()
+        addModelError = nil
+        return true
+    }
+
+    /// Without this, the file can't be opened after the app is relaunched, so it's not worth
+    /// adding. Sets `addModelError` if it can't be made.
+    private func bookmark(for url: URL) -> Data? {
+        do {
+            return try url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            addModelError = "Mayu Echo can’t keep access to \(url.lastPathComponent) after it quits: \(error.localizedDescription)"
+            return nil
+        }
     }
 
     /// Downloads under way, so each can be stopped.
@@ -286,28 +325,7 @@ final class AIModelsViewModel: ObservableObject {
             defer { downloadTasks[model.id] = nil }
 
             do {
-                switch model.provider {
-                case .mlx:
-                    let localURL = try await downloader.download(model: model) { progress in
-                        self.updateDownloadProgress(progress, for: model.id)
-                    }
-                    markDownloaded(
-                        modelID: model.id,
-                        resolvedModel: downloader.modelWithLocalStatus(model),
-                        fallbackLocalPath: localURL.path
-                    )
-                case .llamaCpp:
-                    let localURL = try await downloader.downloadGGUF(model: model) { progress in
-                        self.updateDownloadProgress(progress, for: model.id)
-                    }
-                    markDownloaded(
-                        modelID: model.id,
-                        resolvedModel: downloader.ggufModelWithLocalStatus(model),
-                        fallbackLocalPath: localURL.path
-                    )
-                case .api:
-                    markDownloaded(modelID: model.id, resolvedModel: model, fallbackLocalPath: "")
-                }
+                try await downloadRetrying(model)
                 downloadStates[model.id] = .downloaded
                 refresh()
             } catch where error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
@@ -316,7 +334,61 @@ final class AIModelsViewModel: ObservableObject {
                 partialDownloads[model.id] = downloader.partialDownload(of: model)
             } catch {
                 downloadStates[model.id] = .failed(error.localizedDescription)
+                partialDownloads[model.id] = downloader.partialDownload(of: model)
             }
+        }
+    }
+
+    /// How many tries in a row may get nothing before a download is reported as failed.
+    private static let maximumDownloadRetries = 5
+
+    /// Downloads a model, carrying on when the connection drops. Models take long enough to
+    /// download that a dropped connection is to be expected.
+    private func downloadRetrying(_ model: LLMModel) async throws {
+        var retries = 0
+        var arrived = downloader.partialDownload(of: model)?.completedBytes ?? 0
+
+        while true {
+            do {
+                return try await downloadOnce(model)
+            } catch where HuggingFaceModelDownloader.isWorthRetrying(error) && !Task.isCancelled {
+                let nowArrived = downloader.partialDownload(of: model)?.completedBytes ?? 0
+
+                // Any progress starts the count again.
+                retries = nowArrived > arrived ? 1 : retries + 1
+                arrived = nowArrived
+
+                guard retries <= Self.maximumDownloadRetries else {
+                    throw error
+                }
+
+                try await Task.sleep(for: .seconds(NetworkRetry.delay(beforeRetry: retries)))
+            }
+        }
+    }
+
+    private func downloadOnce(_ model: LLMModel) async throws {
+        switch model.provider {
+        case .mlx:
+            let localURL = try await downloader.download(model: model) { progress in
+                self.updateDownloadProgress(progress, for: model.id)
+            }
+            markDownloaded(
+                modelID: model.id,
+                resolvedModel: downloader.modelWithLocalStatus(model),
+                fallbackLocalPath: localURL.path
+            )
+        case .llamaCpp:
+            let localURL = try await downloader.downloadGGUF(model: model) { progress in
+                self.updateDownloadProgress(progress, for: model.id)
+            }
+            markDownloaded(
+                modelID: model.id,
+                resolvedModel: downloader.ggufModelWithLocalStatus(model),
+                fallbackLocalPath: localURL.path
+            )
+        case .api:
+            markDownloaded(modelID: model.id, resolvedModel: model, fallbackLocalPath: "")
         }
     }
 

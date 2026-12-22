@@ -756,30 +756,45 @@ nonisolated enum ProjectAgentTools {
         return withSecurityScope(context: context) {
             var isDirectory: ObjCBool = false
 
-            guard FileManager.default.fileExists(atPath: resolvedPath, isDirectory: &isDirectory),
-                  !isDirectory.boolValue else {
+            guard FileManager.default.fileExists(atPath: resolvedPath, isDirectory: &isDirectory) else {
                 return "Error: '\(relativePath)' does not exist."
             }
 
+            guard !isDirectory.boolValue else {
+                return "Error: '\(relativePath)' is a folder. Use list_directory to see what's in it."
+            }
+
             guard let data = ProjectFileAccess.boundedData(atPath: resolvedPath, maxBytes: maxReadOnlyFileBytes) else {
-                return "Error: '\(relativePath)' is too large to read (over 64MB), or can't be read. Use search_files to look inside it."
+                return "Error: '\(relativePath)' is too large to read (over 64MB), or can't be read."
             }
 
             guard let text = String(data: data, encoding: .utf8) else {
-                return "Error: '\(relativePath)' is not a text file."
+                return "Error: '\(relativePath)' is not a text file, or its text isn't UTF-8."
             }
+
+            // Room for the note that says where to read on from, which would otherwise be cut
+            // off, and the model would skip what wasn't shown.
+            let characterBudget = max(500, min(characterLimit, maxToolResultCharacters) - 200)
 
             // Minified files are one huge line, so lines are no use for paging.
             if let charOffset = intArgument(arguments["char_offset"]) {
-                let count = min(intArgument(arguments["char_count"]) ?? LargeFileReading.defaultCharacterCount, maxToolResultCharacters)
+                let count = min(intArgument(arguments["char_count"]) ?? LargeFileReading.defaultCharacterCount, characterBudget)
                 return LargeFileReading.characterWindow(of: text, path: relativePath, offset: max(charOffset, 0), count: count)
             }
 
-            if LargeFileReading.hasLongLines(text) {
+            // Counted as bytes: splitting a big log into a string a line, for every page read,
+            // took several times the file's size.
+            let newline = UInt8(ascii: "\n")
+            let totalLines = text.utf8.reduce(1) { $1 == newline ? $0 + 1 : $0 }
+            // A file with one long line among thousands still has lines to read by, when some
+            // of them were asked for.
+            let asksForSomeLines = requestedOffset > 1 || (arguments["limit"] != nil && requestedLimit < totalLines)
+
+            if !asksForSomeLines, LargeFileReading.hasLongLines(text) {
                 // Only for smaller files: reading one into objects takes several times its size.
                 if (relativePath as NSString).pathExtension.lowercased() == "json",
                    data.count <= 8_000_000,
-                   let outline = LargeFileReading.jsonOutline(data, path: relativePath, characterLimit: maxToolResultCharacters) {
+                   let outline = LargeFileReading.jsonOutline(data, path: relativePath, characterLimit: characterBudget) {
                     return outline
                 }
 
@@ -787,14 +802,9 @@ nonisolated enum ProjectAgentTools {
                     of: text,
                     path: relativePath,
                     offset: 0,
-                    count: LargeFileReading.defaultCharacterCount
+                    count: min(LargeFileReading.defaultCharacterCount, characterBudget)
                 ) + "\n(This file has very long lines, so it's shown by character position.)"
             }
-
-            // Counted and cut as bytes, and only as far as the page: splitting a big log into
-            // a string a line, for every page read, took several times the file's size.
-            let newline = UInt8(ascii: "\n")
-            let totalLines = text.utf8.reduce(1) { $1 == newline ? $0 + 1 : $0 }
 
             guard requestedOffset <= totalLines else {
                 return "Error: '\(relativePath)' has only \(totalLines) lines, but offset \(requestedOffset) was requested."
@@ -803,14 +813,25 @@ nonisolated enum ProjectAgentTools {
             let startIndex = requestedOffset - 1
             // Clamped before adding, so a huge requested limit can't overflow.
             let endIndex = startIndex + min(requestedLimit, totalLines - startIndex)
+            // Cut as bytes too, and only as far as the page.
             let lines = text.utf8.split(separator: newline, maxSplits: endIndex, omittingEmptySubsequences: false)
             // Number the lines so the model can reason about and cite exact locations. Whole
             // lines only, up to the size limit, so "read on from here" never skips any.
             var shown: [String] = []
             var characters = 0
+            // One line asked for on its own gets all the room there is.
+            let lineLength = endIndex - startIndex == 1 ? lineBudget - 150 : LargeFileReading.longLineLength
 
             for index in startIndex..<endIndex {
-                let numbered = "\(index + 1)\t\(String(decoding: lines[index], as: UTF8.self))"
+                var line = String(decoding: lines[index], as: UTF8.self)
+
+                if line.count > lineLength {
+                    let rest = line.count - lineLength
+                    let position = text.distance(from: text.startIndex, to: lines[index].startIndex) + lineLength
+                    line = String(line.prefix(lineLength)) + "… [\(rest.formatted()) more characters in this line. Read them with char_offset: \(position).]"
+                }
+
+                let numbered = "\(index + 1)\t\(line)"
 
                 // The first line is always shown, so reading on can't get stuck.
                 if !shown.isEmpty, characters + numbered.count + 1 > lineBudget {
@@ -823,11 +844,6 @@ nonisolated enum ProjectAgentTools {
 
             let shownEnd = startIndex + shown.count
             var rendered = shown.joined(separator: "\n")
-
-            // One very long line on its own.
-            if rendered.count > lineBudget {
-                rendered = String(rendered.prefix(lineBudget)) + "\n… [line cut short]"
-            }
 
             if shownEnd < totalLines {
                 rendered += "\n\n… \(totalLines - shownEnd) more lines. Read them with offset: \(shownEnd + 1)."
@@ -877,11 +893,17 @@ nonisolated enum ProjectAgentTools {
             }
 
             let visible = entries
-                .filter { entry in
+                .compactMap { entry -> String? in
                     var isDirectory: ObjCBool = false
                     let path = (resolvedPath as NSString).appendingPathComponent(entry)
                     FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
-                    return !isHiddenEntry(entry, isDirectory: isDirectory.boolValue)
+
+                    guard !isHiddenEntry(entry, isDirectory: isDirectory.boolValue) else {
+                        return nil
+                    }
+
+                    // So a folder isn't taken for a file, and read.
+                    return isDirectory.boolValue ? entry + "/" : entry
                 }
                 .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
 
@@ -1042,44 +1064,71 @@ nonisolated enum ProjectAgentTools {
             let projectRoot = context.rootPath
             let (files, sawEveryFile) = projectFiles(under: rootPath)
             let stoppedEarly = sawEveryFile ? "" : scanLimitNote
+            // A file named as the path is searched whatever its extension. In a wider search,
+            // lock files are left out, since their matches would crowd out everything else.
+            let isOneFile = files == [rootPath]
+            // Text that might have held a match, but wasn't looked at.
+            var notSearched: [String] = []
 
             var resultLines: [String] = []
             var matchCount = 0
             var filesWithMatches = 0
             let matchCap = 200
+            // A pattern like `.*name` takes time that grows with the square of a line's length,
+            // which in a minified file is hours. Files that take too long are named instead.
+            let matcher = LineMatcher(query: query, regex: regex, deadline: Date() + searchTimeLimit)
+            var tookTooLong: [String] = []
 
-            for fullPath in files {
+            /// Looks through one file. Returns an answer that ends the search, if there is one.
+            func search(_ fullPath: String) -> String? {
                 let ext = (fullPath as NSString).pathExtension.lowercased()
 
                 if let extensionFilter, !extensionFilter.isEmpty, ext != extensionFilter {
-                    continue
+                    return nil
                 }
 
-                if binaryFileExtensions.contains(ext) {
-                    continue
+                if binaryFileExtensions.contains(ext), !isOneFile {
+                    if ext == "lock" {
+                        notSearched.append(relativeDisplayPath(fullPath, projectRoot: projectRoot))
+                    }
+
+                    return nil
+                }
+
+                guard let data = ProjectFileAccess.boundedData(
+                    atPath: fullPath,
+                    maxBytes: isOneFile ? maxReadOnlyFileBytes : maxSearchableFileBytes
+                ) else {
+                    if isOneFile {
+                        return "Error: '\(relativePath)' is too large to search (over 64MB), or can't be read."
+                    }
+
+                    notSearched.append(relativeDisplayPath(fullPath, projectRoot: projectRoot))
+                    return nil
                 }
 
                 // A NUL byte near the start means it's binary, even with a text-like extension.
-                guard let data = ProjectFileAccess.boundedData(atPath: fullPath, maxBytes: maxSearchableFileBytes),
-                      !data.prefix(8_192).contains(0),
-                      let contents = String(data: data, encoding: .utf8) else {
-                    continue
-                }
+                guard !data.prefix(8_192).contains(0), let contents = String(data: data, encoding: .utf8) else {
+                    if isOneFile {
+                        return "Error: '\(relativePath)' is not a text file, or its text isn't UTF-8, so it wasn't searched."
+                    }
 
-                // Most files don't match at all. Checking the whole file first skips splitting
-                // it into lines and matching each one.
-                let fileMatches: Bool
-                if let regex {
-                    fileMatches = regex.firstMatch(in: contents, range: NSRange(contents.startIndex..., in: contents)) != nil
-                } else {
-                    fileMatches = contents.range(of: query, options: .caseInsensitive) != nil
-                }
-
-                guard fileMatches else {
-                    continue
+                    return nil
                 }
 
                 let displayPath = relativeDisplayPath(fullPath, projectRoot: projectRoot)
+                matcher.startFile()
+
+                // Most files don't match at all. Checking the whole file first skips splitting
+                // it into lines and matching each one.
+                guard matcher.matches(contents) else {
+                    if matcher.ranOutOfTime {
+                        tookTooLong.append(displayPath)
+                    }
+
+                    return nil
+                }
+
                 var fileHadMatch = false
 
                 // Where each line starts in the file, in characters, as read_file's char_offset
@@ -1090,15 +1139,12 @@ nonisolated enum ProjectAgentTools {
                     let lineStart = nextLineStart
                     nextLineStart += line.count + (line.last == "\r" ? 0 : 1)
 
-                    let matched: Bool
-                    if let regex {
-                        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-                        matched = regex.firstMatch(in: line, range: range) != nil
-                    } else {
-                        matched = line.range(of: query, options: .caseInsensitive) != nil
-                    }
+                    guard matcher.matches(line) else {
+                        if matcher.ranOutOfTime {
+                            tookTooLong.append(displayPath)
+                            break
+                        }
 
-                    guard matched else {
                         continue
                     }
 
@@ -1106,8 +1152,7 @@ nonisolated enum ProjectAgentTools {
                     if line.count > LargeFileReading.longLineLength {
                         let snippets = LargeFileReading.matchSnippets(
                             in: line,
-                            query: query,
-                            regex: regex,
+                            matcher: matcher,
                             limit: matchCap - matchCount
                         )
 
@@ -1140,20 +1185,52 @@ nonisolated enum ProjectAgentTools {
                     filesWithMatches += 1
                 }
 
+                return nil
+            }
+
+            for fullPath in files {
+                // The user pressed Stop, so nobody is waiting for the answer.
+                if Task.isCancelled {
+                    return "Stopped."
+                }
+
+                // Each file is let go of before the next is read. Otherwise all of them stayed in
+                // memory until the search was over.
+                if let answer = autoreleasepool(invoking: { search(fullPath) }) {
+                    return answer
+                }
+
                 if matchCount >= matchCap {
                     resultLines.append("… stopped at \(matchCap) matches. Narrow the search (add a path or file_extension) for more.")
                     break
                 }
+
+                if matcher.isPastDeadline {
+                    resultLines.append("… stopped after \(Int(searchTimeLimit)) seconds, before every file was searched. Use a simpler pattern, or narrow the search (add a path or file_extension).")
+                    break
+                }
             }
 
+            let slow = tookTooLong.isEmpty
+                ? ""
+                : "\n(The pattern took too long in \(tookTooLong.prefix(5).joined(separator: ", "))\(tookTooLong.count > 5 ? " and \(tookTooLong.count - 5) more" : ""), so matches there may be missing. A pattern without a leading .* is much quicker.)"
+
             guard !resultLines.isEmpty else {
-                return "No matches for '\(query)'." + stoppedEarly
+                let shown = notSearched.sorted().prefix(5).joined(separator: ", ")
+                let more = notSearched.count > 5 ? " and \(notSearched.count - 5) more" : ""
+                let skipped = notSearched.isEmpty
+                    ? ""
+                    : "\n(Not searched, being lock files or very large: \(shown)\(more). Give one as `path` to look inside it.)"
+                return "No matches for '\(query)'." + stoppedEarly + skipped + slow
             }
 
             let header = "\(matchCount) match\(matchCount == 1 ? "" : "es") in \(filesWithMatches) file\(filesWithMatches == 1 ? "" : "s"):\n"
-            return header + resultLines.joined(separator: "\n") + stoppedEarly
+            return header + resultLines.joined(separator: "\n") + stoppedEarly + slow
         }
     }
+
+    /// How long one search may take in all.
+    private static let searchTimeLimit: TimeInterval = 30
 
     /// Added to a result when the walk stopped at the limit, so "no matches" isn't taken to
     /// mean the whole project.

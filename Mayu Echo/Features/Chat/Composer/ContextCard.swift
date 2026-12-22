@@ -27,7 +27,8 @@ struct ContextStatus {
     }
 
     static func percent(_ fraction: Double) -> String {
-        fraction.formatted(.percent.precision(.fractionLength(fraction > 0 && fraction < 0.01 ? 1 : 0)))
+        // One decimal under 1%, unless that would only say "0.0%" or "1.0%".
+        fraction.formatted(.percent.precision(.fractionLength(fraction >= 0.001 && fraction < 0.0095 ? 1 : 0)))
     }
 }
 
@@ -36,6 +37,7 @@ struct ContextStatus {
 struct ContextWindowButton: View {
     let status: ContextStatus
     @State private var isOpen = false
+    @State private var isHovered = false
 
     var body: some View {
         let percent = ContextStatus.percent(status.breakdown.fraction)
@@ -48,11 +50,13 @@ struct ContextWindowButton: View {
                 .frame(width: 28, height: 28)
                 .background {
                     RoundedRectangle(cornerRadius: MayuMetrics.smallRadius, style: .continuous)
-                        .fill(isOpen ? Color.mayuFillStrong : .clear)
+                        .fill(isOpen ? Color.mayuFillStrong : (isHovered ? Color.mayuFill : .clear))
                 }
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.mayuQuick, value: isHovered)
         .help("\(percent) of the context window used")
         .accessibilityLabel("Context window, \(percent) used")
         // Opens from the ring, with its arrow pointing at it. Clicking elsewhere or pressing

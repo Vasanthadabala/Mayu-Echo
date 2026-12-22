@@ -71,12 +71,16 @@ actor MCPConnection {
     private let urlSession = URLSession(configuration: .ephemeral)
 
     static let latestProtocolVersion = "2025-06-18"
-    private static let connectTimeout: TimeInterval = 30
+    static let connectTimeout: TimeInterval = 30
     private static let callTimeout: TimeInterval = 300
 
     /// The start under way, so callers at the same moment share it instead of each
     /// initializing the server.
-    private var startTask: Task<Void, Error>?
+    private var startTask: Task<Void, Never>?
+    /// Which start that is, so a late word from one that was stopped isn't taken for this one's.
+    private var startNumber = 0
+    private var startWaiters: [Int: CheckedContinuation<Void, Error>] = [:]
+    private var nextWaiterID = 1
 
     init(config: MCPServerConfig, secrets: MCPServerSecrets) {
         self.config = config
@@ -89,30 +93,70 @@ actor MCPConnection {
 
     // MARK: - Using it
 
+    /// Whether it's still connecting, perhaps for someone who has stopped waiting.
+    var isStarting: Bool {
+        startTask != nil
+    }
+
     /// Connects and reads the server's tools, unless that's done already.
-    func start() async throws {
+    ///
+    /// Stop, or the limit, ends the wait but not the start. Another chat may be waiting for it
+    /// too, and a server that takes a while the first time, like one `npx` has to download, is
+    /// then ready for the next message. Started again each time, it never would be.
+    func start(waitingAtMost limit: TimeInterval = MCPConnection.connectTimeout * 2) async throws {
         guard !isReady else {
             return
         }
 
-        if let startTask {
-            return try await startTask.value
-        }
+        if startTask == nil {
+            startNumber += 1
+            let number = startNumber
 
-        let task = Task { try await connect() }
-        startTask = task
-        defer {
-            if startTask == task {
-                startTask = nil
+            startTask = Task { [weak self] in
+                do {
+                    try await self?.connect()
+                    await self?.finishStart(number, with: .success(()))
+                } catch {
+                    await self?.finishStart(number, with: .failure(error))
+                }
             }
         }
 
-        // Stop, or a time limit, ends the start too.
+        let id = nextWaiterID
+        nextWaiterID += 1
+
         try await withTaskCancellationHandler {
-            try await task.value
+            try await withCheckedThrowingContinuation { continuation in
+                startWaiters[id] = continuation
+
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(limit))
+                    await self?.stopWaiting(id, because: MCPError.timedOut("connecting"))
+                }
+            }
         } onCancel: {
-            task.cancel()
+            Task { await self.stopWaiting(id, because: CancellationError()) }
         }
+    }
+
+    private func finishStart(_ number: Int, with result: Result<Void, Error>) {
+        // Stopped meanwhile, which has already told everyone.
+        guard number == startNumber, startTask != nil else {
+            return
+        }
+
+        startTask = nil
+        endStartWaits(with: result)
+    }
+
+    private func endStartWaits(with result: Result<Void, Error>) {
+        let waiting = startWaiters
+        startWaiters = [:]
+        waiting.values.forEach { $0.resume(with: result) }
+    }
+
+    private func stopWaiting(_ id: Int, because error: Error) {
+        startWaiters.removeValue(forKey: id)?.resume(throwing: error)
     }
 
     private func connect() async throws {
@@ -159,11 +203,23 @@ actor MCPConnection {
         readTask = nil
         startTask?.cancel()
         startTask = nil
-        (process?.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        stopReading(process)
 
         if let process, process.isRunning {
-            process.terminate()
-            MCPProcesses.forget(process.processIdentifier)
+            let pid = process.processIdentifier
+            // Everything it started too, and for good if it doesn't listen, as a command left
+            // running in the background is stopped. It's remembered until then, so quitting in
+            // the meantime still stops it.
+            let target = MCPProcesses.target(for: pid)
+            kill(target, SIGTERM)
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if kill(target, 0) == 0 {
+                    kill(target, SIGKILL)
+                }
+
+                MCPProcesses.forget(pid)
+            }
         }
 
         process = nil
@@ -171,6 +227,13 @@ actor MCPConnection {
         isReady = false
         sessionID = nil
         failPending(MCPError.ended(errorTail))
+        endStartWaits(with: .failure(MCPError.ended(errorTail)))
+    }
+
+    private func stopReading(_ process: Process?) {
+        for pipe in [process?.standardOutput, process?.standardError] {
+            (pipe as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        }
     }
 
     // MARK: - Messages
@@ -305,15 +368,33 @@ actor MCPConnection {
         MCPProcesses.track(process.processIdentifier)
         self.process = process
         input = stdin.fileHandleForWriting
+        // Writing to a server that has just stopped fails, and the error is handled. Without
+        // this, the system ends the whole app instead.
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
-        let output = stdout.fileHandleForReading
+        // Not `FileHandle.bytes`: all of its reads in the app wait in one line, so a server with
+        // nothing to say kept the others from being heard.
+        let (messages, feed) = AsyncStream.makeStream(of: Data.self)
+        let lines = LineSplitter()
+
+        stdout.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                lines.remainder().map { _ = feed.yield($0) }
+                feed.finish()
+                return
+            }
+
+            lines.adding(data).forEach { feed.yield($0) }
+        }
+
         let id = process.processIdentifier
         readTask = Task { [weak self] in
-            do {
-                for try await line in output.bytes.eventStreamLines {
-                    await self?.received(Data(line.utf8))
-                }
-            } catch {}
+            for await message in messages {
+                await self?.received(message)
+            }
 
             await self?.programEnded(processID: id)
         }
@@ -397,7 +478,7 @@ actor MCPConnection {
             return
         }
 
-        (ended.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        stopReading(ended)
         MCPProcesses.forget(processID)
 
         process = nil
@@ -511,6 +592,37 @@ actor MCPConnection {
     }
 }
 
+/// Splits a program's output into lines as it arrives. Used from one thread at a time.
+nonisolated final class LineSplitter: @unchecked Sendable {
+    /// The start of a line whose end hasn't arrived.
+    private var partial = Data()
+
+    /// The lines that `data` finishes, without the empty ones.
+    func adding(_ data: Data) -> [Data] {
+        var lines: [Data] = []
+        var rest = data[...]
+
+        while let end = rest.firstIndex(of: 0x0A) {
+            partial.append(rest[..<end])
+            rest = rest[rest.index(after: end)...]
+
+            if !partial.isEmpty {
+                lines.append(partial)
+                partial = Data()
+            }
+        }
+
+        partial.append(rest)
+        return lines
+    }
+
+    /// A last line that wasn't ended.
+    func remainder() -> Data? {
+        defer { partial = Data() }
+        return partial.isEmpty ? nil : partial
+    }
+}
+
 /// Turning what a tool returned into text for the model.
 nonisolated enum MCPToolResult {
     /// Text parts as they are, other parts described, and the server's error marked as one.
@@ -595,9 +707,16 @@ nonisolated enum MCPProcesses {
         let running = lock.withLock { identifiers }
 
         for identifier in running {
-            // Its whole group when it leads one, so a server started by a script, or one with
-            // a reloader, doesn't outlive the app and keep its port.
-            kill(getpgid(identifier) == identifier ? -identifier : identifier, SIGTERM)
+            // A server started by a script, or one with a reloader, would otherwise outlive
+            // the app and keep its port.
+            kill(target(for: identifier), SIGTERM)
         }
+    }
+
+    /// What to signal to reach a process and everything it started: its group, when it leads
+    /// one. The group can outlive its leader, as when a shell starts a server with `&`.
+    static func target(for identifier: pid_t) -> pid_t {
+        let group = getpgid(identifier)
+        return group == identifier || (group == -1 && kill(-identifier, 0) == 0) ? -identifier : identifier
     }
 }

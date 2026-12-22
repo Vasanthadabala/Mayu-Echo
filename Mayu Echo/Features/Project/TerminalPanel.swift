@@ -43,6 +43,7 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
 
     deinit {
         hangUp()
+        Self.collect(shellProcessID)
         // Its delegate is weak, so `processTerminated` doesn't run for a session that's gone.
         accessedFolder?.stopAccessingSecurityScopedResource()
     }
@@ -56,8 +57,26 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
     /// system would do it for a shell that controls its terminal, but in the sandbox it can't
     /// (see `ShellTerminalView`), so its programs would otherwise keep running.
     nonisolated private func hangUp() {
-        if shellProcessID > 0 {
-            kill(-shellProcessID, SIGHUP)
+        // One that has only just started doesn't have its group yet.
+        if shellProcessID > 0, kill(-shellProcessID, SIGHUP) != 0 {
+            kill(shellProcessID, SIGHUP)
+        }
+    }
+
+    /// Lets the system forget a shell that has ended. The terminal does it for one that ends by
+    /// itself, but goes away with the session, and each shell then stayed listed as a dead
+    /// process until the app quit.
+    nonisolated private static func collect(_ processID: pid_t, after delay: TimeInterval = 0.25) {
+        // Checked less and less often, for about a minute.
+        guard processID > 0, delay <= 32 else {
+            return
+        }
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            // 0 means it's still ending.
+            if waitpid(processID, nil, WNOHANG) == 0 {
+                collect(processID, after: delay * 2)
+            }
         }
     }
 
@@ -103,9 +122,12 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
     func applyColors(to view: LocalProcessTerminalView? = nil) {
         let view = view ?? self.view
         let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let text = NSColor(white: isDark ? 0.92 : 0.12, alpha: 1)
         view.nativeBackgroundColor = NSColor(white: isDark ? 0.112 : 0.965, alpha: 1)
-        view.nativeForegroundColor = NSColor(white: isDark ? 0.92 : 0.12, alpha: 1)
-        view.caretColor = NSColor.labelColor
+        view.nativeForegroundColor = text
+        // Not `labelColor`: the terminal reads it once, in the Mac's appearance rather than
+        // the app's. With the app set to light on a dark Mac, that's white on near-white.
+        view.caretColor = text
         view.selectedTextBackgroundColor = NSColor.selectedTextBackgroundColor
     }
 
@@ -258,6 +280,10 @@ nonisolated enum TerminalShell {
     setopt SHARE_HISTORY HIST_IGNORE_DUPS INTERACTIVE_COMMENTS
     autoload -Uz compinit && compinit -d "$ZDOTDIR/.zcompdump" 2>/dev/null
     PROMPT='%F{8}%1~%f %# '
+    # Before each prompt, zsh prints a "%" and wipes it if the last output ended its line. The
+    # panel is still being sized for the first prompt, so there the "%" would stay behind.
+    unsetopt PROMPT_SP
+    precmd() { setopt PROMPT_SP; unfunction precmd }
     """
 
     /// Writes the settings to the app's own folder, and returns it. Nil if it can't.
@@ -300,6 +326,12 @@ final class TerminalSessions: ObservableObject {
     /// Hangs up the terminal of a project that was removed.
     func end(projectPath: String) {
         sessions[projectPath] = nil
+    }
+
+    /// Hangs up every terminal, as the window closes. SwiftUI can hold on to a closed window's
+    /// views, and its shells, with whatever ran in them, would then never end.
+    func endAll() {
+        sessions = [:]
     }
 }
 

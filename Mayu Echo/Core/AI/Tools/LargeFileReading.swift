@@ -194,29 +194,10 @@ nonisolated enum LargeFileReading {
     /// could mean printing the whole file.
     static func matchSnippets(
         in line: String,
-        query: String,
-        regex: NSRegularExpression?,
+        matcher: LineMatcher,
         limit: Int
     ) -> [(column: Int, snippet: String)] {
-        var ranges: [Range<String.Index>] = []
-
-        if let regex {
-            let nsRange = NSRange(line.startIndex..., in: line)
-
-            for match in regex.matches(in: line, range: nsRange).prefix(limit) {
-                if let range = Range(match.range, in: line) {
-                    ranges.append(range)
-                }
-            }
-        } else {
-            var searchStart = line.startIndex
-
-            while ranges.count < limit,
-                  let range = line.range(of: query, options: .caseInsensitive, range: searchStart..<line.endIndex) {
-                ranges.append(range)
-                searchStart = range.upperBound
-            }
-        }
+        let ranges = matcher.ranges(in: line, limit: limit)
 
         // Counted on from the last match, so a huge line is walked once, not once per match.
         var counted = line.startIndex
@@ -232,5 +213,85 @@ nonisolated enum LargeFileReading {
             let suffix = end < line.endIndex ? "…" : ""
             return (column, prefix + line[start..<end] + suffix)
         }
+    }
+}
+
+/// Looks for what `search_files` was given, as text or as a pattern, within a time limit.
+nonisolated final class LineMatcher {
+    /// For one file.
+    private static let fileTimeLimit: TimeInterval = 3
+
+    private let query: String
+    private let regex: NSRegularExpression?
+    private let deadline: Date
+    private var fileDeadline: Date
+    /// The last search was given up partway, so finding nothing doesn't mean there's nothing.
+    private(set) var ranOutOfTime = false
+
+    init(query: String, regex: NSRegularExpression?, deadline: Date) {
+        self.query = query
+        self.regex = regex
+        self.deadline = deadline
+        fileDeadline = deadline
+    }
+
+    var isPastDeadline: Bool {
+        Date() >= deadline
+    }
+
+    func startFile() {
+        fileDeadline = min(deadline, Date() + Self.fileTimeLimit)
+        ranOutOfTime = false
+    }
+
+    func matches(_ text: String) -> Bool {
+        !nsRanges(in: text as NSString, limit: 1).isEmpty
+    }
+
+    func ranges(in text: String, limit: Int) -> [Range<String.Index>] {
+        nsRanges(in: text as NSString, limit: limit).compactMap { Range($0, in: text) }
+    }
+
+    /// As an `NSString`, which finds text in a long file many times faster than a Swift string.
+    private func nsRanges(in text: NSString, limit: Int) -> [NSRange] {
+        var ranges: [NSRange] = []
+        let whole = NSRange(location: 0, length: text.length)
+
+        guard limit > 0 else {
+            return []
+        }
+
+        guard let regex else {
+            var rest = whole
+
+            while ranges.count < limit {
+                let found = text.range(of: query, options: .caseInsensitive, range: rest)
+
+                guard found.location != NSNotFound, found.length > 0 else {
+                    break
+                }
+
+                ranges.append(found)
+                rest = NSRange(location: NSMaxRange(found), length: text.length - NSMaxRange(found))
+            }
+
+            return ranges
+        }
+
+        // It calls back while it works too, which is the chance to stop it.
+        regex.enumerateMatches(in: text as String, options: .reportProgress, range: whole) { match, _, stop in
+            if let match {
+                ranges.append(match.range)
+            }
+
+            if ranges.count >= limit {
+                stop.pointee = true
+            } else if Task.isCancelled || Date() >= fileDeadline {
+                ranOutOfTime = true
+                stop.pointee = true
+            }
+        }
+
+        return ranges
     }
 }

@@ -1,8 +1,6 @@
 import Foundation
 
 nonisolated protocol LLMEngine: Sendable {
-    func availableModels() async throws -> [LLMModel]
-
     func load(model: LLMModel) async throws
 
     func streamChat(
@@ -64,7 +62,6 @@ enum LLMEngineError: LocalizedError, Sendable {
     case invalidModelDirectory(String)
     case modelNotLoaded
     case modelNotDownloaded(String)
-    case dependencyMissing(String)
     /// An API connection has no key saved for it.
     case missingAPIKey(String)
     case providerUnavailable(String)
@@ -76,6 +73,10 @@ enum LLMEngineError: LocalizedError, Sendable {
     /// The server said it's overloaded or had a fault of its own, partway through a reply.
     /// Unlike `apiError`, the same request is worth sending again.
     case serverBusy(String)
+    /// The reply ended before it was finished, without the server saying why. Worth another
+    /// try or two, but not minutes of them: each one is a whole reply, and a server that always
+    /// ends this way won't change.
+    case replyCutOff(String)
     /// Trying again for minutes didn't get through, so the work stopped where it was. The
     /// string says why. What was done is kept, and Continue carries on from there.
     case stalled(String)
@@ -88,6 +89,13 @@ enum LLMEngineError: LocalizedError, Sendable {
     /// Another session is using a model on this Mac.
     case localModelInUse
     case emptyResponse
+    /// A model file that was added from elsewhere isn't there any more.
+    case modelFileMissing(String)
+    /// llama.cpp couldn't open a model's file.
+    case modelFileUnreadable(String)
+    /// llama.cpp gave up on a reply. Not tried again by itself: on this Mac that means reading
+    /// the whole conversation again, most likely to run out of memory at the same place.
+    case localReplyFailed(String)
     case nothingToDescribe
     /// The context size chosen in Settings doesn't fit in memory with the model.
     case contextTooLarge(String, String)
@@ -104,15 +112,14 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "No local model is loaded."
         case .modelNotDownloaded(let model):
             return "\(model) is not downloaded yet."
-        case .dependencyMissing(let dependency):
-            return "\(dependency) is not linked yet."
         case .missingAPIKey(let connection):
             return "\(connection) has no API key. Add one in Models, with Edit… in the connection’s menu."
         case .providerUnavailable(let provider):
             return "\(provider) is not reachable. Make sure its local server is running."
         case .unsupportedModel(let model):
             return "\(model) is not supported by this engine."
-        case .apiError(let message), .serverBusy(let message), .contextOverflow(let message), .stalled(let message):
+        case .apiError(let message), .serverBusy(let message), .replyCutOff(let message),
+             .contextOverflow(let message), .stalled(let message):
             return message
         case .modelNeedsManualLoad(let model):
             return "\(model) isn't loaded. Load it in Models, or turn on “Load automatically” in Settings → Models."
@@ -122,6 +129,12 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "Models on this Mac can only write one reply at a time, and one is being written in another chat. Try again when it’s finished, or use an API model."
         case .emptyResponse:
             return "The model returned an empty response."
+        case .modelFileMissing(let model):
+            return "The file for \(model) was moved or deleted. Find it again in Models, or choose another model."
+        case .localReplyFailed(let model):
+            return "\(model) stopped before its reply was finished. This Mac may be short of memory: close other apps, or choose a smaller context window in Settings → Context."
+        case .modelFileUnreadable(let model):
+            return "\(model) couldn’t be opened. The file may be damaged, or a kind of model that llama.cpp doesn’t support yet."
         case .nothingToDescribe:
             return "There are no text changes to describe."
         case .contextTooLarge(let model, let size):

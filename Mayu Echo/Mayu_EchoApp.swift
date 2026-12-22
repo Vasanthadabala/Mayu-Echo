@@ -150,7 +150,8 @@ final class MayuAppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = count == 1
             ? "Save changes to “\((drafts.drafts.keys.first! as NSString).lastPathComponent)” before quitting?"
             : "Save changes to \(count) files before quitting?"
-        alert.informativeText = "Your changes are lost if you don’t save them."
+        alert.informativeText = (["Your changes are lost if you don’t save them."] + Self.warnings(about: drafts.conflicts()))
+            .joined(separator: "\n\n")
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Don’t Save")
@@ -176,30 +177,33 @@ final class MayuAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// What saving everything would replace or bring back, so it isn't a surprise.
+    private static func warnings(about conflicts: (changed: [String], missing: [String])) -> [String] {
+        func names(_ paths: [String]) -> String {
+            paths.map { "“\(($0 as NSString).lastPathComponent)”" }.formatted(.list(type: .and))
+        }
+
+        var warnings: [String] = []
+
+        if !conflicts.changed.isEmpty {
+            warnings.append("\(names(conflicts.changed)) also changed on disk since you opened \(conflicts.changed.count == 1 ? "it" : "them"). Saving replaces those changes with yours.")
+        }
+
+        if !conflicts.missing.isEmpty {
+            warnings.append("\(names(conflicts.missing)) \(conflicts.missing.count == 1 ? "was" : "were") deleted or moved. Saving puts \(conflicts.missing.count == 1 ? "it" : "them") back.")
+        }
+
+        return warnings
+    }
+
     /// Quitting stops every agent and background command, so it asks first.
     ///
     /// - Returns: Whether to go on quitting.
     private func confirmStoppingWork() -> Bool {
-        let work = ChatSessionViewModel.runningWork
-        var parts: [String] = []
-
-        if work.busyChats > 0 {
-            parts.append(work.busyChats == 1 ? "an agent is still working" : "agents are still working in \(work.busyChats) chats")
-        }
-
-        if work.backgroundCommands > 0 {
-            parts.append(work.backgroundCommands == 1 ? "a command is running in the background" : "\(work.backgroundCommands) commands are running in the background")
-        }
-
-        guard !parts.isEmpty else {
-            return true
-        }
-
-        let alert = NSAlert()
-        alert.messageText = "Quit while \(parts.joined(separator: " and "))?"
-        alert.informativeText = "Quitting stops them. What they’ve already done is kept."
-        alert.addButton(withTitle: "Quit")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        ChatSessionViewModel.runningWork.confirmStopping(
+            title: { "Quit while \($0)?" },
+            action: "Quitting",
+            button: "Quit"
+        )
     }
 }

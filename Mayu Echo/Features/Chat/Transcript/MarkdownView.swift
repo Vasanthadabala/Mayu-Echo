@@ -139,7 +139,8 @@ enum InlineMarkdown {
 
         for run in result.runs {
             if run.inlinePresentationIntent?.contains(.code) == true {
-                result[run.range].font = .system(size: 12.5, design: .monospaced)
+                // The size `naturalWidth` measures it at. Any bigger, and names wrap mid-word.
+                result[run.range].font = .system(size: 11.5, design: .monospaced)
                 result[run.range].backgroundColor = .mayuFill
             }
 
@@ -189,7 +190,8 @@ private struct MarkdownTableView: View {
     }
 
     private func row(_ cells: [String], widths: [CGFloat], isHeader: Bool) -> some View {
-        HStack(alignment: .top, spacing: 0) {
+        // By the first line of text, because `code` is smaller than the words beside it.
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
             ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
                 Group {
                     if !isHeader, severityColumns.contains(index), let label = Severity.label(cell) {

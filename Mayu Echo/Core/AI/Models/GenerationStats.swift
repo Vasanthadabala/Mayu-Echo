@@ -56,7 +56,9 @@ nonisolated struct GenerationStats: Hashable, Sendable {
         var parts: [String] = []
 
         if let tokensPerSecond {
-            parts.append(String(format: "%@%.1f tok/s", isEstimated ? "~" : "", tokensPerSecond))
+            // A decimal only matters for slow models.
+            let speed = String(format: tokensPerSecond < 99.95 ? "%.1f" : "%.0f", tokensPerSecond)
+            parts.append("\(isEstimated ? "~" : "")\(speed) tok/s")
         }
 
         parts.append("\(isEstimated ? "~" : "")\(outputTokens.formatted()) tokens")

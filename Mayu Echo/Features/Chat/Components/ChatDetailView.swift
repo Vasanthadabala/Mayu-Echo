@@ -3,14 +3,27 @@ import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Shows something that follows the message being written, without redrawing what's around it.
+struct DraftObserver<Content: View>: View {
+    @ObservedObject var draft: ComposerDraft
+    @ViewBuilder let content: (ObservedObject<ComposerDraft>.Wrapper) -> Content
+
+    var body: some View {
+        content($draft)
+    }
+}
+
 /// The chat screen: the conversation, the message box, and the project panel.
 struct ChatDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var appSettings: AppSettings
     @EnvironmentObject private var windowCommands: WindowCommandCenter
     @Environment(\.showSettings) private var showSettings
+    @Environment(\.isWindowCovered) private var isWindowCovered
     @ObservedObject var viewModel: ChatSessionViewModel
-    @ObservedObject var draft: ComposerDraft
+    /// Not observed: redrawing this whole screen, panels and all, for every letter typed made
+    /// typing lag. What shows the draft follows it by itself.
+    let draft: ComposerDraft
     let item: Item?
     /// Can differ from the folder's name, because projects can be renamed.
     var projectTitle: String?
@@ -198,27 +211,38 @@ struct ChatDetailView: View {
                     editQueuedPrompt: editQueuedPrompt
                 )
 
-                MessageComposer(
-                    message: $draft.text,
-                    attachments: $draft.attachments,
-                    selectedModel: Binding(get: { viewModel.selectedModel }, set: chooseModel),
-                    availableModels: viewModel.availableModels,
-                    quickModels: appSettings.quickModels(from: viewModel.availableModels.filter(\.isDownloaded)),
-                    generationOptions: Binding(get: { viewModel.generationOptions }, set: chooseOptions),
-                    agentMode: Binding(get: { viewModel.agentMode }, set: chooseMode),
-                    context: contextStatus,
-                    isGenerating: viewModel.isGenerating,
-                    sendMessage: sendMessage,
-                    stopGeneration: viewModel.cancel,
-                    openModels: openModels,
-                    projectPath: activeProjectPath,
-                    projectBookmarkData: item?.projectBookmarkData,
-                    slashCommands: viewModel.slashCommands,
-                    refreshSlashCommands: viewModel.refreshSlashCommands,
-                    focusRequest: focusRequest,
-                    showNotice: { viewModel.notice = $0 },
-                    sentMessages: sentMessages
-                )
+                // Worked out here, once for each change to the chat, not for every letter typed.
+                let breakdown = contextBreakdown
+                let quickModels = appSettings.quickModels(from: viewModel.availableModels.filter(\.isDownloaded))
+                let sentMessages = sentMessages
+
+                DraftObserver(draft: draft) { bindings in
+                    MessageComposer(
+                        message: bindings.text,
+                        attachments: bindings.attachments,
+                        loadingAttachments: bindings.loadingAttachments,
+                        selectedModel: Binding(get: { viewModel.selectedModel }, set: chooseModel),
+                        availableModels: viewModel.availableModels,
+                        quickModels: quickModels,
+                        generationOptions: Binding(get: { viewModel.generationOptions }, set: chooseOptions),
+                        agentMode: Binding(get: { viewModel.agentMode }, set: chooseMode),
+                        context: ContextStatus(
+                            breakdown: breakdown.including(draft: draft.text),
+                            autoCompacts: appSettings.autoCompact
+                        ),
+                        isGenerating: viewModel.isGenerating,
+                        sendMessage: sendMessage,
+                        stopGeneration: viewModel.cancel,
+                        openModels: openModels,
+                        projectPath: activeProjectPath,
+                        projectBookmarkData: item?.projectBookmarkData,
+                        slashCommands: viewModel.slashCommands,
+                        refreshSlashCommands: viewModel.refreshSlashCommands,
+                        focusRequest: focusRequest,
+                        showNotice: { viewModel.notice = $0 },
+                        sentMessages: sentMessages
+                    )
+                }
             }
         }
         .mayuColumn()
@@ -232,6 +256,7 @@ struct ChatDetailView: View {
             projectPath: activeProjectPath,
             hasInstructions: !appSettings.userRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             allowsCommands: $appSettings.allowTerminalCommands,
+            draft: draft,
             context: contextBreakdown,
             canSummarize: !viewModel.isGenerating && !viewModel.messages.isEmpty,
             outputs: ChatOutput.outputs(in: viewModel.messages),
@@ -281,47 +306,60 @@ struct ChatDetailView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                Button("Copy as Markdown", systemImage: "doc.on.doc", action: copyConversation)
-                Button("Export…", systemImage: "square.and.arrow.up", action: exportConversation)
-
-                Divider()
-
-                Button(
-                    "Summarize to Free Up Context",
-                    systemImage: "arrow.down.right.and.arrow.up.left",
-                    action: viewModel.compactConversation
-                )
-                .disabled(viewModel.isGenerating)
-
-                Button("Clear Chat…", systemImage: "trash", role: .destructive) {
-                    viewModel.isConfirmingClear = true
-                }
-            } label: {
-                Label("More", systemImage: "ellipsis")
-            }
-            .menuIndicator(.hidden)
-            .disabled(viewModel.messages.isEmpty)
-            .help("Export, summarize, or clear this chat")
+        // A toolbar item only reads its background when it's made, so a covered window gets
+        // items of its own.
+        if isWindowCovered {
+            ToolbarItem(placement: .primaryAction) { moreMenu.coveredToolbarItem() }
+                .sharedBackgroundVisibility(.hidden)
+            ToolbarItemGroup(placement: .primaryAction) { panelToggles.coveredToolbarItem() }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) { moreMenu }
+            ToolbarItemGroup(placement: .primaryAction) { panelToggles }
         }
+    }
 
-        ToolbarItemGroup(placement: .primaryAction) {
-            Toggle(isOn: isDetailsToggled) {
-                Label("Details", systemImage: "list.bullet")
+    private var moreMenu: some View {
+        Menu {
+            Button("Copy as Markdown", systemImage: "doc.on.doc", action: copyConversation)
+            Button("Export…", systemImage: "square.and.arrow.up", action: exportConversation)
+
+            Divider()
+
+            Button(
+                "Summarize to Free Up Context",
+                systemImage: "arrow.down.right.and.arrow.up.left",
+                action: viewModel.compactConversation
+            )
+            .disabled(viewModel.isGenerating)
+
+            Button("Clear Chat…", systemImage: "trash", role: .destructive) {
+                viewModel.isConfirmingClear = true
             }
-            // Otherwise macOS uses its own accent colour, which is usually blue.
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .menuIndicator(.hidden)
+        .disabled(viewModel.messages.isEmpty)
+        .help("Export, summarize, or clear this chat")
+    }
+
+    @ViewBuilder
+    private var panelToggles: some View {
+        Toggle(isOn: isDetailsToggled) {
+            Label("Details", systemImage: "list.bullet")
+        }
+        // Otherwise macOS uses its own accent colour, which is usually blue.
+        .tint(Color.mayuInk)
+        .help("Show this chat’s details (⌥⌘I)")
+
+        // A chat without a project only has Tasks, opened from its details.
+        if activeProjectPath != nil || isPanelShown {
+            Toggle(isOn: isPanelToggled) {
+                Label("Panel", systemImage: "sidebar.right")
+            }
             .tint(Color.mayuInk)
-            .help("Show this chat’s details (⌥⌘I)")
-
-            // A chat without a project only has Tasks, opened from its details.
-            if activeProjectPath != nil || isPanelShown {
-                Toggle(isOn: isPanelToggled) {
-                    Label("Panel", systemImage: "sidebar.right")
-                }
-                .tint(Color.mayuInk)
-                .help("Show changes and files")
-            }
+            .help("Show changes and files")
         }
     }
 
@@ -713,6 +751,13 @@ struct ChatDetailView: View {
         let text = draft.text
         let attachments = draft.attachments
         let wasEmpty = viewModel.messages.isEmpty
+
+        // Stays in the message box, to be changed or sent once it can run.
+        if let refusal = viewModel.refusal(of: text) {
+            viewModel.notice = refusal
+            return
+        }
+
         draft.text = ""
         draft.attachments = []
 
@@ -752,12 +797,8 @@ struct ChatDetailView: View {
         focusRequest += 1
     }
 
-    private var contextStatus: ContextStatus {
-        ContextStatus(breakdown: contextBreakdown, autoCompacts: appSettings.autoCompact)
-    }
-
-    /// What fills the context window: the conversation and what's being written, plus the
-    /// instructions and tools of the last request.
+    /// What fills the context window: the conversation, plus the instructions and tools of the
+    /// last request. What's being written is added where it's shown.
     private var contextBreakdown: ContextBreakdown {
         let contextLength = viewModel.selectedModel.workingContextLength
         let inputBudget = ConversationHistory.inputBudget(
@@ -769,7 +810,7 @@ struct ChatDetailView: View {
             overhead: viewModel.requestOverhead,
             messages: ConversationHistory.estimatedTokens(
                 in: ConversationHistory.activeMessages(in: viewModel.messages)
-            ) + ConversationHistory.estimatedTokens(in: draft.text),
+            ),
             replyReserve: max(0, contextLength - inputBudget),
             contextLength: contextLength
         )

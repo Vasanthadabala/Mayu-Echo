@@ -27,9 +27,16 @@ extension Color {
 
     // MARK: Lines
 
-    static let mayuHairline = overlay(light: 0.09, dark: 0.10)
+    // Both get stronger when the system's "Increase contrast" setting is on.
+
+    static let mayuHairline = Color(nsColor: .mayuHairline)
     /// Outlines that need to stand out, like the message box.
-    static let mayuOutline = overlay(light: 0.16, dark: 0.17)
+    static let mayuOutline = Color(nsColor: .adaptive(
+        light: NSColor(white: 0, alpha: 0.16),
+        dark: NSColor(white: 1, alpha: 0.17),
+        lightContrast: NSColor(white: 0, alpha: 0.55),
+        darkContrast: NSColor(white: 1, alpha: 0.55)
+    ))
 
     // MARK: Text
 
@@ -84,14 +91,37 @@ extension NSColor {
     )
     static let mayuSecondary = adaptive(light: NSColor(white: 0.29, alpha: 1), dark: NSColor(white: 0.76, alpha: 1))
     static let mayuTertiary = adaptive(light: NSColor(white: 0.40, alpha: 1), dark: NSColor(white: 0.63, alpha: 1))
-    static let mayuHairline = adaptive(light: NSColor(white: 0, alpha: 0.09), dark: NSColor(white: 1, alpha: 0.10))
+    static let mayuHairline = adaptive(
+        light: NSColor(white: 0, alpha: 0.09),
+        dark: NSColor(white: 1, alpha: 0.10),
+        lightContrast: NSColor(white: 0, alpha: 0.32),
+        darkContrast: NSColor(white: 1, alpha: 0.32)
+    )
     /// Behind `code` in a line of text.
     static let mayuCodeSpan = adaptive(light: NSColor(white: 0, alpha: 0.055), dark: NSColor(white: 1, alpha: 0.08))
     static let mayuCodeSpanEdge = adaptive(light: NSColor(white: 0, alpha: 0.07), dark: NSColor(white: 1, alpha: 0.07))
 
-    static func adaptive(light: NSColor, dark: NSColor) -> NSColor {
+    /// - Parameters:
+    ///   - lightContrast: Used in light mode when the system's "Increase contrast" setting is
+    ///     on, if it should look different then.
+    ///   - darkContrast: The same, for dark mode.
+    static func adaptive(
+        light: NSColor,
+        dark: NSColor,
+        lightContrast: NSColor? = nil,
+        darkContrast: NSColor? = nil
+    ) -> NSColor {
         NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            let names: [NSAppearance.Name] = [
+                .aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua
+            ]
+
+            switch appearance.bestMatch(from: names) {
+            case .darkAqua: return dark
+            case .accessibilityHighContrastAqua: return lightContrast ?? light
+            case .accessibilityHighContrastDarkAqua: return darkContrast ?? dark
+            default: return light
+            }
         }
     }
 }

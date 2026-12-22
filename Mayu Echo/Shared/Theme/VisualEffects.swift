@@ -80,6 +80,11 @@ extension View {
             .overlay { shape.strokeBorder(stroke) }
     }
 
+    /// The box around a text field or text editor. Pair a field with the plain style.
+    func mayuField() -> some View {
+        background(Color.mayuFill, in: .rect(cornerRadius: MayuMetrics.smallRadius, style: .continuous))
+    }
+
     /// Fills a split view column, with a fixed minimum size.
     ///
     /// Every column needs this. To find a column's minimum size, macOS offers it zero width.

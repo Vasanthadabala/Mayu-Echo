@@ -177,7 +177,7 @@ nonisolated struct ResponsesStream {
                 wasCutOff = true
                 return Self.usage(in: response) + [.reachedTokenLimit]
             case "content_filter":
-                throw LLMEngineError.apiError("The provider’s content filter stopped this reply.")
+                throw RemoteAPIEngine.StopReason.filtered.error
             default:
                 throw LLMEngineError.apiError("The provider stopped this reply early\(reason.map { ": \($0)" } ?? ".")")
             }
@@ -193,7 +193,7 @@ nonisolated struct ResponsesStream {
     /// The tool calls, along with what the model needs back with their results.
     func finish() throws -> [LLMStreamEvent] {
         guard isFinished else {
-            throw LLMEngineError.apiError(Self.stoppedMessage)
+            throw LLMEngineError.replyCutOff(Self.stoppedMessage)
         }
 
         let calls = calls.sorted { $0.key < $1.key }.map(\.value)
@@ -267,8 +267,6 @@ nonisolated struct ResponsesStream {
     }
 
     private static func failure(in json: [String: Any]) -> LLMEngineError {
-let message = RemoteAPIEngine.errorMessage(in: json) ?? stoppedMessage
-        // The server's own trouble is worth another try; a request it can't accept isn't.
-        return RemoteAPIEngine.isServerFault(json) ? .serverBusy(message) : .apiError(message)
+        RemoteAPIEngine.streamError(in: json, fallback: stoppedMessage)
     }
 }

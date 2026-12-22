@@ -48,3 +48,12 @@ final class Item {
         self.projectBookmarkData = projectBookmarkData
     }
 }
+
+extension Item {
+    /// Saves new permission to use a project's folder on the project and every chat in it.
+    static func setBookmark(_ bookmark: Data, forProjectAt path: String, in items: [Item]) {
+        for item in items where item.projectPath == path || item.parentProjectPath == path {
+            item.projectBookmarkData = bookmark
+        }
+    }
+}

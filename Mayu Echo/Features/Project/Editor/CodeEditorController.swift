@@ -67,6 +67,25 @@ final class EditorDrafts: ObservableObject {
         return failed
     }
 
+    /// The files with unsaved changes that also changed on disk since they were opened, or
+    /// aren't there any more, so saving them doesn't quietly undo someone else's work.
+    func conflicts() -> (changed: [String], missing: [String]) {
+        var changed: [String] = []
+        var missing: [String] = []
+
+        for (path, draft) in drafts {
+            if let disk = CodeEditorController.read(path: path, bookmarkData: draft.bookmarkData) {
+                if disk.text != draft.base, disk.text != draft.text {
+                    changed.append(path)
+                }
+            } else if CodeEditorController.isMissing(path, bookmarkData: draft.bookmarkData) {
+                missing.append(path)
+            }
+        }
+
+        return (changed.sorted(), missing.sorted())
+    }
+
     func discardAll() {
         drafts = [:]
     }
@@ -97,6 +116,8 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     @Published private(set) var isReadOnly = false
     /// The file changed on disk while it had unsaved changes here.
     @Published private(set) var changedOnDisk = false
+    /// The file was deleted or moved while it was open.
+    @Published private(set) var isMissing = false
     @Published private(set) var inlineEdit: InlineEdit = .idle
     /// What the user wants done to the marked lines (⌘K).
     @Published var instruction = ""
@@ -155,7 +176,10 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     private var editVersion = 0
     /// Counts saves and reverts, so a look at the disk that started before one is dropped.
     private var savedVersion = 0
-    private var highlightWork: DispatchWorkItem?
+    /// Whether the draft kept for this file is this editor's to clear. Another window may have
+    /// unsaved changes to the same file, which this one knows nothing about.
+    private var ownsDraft = false
+    private var highlightTask: Task<Void, Never>?
 
     nonisolated static let maximumBytes = 2_000_000
     /// A line longer than this makes the file read-only, shown cut short.
@@ -212,6 +236,18 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.documentView = textView
+
+        // The gray suggestion is in the text itself, so it has to go before anything else
+        // changes the text. Keys and clicks do that on their way in. A menu's Paste or Undo
+        // comes from neither.
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(textWillChange), name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(textWillChange), name: .NSUndoManagerWillUndoChange, object: undoSteps)
+        center.addObserver(self, selector: #selector(textWillChange), name: .NSUndoManagerWillRedoChange, object: undoSteps)
+    }
+
+    @objc private func textWillChange() {
+        dismissSuggestion()
     }
 
     private static let baseAttributes: [NSAttributedString.Key: Any] = {
@@ -246,10 +282,16 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         self.projectPath = projectPath
         self.bookmarkData = bookmarkData
         language = (path as NSString).pathExtension
+        ownsDraft = false
         content = .loading
+        await load(path)
+    }
 
-        let loaded = await Task.detached(priority: .userInitiated) {
-            Self.read(path: path, bookmarkData: bookmarkData)
+    private func load(_ path: String) async {
+        let bookmarkData = bookmarkData
+        let (loaded, clipped) = await Task.detached(priority: .userInitiated) {
+            let loaded = Self.read(path: path, bookmarkData: bookmarkData)
+            return (loaded, loaded.flatMap { Self.clippedIfLong($0.text) })
         }.value
 
         // Another file may have been chosen meanwhile.
@@ -258,23 +300,48 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
 
         guard let loaded else {
+            isMissing = Self.isMissing(path, bookmarkData: bookmarkData)
+
+            // Unsaved changes to a file that's gone are still there to save or throw away.
+            if isMissing, let draft = EditorDrafts.shared.draft(for: path) {
+                savedText = draft.base
+                savedVersion += 1
+                savedModificationDate = nil
+                lineEnding = draft.base.contains("\r\n") ? "\r\n" : "\n"
+                indentUnit = CodeAssist.indentUnit(in: draft.base)
+                ownsDraft = true
+                setText(draft.text)
+                textView.isEditable = true
+                updateDirty()
+                updateCursor()
+                content = .editing
+                return
+            }
+
             setText("")
+            // So `checkDisk` can tell when there's something new to try.
+            savedModificationDate = Self.modificationDate(of: path, bookmarkData: bookmarkData)
             content = .unavailable
             updateDirty()
             return
         }
 
+        isMissing = false
         savedText = loaded.text
         savedVersion += 1
         savedModificationDate = loaded.modified
         lineEnding = loaded.text.contains("\r\n") ? "\r\n" : "\n"
         indentUnit = CodeAssist.indentUnit(in: loaded.text)
-        isReadOnly = Self.hasLongLines(loaded.text)
+        isReadOnly = clipped != nil
 
-        if isReadOnly {
-            setText(Self.clippingLongLines(loaded.text))
-        } else if let draft = EditorDrafts.shared.draft(for: path) {
+        if let clipped {
+            setText(clipped)
+        } else if let draft = EditorDrafts.shared.draft(for: path), draft.text != loaded.text {
+            ownsDraft = true
             setText(draft.text)
+            // What the changes were made to, not what's there now. Otherwise saving wouldn't
+            // notice that the file changed meanwhile, and would replace the agent's edit.
+            savedText = draft.base
             changedOnDisk = draft.base != loaded.text
         } else {
             setText(loaded.text)
@@ -325,12 +392,12 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
 
         let disk = Self.read(path: path, bookmarkData: bookmarkData)
 
-        if !overwriting, let disk, disk.text != savedText {
+        let text = text
+
+        if !overwriting, let disk, disk.text != savedText, disk.text != text {
             isConfirmingOverwrite = true
             return
         }
-
-        let text = text
 
         if let error = Self.write(text, toPath: path, bookmarkData: bookmarkData) {
             saveError = error
@@ -341,51 +408,92 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         savedVersion += 1
         savedModificationDate = Self.modificationDate(of: path, bookmarkData: bookmarkData)
         changedOnDisk = false
+        isMissing = false
         updateDirty()
-        EditorDrafts.shared.set(nil, for: path)
+        clearDraft(for: path)
     }
 
-    /// Throws away the unsaved changes and shows what's on disk.
+    /// Shows what's on disk instead of the unsaved changes. Undo brings them back.
     func revert() {
-        guard let path else {
+        guard let path, let disk = Self.read(path: path, bookmarkData: bookmarkData) else {
             return
         }
 
         resetEditing()
 
-        guard let disk = Self.read(path: path, bookmarkData: bookmarkData) else {
-            return
+        if let clipped = Self.clippedIfLong(disk.text) {
+            isReadOnly = true
+            textView.isEditable = false
+            replaceText(with: clipped, keepingPosition: true)
+        } else {
+            replaceTextUndoably(with: disk.text)
         }
 
-        replaceText(with: disk.text, keepingPosition: true)
         savedText = disk.text
         savedVersion += 1
         savedModificationDate = disk.modified
         changedOnDisk = false
-        EditorDrafts.shared.set(nil, for: path)
+        clearDraft(for: path)
         updateDirty()
+    }
+
+    /// Throws away the unsaved changes to a file that's gone, and closes it.
+    func discardAndClose() {
+        guard let path else {
+            return
+        }
+
+        resetEditing()
+        // Before `close`, which would keep them.
+        content = .none
+        clearDraft(for: path)
+        close()
     }
 
     /// Looks for a change on disk, such as the agent editing the file. Without unsaved changes
     /// here, the editor shows the new version. With them, it says so and keeps them.
     func checkDisk() async {
-        guard let path, content == .editing else {
+        guard let path, content == .editing || content == .unavailable else {
             return
         }
 
         let bookmark = bookmarkData
-        // Saving while this reads makes what it read older than what's saved.
-        let version = savedVersion
-        let modified = await Task.detached(priority: .utility) {
-            Self.modificationDate(of: path, bookmarkData: bookmark)
-        }.value
 
-        guard self.path == path, savedVersion == version, modified != savedModificationDate else {
+        // One that couldn't be opened may have been put back, or made small enough.
+        if content == .unavailable {
+            let modified = await Task.detached(priority: .utility) {
+                Self.modificationDate(of: path, bookmarkData: bookmark)
+            }.value
+
+            if self.path == path, content == .unavailable, modified != savedModificationDate {
+                await load(path)
+            }
+
             return
         }
 
-        let disk = await Task.detached(priority: .utility) {
-            Self.read(path: path, bookmarkData: bookmark)
+        // Saving while this reads makes what it read older than what's saved.
+        let version = savedVersion
+        let (modified, isMissing) = await Task.detached(priority: .utility) {
+            let modified = Self.modificationDate(of: path, bookmarkData: bookmark)
+            return (modified, modified == nil && Self.isMissing(path, bookmarkData: bookmark))
+        }.value
+
+        guard self.path == path, savedVersion == version else {
+            return
+        }
+
+        if self.isMissing != isMissing {
+            self.isMissing = isMissing
+        }
+
+        guard !isMissing, modified != savedModificationDate else {
+            return
+        }
+
+        let (disk, clipped) = await Task.detached(priority: .utility) {
+            let disk = Self.read(path: path, bookmarkData: bookmark)
+            return (disk, disk.flatMap { Self.clippedIfLong($0.text) })
         }.value
 
         guard self.path == path, savedVersion == version, let disk else {
@@ -398,18 +506,19 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
             return
         }
 
-        if isDirty || inlineEdit != .idle || isReadOnly {
-            if !isReadOnly {
-                changedOnDisk = true
-            }
-
+        if isDirty || inlineEdit != .idle {
+            changedOnDisk = true
             return
         }
 
         dismissSuggestion()
-        replaceText(with: disk.text, keepingPosition: true)
+        // Its lines may have become too long to edit, or stopped being.
+        isReadOnly = clipped != nil
+        textView.isEditable = !isReadOnly
+        replaceText(with: clipped ?? disk.text, keepingPosition: true)
         savedText = disk.text
         updateDirty()
+        updateCursor()
     }
 
     /// Keeps the unsaved changes so they're there when the file is opened again.
@@ -418,11 +527,17 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
             return
         }
 
-        if isSaved {
-            EditorDrafts.shared.set(nil, for: path)
-        } else {
+        if !isSaved {
             EditorDrafts.shared.set(EditorDrafts.Draft(text: text, base: savedText, bookmarkData: bookmarkData), for: path)
+            ownsDraft = true
+        } else if ownsDraft {
+            clearDraft(for: path)
         }
+    }
+
+    private func clearDraft(for path: String) {
+        EditorDrafts.shared.set(nil, for: path)
+        ownsDraft = false
     }
 
     private func resetEditing() {
@@ -440,6 +555,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         inlineEditError = nil
         instruction = ""
         changedOnDisk = false
+        isMissing = false
         isConfirmingOverwrite = false
         saveError = nil
         isReadOnly = false
@@ -451,7 +567,76 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         isAdjusting = false
         undoSteps.removeAllActions()
         editVersion += 1
-        highlight(force: true)
+        highlight()
+    }
+
+    /// Puts in new text as one step that can be undone. Only the lines that differ are
+    /// replaced: undoing selects what it puts back, and with the whole file selected, the next
+    /// key typed would replace all of it.
+    private func replaceTextUndoably(with text: String) {
+        guard let (changed, replacement) = Self.changedLines(from: shownText, to: text as NSString) else {
+            return
+        }
+
+        // Otherwise, undoing it can take the typing before it along.
+        textView.breakUndoCoalescing()
+
+        guard textView.shouldChangeText(in: changed, replacementString: replacement) else {
+            return
+        }
+
+        let selection = textView.selectedRange()
+        let visible = scrollView.contentView.bounds.origin
+
+        // The user didn't type this, so it isn't a moment for a suggestion.
+        isAdjusting = true
+        textView.textStorage?.replaceCharacters(
+            in: changed, with: NSAttributedString(string: replacement, attributes: Self.baseAttributes)
+        )
+        textView.didChangeText()
+        textView.setSelectedRange(NSRange(location: min(selection.location, (text as NSString).length), length: 0))
+        isAdjusting = false
+
+        undoSteps.setActionName("Revert")
+        editVersion += 1
+        highlight()
+        updateCursor()
+        scrollView.contentView.scroll(to: visible)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    /// The lines to replace in `old`, and what with, to make it `new`. Nil if they're the same.
+    static func changedLines(from old: NSString, to new: NSString) -> (range: NSRange, replacement: String)? {
+        let shortest = min(old.length, new.length)
+        var start = 0
+
+        while start < shortest, old.character(at: start) == new.character(at: start) {
+            start += 1
+        }
+
+        guard start < max(old.length, new.length) else {
+            return nil
+        }
+
+        // Whole lines, so a character made of several parts is never cut in two.
+        start = old.lineRange(for: NSRange(location: start, length: 0)).location
+        var same = 0
+
+        while same < shortest - start, old.character(at: old.length - same - 1) == new.character(at: new.length - same - 1) {
+            same += 1
+        }
+
+        let end = old.length - same
+        let line = old.lineRange(for: NSRange(location: end, length: 0))
+
+        if line.location != end {
+            same -= NSMaxRange(line) - end
+        }
+
+        return (
+            NSRange(location: start, length: old.length - same - start),
+            new.substring(with: NSRange(location: start, length: new.length - same - start))
+        )
     }
 
     /// Puts in new text, keeping the cursor on about the same line and the view where it was.
@@ -514,6 +699,25 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
     }
 
+    /// Whether the file is gone, rather than one that can't be read. Without access to its
+    /// project, everything looks gone, so that doesn't count.
+    nonisolated static func isMissing(_ path: String, bookmarkData: Data?) -> Bool {
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            guard !FileManager.default.fileExists(atPath: path) else {
+                return false
+            }
+
+            // The nearest folder that's still there, since the file's own may have gone too.
+            var folder = (path as NSString).deletingLastPathComponent
+
+            while folder.count > 1, !FileManager.default.fileExists(atPath: folder) {
+                folder = (folder as NSString).deletingLastPathComponent
+            }
+
+            return FileManager.default.isReadableFile(atPath: folder)
+        }
+    }
+
     /// Writes in place, as the agent does, so it stays inside the project's sandbox access.
     /// Returns what went wrong, or nil.
     nonisolated static func write(_ text: String, toPath path: String, bookmarkData: Data?) -> String? {
@@ -530,6 +734,11 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     nonisolated static func hasLongLines(_ text: String) -> Bool {
         text.utf8.count > maximumLineLength
             && text.split(separator: "\n", omittingEmptySubsequences: false).contains { $0.utf8.count > maximumLineLength }
+    }
+
+    /// The text with its long lines cut short, or nil if none are too long to edit.
+    nonisolated static func clippedIfLong(_ text: String) -> String? {
+        hasLongLines(text) ? clippingLongLines(text) : nil
     }
 
     nonisolated static func clippingLongLines(_ text: String) -> String {
@@ -670,6 +879,8 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
             return
         }
 
+        dismissSuggestion()
+
         let text = textView.string as NSString
         var selection = textView.selectedRange()
 
@@ -725,26 +936,49 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     private func updateCursor() {
         let text = shownText
         let location = min(textView.selectedRange().location, text.length)
-        var line = 1
-        var lineStart = 0
-
-        // Line by line up to the cursor. Fast enough for any file the editor opens.
-        while lineStart < location {
-            let end = NSMaxRange(text.lineRange(for: NSRange(location: lineStart, length: 0)))
-
-            guard end <= location, end > lineStart else {
-                break
-            }
-
-            line += 1
-            lineStart = end
-        }
-
-        let cursor = (line: line, column: location - lineStart + 1)
+        let cursor = Self.lineAndColumn(at: location, in: text)
 
         if self.cursor != cursor {
             self.cursor = cursor
         }
+    }
+
+    /// Counts line endings as `NSString.lineRange` does. It runs whenever the cursor moves, so
+    /// it reads the characters in blocks instead of asking for each line, which took several
+    /// milliseconds near the end of a long file.
+    static func lineAndColumn(at location: Int, in text: NSString) -> (line: Int, column: Int) {
+        var line = 1
+        var lineStart = 0
+        var position = 0
+        var followsReturn = false
+        var block = [unichar](repeating: 0, count: 4_096)
+
+        while position < location {
+            let count = min(block.count, location - position)
+
+            block.withUnsafeMutableBufferPointer { buffer in
+                text.getCharacters(buffer.baseAddress!, range: NSRange(location: position, length: count))
+
+                for index in 0..<count {
+                    let character = buffer[index]
+
+                    if character == 0x0A, followsReturn {
+                        // The second half of one line ending.
+                        lineStart = position + index + 1
+                    } else if character == 0x0A || character == 0x0D
+                                || character == 0x85 || character == 0x2028 || character == 0x2029 {
+                        line += 1
+                        lineStart = position + index + 1
+                    }
+
+                    followsReturn = character == 0x0D
+                }
+            }
+
+            position += count
+        }
+
+        return (line, location - lineStart + 1)
     }
 
     // MARK: - Keys
@@ -1220,69 +1454,143 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         inlineEditError = nil
         instruction = ""
         isInsertingCode = false
-        highlight(force: true)
+        highlight()
         textView.window?.makeFirstResponder(textView)
     }
 
     // MARK: - Highlighting
 
+    /// Waits for a pause in typing, then works out the styles away from the main thread. In a
+    /// long file that takes tens of milliseconds, which used to hold up the next key.
     private func highlightSoon() {
-        highlightWork?.cancel()
+        highlightTask?.cancel()
 
-        let work = DispatchWorkItem { [weak self] in
-            self?.highlight()
-            self?.storeDraft()
+        highlightTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+
+            guard !Task.isCancelled, let self else {
+                return
+            }
+
+            self.storeDraft()
+
+            // Longer files aren't styled, so there's no reason to copy them.
+            guard self.review == nil, self.shownText.length <= SyntaxHighlighter.maximumLength else {
+                return
+            }
+
+            let text = self.shownText.copy() as? String ?? ""
+            let language = self.language
+            let spans = await Task.detached(priority: .userInitiated) {
+                Self.styledSpans(in: text, language: language)
+            }.value
+
+            // Anything typed meanwhile has asked for this again.
+            guard !Task.isCancelled, let spans, self.shownText.isEqual(to: text) else {
+                return
+            }
+
+            self.apply(spans)
         }
-
-        highlightWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
-    /// Styles keywords, strings and comments, as code in the chat is styled. Text that isn't
-    /// styled, being too long or in a language it doesn't know, is only reset when `force`d.
-    private func highlight(force: Bool = false) {
+    /// Styles the text at once. For when all of it was just replaced.
+    private func highlight() {
+        highlightTask?.cancel()
+
+        let text = textView.string
+        apply(Self.styledSpans(in: text, language: language)
+            ?? [StyledSpan(range: NSRange(location: 0, length: (text as NSString).length), kind: .plain)])
+    }
+
+    nonisolated struct StyledSpan: Equatable, Sendable {
+        let range: NSRange
+        let kind: SyntaxHighlighter.Kind
+    }
+
+    /// The parts of the text and how each is styled, or nil if it isn't: it's too long, or in a
+    /// language the highlighter doesn't know.
+    nonisolated static func styledSpans(in text: String, language: String) -> [StyledSpan]? {
+        let tokens = SyntaxHighlighter.tokens(in: text, language: language)
+
+        guard tokens.count > 1 || tokens.first?.kind != .plain else {
+            return nil
+        }
+
+        var location = 0
+
+        return tokens.map { token in
+            let length = token.text.utf16.count
+            defer { location += length }
+            return StyledSpan(range: NSRange(location: location, length: length), kind: token.kind)
+        }
+    }
+
+    /// Styles keywords, strings and comments, as code in the chat is styled. Only what looks
+    /// different now is touched, since the text view lays out again whatever changes.
+    private func apply(_ spans: [StyledSpan]) {
         guard review == nil, let storage = textView.textStorage, !textView.hasMarkedText() else {
             return
         }
 
-        let whole = NSRange(location: 0, length: storage.length)
-        let tokens = SyntaxHighlighter.tokens(in: storage.string, language: language)
+        let ghost = suggestion.map(\.range)
+        var changes: [(NSRange, [NSAttributedString.Key: Any])] = []
 
-        guard force || tokens.count > 1 || tokens.first?.kind != .plain else {
-            return
-        }
-        let secondary = NSColor(Color.mayuSecondary)
-        let tertiary = NSColor(Color.mayuTertiary)
+        for span in spans {
+            guard NSMaxRange(span.range) <= storage.length else {
+                break
+            }
 
-        storage.beginEditing()
-        storage.setAttributes(Self.baseAttributes, range: whole)
+            let wanted = Self.attributes(for: span.kind)
 
-        if tokens.count > 1 || tokens.first?.kind != .plain {
-            var location = 0
-
-            for token in tokens {
-                let length = (token.text as NSString).length
-                let range = NSRange(location: location, length: length)
-                location += length
-
-                switch token.kind {
-                case .plain:
-                    break
-                case .keyword:
-                    storage.addAttribute(.font, value: Self.boldFont, range: range)
-                case .string:
-                    storage.addAttribute(.foregroundColor, value: secondary, range: range)
-                case .comment:
-                    storage.addAttributes([.foregroundColor: tertiary, .font: Self.italicFont], range: range)
+            storage.enumerateAttributes(in: span.range, options: .longestEffectiveRangeNotRequired) { current, range, _ in
+                if !Self.looksTheSame(current, wanted) {
+                    changes.append((range, wanted))
                 }
             }
         }
 
-        if let suggestion, NSMaxRange(suggestion.range) <= storage.length {
-            storage.setAttributes(Self.ghostAttributes, range: suggestion.range)
+        if !changes.isEmpty {
+            storage.beginEditing()
+
+            for (range, attributes) in changes {
+                storage.setAttributes(attributes, range: range)
+            }
+
+            // The suggestion stays gray, whatever it says.
+            if let ghost, NSMaxRange(ghost) <= storage.length {
+                storage.setAttributes(Self.ghostAttributes, range: ghost)
+            }
+
+            storage.endEditing()
         }
 
-        storage.endEditing()
         textView.typingAttributes = Self.baseAttributes
+    }
+
+    private static func attributes(for kind: SyntaxHighlighter.Kind) -> [NSAttributedString.Key: Any] {
+        switch kind {
+        case .plain: baseAttributes
+        case .keyword: keywordAttributes
+        case .string: stringAttributes
+        case .comment: commentAttributes
+        }
+    }
+
+    private static let keywordAttributes = baseAttributes.merging([.font: boldFont]) { $1 }
+    private static let stringAttributes = baseAttributes.merging([.foregroundColor: NSColor(Color.mayuSecondary)]) { $1 }
+    private static let commentAttributes = baseAttributes.merging(
+        [.foregroundColor: NSColor(Color.mayuTertiary), .font: italicFont]
+    ) { $1 }
+
+    private static func looksTheSame(
+        _ current: [NSAttributedString.Key: Any],
+        _ wanted: [NSAttributedString.Key: Any]
+    ) -> Bool {
+        // The same objects each time, so there's rarely more to compare than their addresses.
+        current.count == wanted.count
+            && (current[.font] as? NSFont) == (wanted[.font] as? NSFont)
+            && (current[.foregroundColor] as? NSColor) == (wanted[.foregroundColor] as? NSColor)
+            && (current[.paragraphStyle] as? NSParagraphStyle) == (wanted[.paragraphStyle] as? NSParagraphStyle)
     }
 }

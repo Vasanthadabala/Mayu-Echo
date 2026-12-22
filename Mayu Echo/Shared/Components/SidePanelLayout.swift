@@ -144,7 +144,8 @@ nonisolated struct SidePanelSizing: Sendable {
         isFloating: true
     )
 
-    /// Zero when the panel shouldn't be shown.
+    /// How wide the panel should be. Both sides always get a usable width. If there isn't room
+    /// for that, the panel takes all of the space, or is zero when it shouldn't be shown.
     func panelWidth(preferred: Double, available: Double) -> Double {
         let largest = available - SidePanelMetrics.minimumContentWidth
 
@@ -160,10 +161,4 @@ nonisolated enum SidePanelMetrics {
     static let defaultWidth: Double = 440
     static let minimumWidth: Double = 300
     static let minimumContentWidth: Double = 340
-
-    /// How wide the panel should be. Both sides always get a usable width. If there isn't room
-    /// for that, the panel takes all of the space.
-    static func panelWidth(preferred: Double, available: Double) -> Double {
-        SidePanelSizing.inspector.panelWidth(preferred: preferred, available: available)
-    }
 }

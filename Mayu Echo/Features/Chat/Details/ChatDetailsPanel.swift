@@ -1,5 +1,4 @@
 import AppKit
-import SwiftData
 import SwiftUI
 
 /// The chat's details, as a card beside the conversation: the project and its uncommitted
@@ -10,6 +9,9 @@ struct ChatDetailsPanel: View {
     let projectPath: String?
     let hasInstructions: Bool
     @Binding var allowsCommands: Bool
+    /// The message being written, which takes up some of the context window too.
+    let draft: ComposerDraft
+    /// Without the message being written.
     let context: ContextBreakdown
     let canSummarize: Bool
     let outputs: [ChatOutput]
@@ -64,7 +66,9 @@ struct ChatDetailsPanel: View {
             agentSection
 
             CardDivider()
-            contextSection
+            DraftObserver(draft: draft) { _ in
+                contextSection(context.including(draft: draft.text))
+            }
 
             // Nothing to list until the agent has made something.
             if !outputs.isEmpty {
@@ -231,7 +235,7 @@ struct ChatDetailsPanel: View {
 
     // MARK: - Context
 
-    private var contextSection: some View {
+    private func contextSection(_ context: ContextBreakdown) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             DetailsDisclosure(title: "Context", isExpanded: $isContextExpanded) {
                 if !isContextExpanded {
@@ -283,7 +287,7 @@ struct ChatDetailsPanel: View {
                     .frame(height: 22)
                 }
 
-                Text(contextNote)
+                Text(contextNote(context))
                     .font(.mayuCaption)
                     .foregroundStyle(Color.mayuSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -297,7 +301,7 @@ struct ChatDetailsPanel: View {
         }
     }
 
-    private var contextNote: String {
+    private func contextNote(_ context: ContextBreakdown) -> String {
         let full = "When it’s full, the oldest messages are left out. Summarizing keeps what matters in less space."
 
         return context.overhead == nil
@@ -306,7 +310,7 @@ struct ChatDetailsPanel: View {
     }
 
     private func percent(_ fraction: Double) -> String {
-        fraction.formatted(.percent.precision(.fractionLength(fraction > 0 && fraction < 0.01 ? 1 : 0)))
+        ContextStatus.percent(fraction)
     }
 
     // MARK: - Outputs
@@ -357,9 +361,8 @@ struct ChatDetailsPanel: View {
                             showsAllOutputs.toggle()
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.mayuText)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(Color.mayuSecondary)
                     .padding(.leading, 28)
                     .frame(height: 26)
                 }
@@ -427,16 +430,14 @@ private struct DetailsDisclosure<Summary: View>: View {
         } label: {
             HStack(spacing: 6) {
                 Text(title)
-                    .foregroundStyle(Color.mayuSecondary)
                 DisclosureChevron(isExpanded: isExpanded)
                 Spacer(minLength: 8)
                 summary
             }
             .font(.system(size: 13, weight: .medium))
             .frame(height: 26)
-            .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.mayuText)
         .accessibilityLabel(title)
         .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
         .accessibilityAddTraits(.isHeader)
@@ -474,12 +475,6 @@ private struct DetailsRow<Title: View, Trailing: View>: View {
         .font(.system(size: 13.5))
         .frame(minHeight: 30)
         .contentShape(.rect)
-    }
-}
-
-extension DetailsRow where Trailing == EmptyView {
-    init(systemImage: String, @ViewBuilder title: () -> Title) {
-        self.init(systemImage: systemImage, title: title) { EmptyView() }
     }
 }
 
@@ -579,18 +574,20 @@ struct OutputThumbnail: View {
         Group {
             switch output.kind {
             case .picture(let attachment):
-                if let image = PictureFiles.image(for: attachment) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size, height: size)
-                        .clipShape(.rect(cornerRadius: size * 0.24, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                                .strokeBorder(Color.mayuHairline)
-                        }
-                } else {
-                    symbol("photo")
+                PictureCopyView(attachment: attachment, copy: .icon) { image in
+                    if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipShape(.rect(cornerRadius: size * 0.24, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                                    .strokeBorder(Color.mayuHairline)
+                            }
+                    } else {
+                        symbol("photo")
+                    }
                 }
             case .file(let path, _, _):
                 symbol(FileIcon.symbol(forFileNamed: (path as NSString).lastPathComponent))

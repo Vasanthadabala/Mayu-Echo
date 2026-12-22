@@ -3,6 +3,8 @@ import SwiftUI
 /// Reviews, stages, and commits the project's uncommitted changes.
 struct ChangesPanel: View {
     @ObservedObject var changes: ProjectChangesViewModel
+    /// Holds the commit message, so it's still there after the panel was hidden.
+    @ObservedObject var state: ProjectPanelState
     /// Writes a commit message for a diff, or nil when the model is busy.
     let generateCommitMessage: ((String) async throws -> String)?
     @State private var expandedFileIDs: Set<String> = []
@@ -12,8 +14,9 @@ struct ChangesPanel: View {
     /// Git has `fileToDiscard` as deleted, but a file is in the folder, and it will be kept.
     @State private var discardKeepsFileOnDisk = false
     @State private var isConfirmingFileDiscard = false
-    @State private var commitMessage = ""
-    @State private var isWritingMessage = false
+    /// Who the commit is by, asked for when Git doesn't know.
+    @State private var authorName = NSFullUserName()
+    @State private var authorEmail = ""
 
     private var snapshot: ProjectChangesSnapshot {
         changes.snapshot
@@ -29,7 +32,7 @@ struct ChangesPanel: View {
                 ContentUnavailableView(
                     error,
                     systemImage: "arrow.triangle.branch",
-                    description: Text("Changes appear here for projects that use Git.")
+                    description: Text(snapshot.errorDetail)
                 )
             } else if !snapshot.hasChanges {
                 ContentUnavailableView(
@@ -57,6 +60,15 @@ struct ChangesPanel: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This returns every file that Git tracks to the last commit. New files that Git doesn’t track yet are kept. You can’t undo this.")
+        }
+        .alert("Who is this commit by?", isPresented: $changes.needsIdentity) {
+            TextField("Name", text: $authorName)
+            TextField("Email", text: $authorEmail)
+            Button("Commit") { commit(as: (authorName, authorEmail)) }
+                .disabled(!authorEmail.contains("@") || authorName.trimmingCharacters(in: .whitespaces).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Git puts a name and email on every commit. Mayu Echo can’t read the ones in your own Git settings, so it keeps its own. You only need to do this once.")
         }
     }
 
@@ -115,6 +127,8 @@ struct ChangesPanel: View {
                     Section {
                         if isExpanded {
                             DiffRows(lines: file.diffLines)
+                            // Without this, the last line runs into the next file's name.
+                            Hairline()
                         }
                     } header: {
                         ChangedFileRow(
@@ -156,7 +170,7 @@ struct ChangesPanel: View {
     private var commitArea: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 6) {
-                TextField("Commit message", text: $commitMessage, axis: .vertical)
+                TextField("Commit message", text: $state.commitMessage, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.mayuLabel)
                     .lineLimit(2...8)
@@ -171,7 +185,7 @@ struct ChangesPanel: View {
                         return .handled
                     }
 
-                if isWritingMessage {
+                if state.isWritingMessage {
                     InlineSpinner()
                         .frame(width: 26, height: 26)
                 } else {
@@ -214,8 +228,8 @@ struct ChangesPanel: View {
 
     private var canCommit: Bool {
         !changes.isCommitting
-            && !isWritingMessage
-            && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !state.isWritingMessage
+            && !state.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var commitTitle: String {
@@ -228,9 +242,17 @@ struct ChangesPanel: View {
     }
 
     private func commit() {
+        commit(as: nil)
+    }
+
+    private func commit(as author: (name: String, email: String)?) {
+        let state = state
+        let message = state.commitMessage
+
         Task {
-            if await changes.commit(message: commitMessage) {
-                commitMessage = ""
+            // What's typed while a slow hook runs is for the next commit.
+            if await changes.commit(message: message, author: author), state.commitMessage == message {
+                state.commitMessage = ""
             }
         }
     }
@@ -240,24 +262,7 @@ struct ChangesPanel: View {
             return
         }
 
-        let originalMessage = commitMessage
-        isWritingMessage = true
-        changes.actionMessage = nil
-
-        Task {
-            do {
-                let message = try await generateCommitMessage(await changes.diffForCommitMessage())
-
-                // Don't replace anything the user typed while waiting.
-                if commitMessage == originalMessage {
-                    commitMessage = message
-                }
-            } catch {
-                changes.actionMessage = error.localizedDescription
-            }
-
-            isWritingMessage = false
-        }
+        state.writeMessage(for: changes, with: generateCommitMessage)
     }
 
     // MARK: - Expanding

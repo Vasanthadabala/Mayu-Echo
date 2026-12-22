@@ -9,12 +9,10 @@ actor LlamaCppEngine: LLMEngine {
     /// The context size chosen in Settings when the model was loaded. llama.cpp sets aside
     /// memory for the whole context then, so a new choice needs the model loaded again.
     private var loadedContextChoice: Int?
-    /// Whether a reply has run on `llm`, so its KV cache holds that reply's tokens.
-    private var llmHasReplied = false
     private var generationTask: Task<Void, Never>?
     private var generationID: UUID?
-    /// Aborts llama.cpp's decode. LLM.swift's own `stop()` can't stop a reply: its decode loop
-    /// never suspends, so the request to stop only reaches it once the reply has ended.
+    /// Stops a reply at once, in the middle of a decode too. The loop that writes a reply never
+    /// suspends, so nothing else could reach it before the reply has ended.
     private nonisolated let stopFlag = LlamaStopFlag()
     private let downloader = HuggingFaceModelDownloader()
 
@@ -51,6 +49,15 @@ actor LlamaCppEngine: LLMEngine {
         await waitForIdle()
 
         // Another reply may have loaded a different model while this waited.
+        if loadedModelID == model.id {
+            releaseModel()
+        }
+    }
+
+    /// Frees a model once nothing is using it. Never cuts a reply short.
+    func unloadWhenIdle(model: LLMModel) async {
+        await waitForIdle()
+
         if loadedModelID == model.id {
             releaseModel()
         }
@@ -140,7 +147,9 @@ actor LlamaCppEngine: LLMEngine {
             guard let localPath = resolved.localPath ?? model.localPath,
                   FileManager.default.fileExists(atPath: localPath),
                   localPath.lowercased().hasSuffix(".gguf") else {
-                throw LLMEngineError.modelNotDownloaded("\(model.displayName) GGUF")
+                throw model.bookmarkData == nil
+                    ? LLMEngineError.modelNotDownloaded("\(model.displayName) GGUF")
+                    : LLMEngineError.modelFileMissing(model.displayName)
             }
 
             // Free the old model first, so two are never in memory at once.
@@ -158,56 +167,36 @@ actor LlamaCppEngine: LLMEngine {
                     throw LLMEngineError.contextTooLarge(model.displayName, LocalContextSize.label(contextLength))
                 }
 
-                throw LLMEngineError.invalidModelDirectory(localPath)
+                throw LLMEngineError.modelFileUnreadable(model.displayName)
             }
 
             return instance
         }
 
-        // By default it prints every reply.
-        instance.postprocess = { _ in }
         // Nothing has used the new context yet, so it's safe to set up from here.
         stopFlag.install(on: instance.core.llamaContext)
 
         llm = instance
         loadedModelID = model.id
         loadedContextChoice = contextChoice
-        llmHasReplied = false
     }
 
     /// Only call when no reply is running (see `waitForIdle`).
     private func releaseModel() {
         llm = nil
         loadedModelID = nil
-        llmHasReplied = false
     }
 
-    /// The loaded instance, with nothing left in its KV cache from an earlier reply.
-    ///
-    /// LLM.swift sends the whole conversation again for each reply, from position 0, but never
-    /// clears the cache. llama.cpp rejects a batch that doesn't carry on from the cached
-    /// positions, so every reply after the first on a loaded model came back empty.
+    /// The loaded instance, with nothing left in its KV cache from an earlier reply. The whole
+    /// conversation is sent again for each reply, so it has to start from an empty one.
     private func instanceForReply(to model: LLMModel) async throws -> LLM {
         try loadModel(model)
 
-        guard let llm else {
+        guard let llm, await llm.core.prepareForReply(stopFlag: stopFlag) else {
             throw LLMEngineError.modelNotLoaded
         }
 
-        if await llm.core.prepareForReply(stopFlag: stopFlag) || !llmHasReplied {
-            return llm
-        }
-
-        // The context can't be reached, so a new instance is the only way to an empty cache.
-        // That reloads the model (seconds for a large one), but beats an empty reply.
-        releaseModel()
-        try loadModel(model)
-
-        guard let fresh = self.llm else {
-            throw LLMEngineError.modelNotLoaded
-        }
-
-        return fresh
+        return llm
     }
 
     private func runGeneration(
@@ -251,19 +240,24 @@ actor LlamaCppEngine: LLMEngine {
                 (message.role == .assistant ? Role.bot : Role.user, message.content)
             }
 
-            llm.template = format.template(systemPrompt: format.hasSystemTurn ? systemPrompt : nil)
-            llm.history = history
-            llm.temp = Float(options.temperature)
-            llm.topP = Float(options.topP)
-            llmHasReplied = true
-
+            let template = format.template(systemPrompt: format.hasSystemTurn ? systemPrompt : nil)
+            let prompt = await llm.core.tokens(in: template.preprocess(lastMessage.content, history), startsText: true)
             let filterBox = FilterBox()
-            // The library has no reply limit, so count the tokens. It sends one at a time.
-            // LLM.swift can't end a reply's thinking and carry on, so any thinking shares the
+            // This engine doesn't end a reply's thinking and carry on, so any thinking shares the
             // level's limit with the answer. (The GGUF models Mayu offers don't think.) The
             // window is fixed when the model loads, so the reply gets only the part kept for it.
             let contextLength = clampedContextLength(for: downloader.ggufModelWithLocalStatus(model))
-            let replyLimit = LocalReplyLimits(
+            // Requests are made to fit by estimate. When a prompt is really longer than the
+            // window, llama.cpp can't read it. Said here, so less is sent instead.
+            let window = await min(contextLength, llm.core.contextSize ?? contextLength)
+
+            guard prompt.count < window else {
+                throw LLMEngineError.contextOverflow(
+                    "This conversation is too long for the model’s context size. Start a new chat, or send /compact to summarize it."
+                )
+            }
+
+            let kept = LocalReplyLimits(
                 intelligence: options.intelligence,
                 limitsThinking: false,
                 longestReply: options.maxTokens,
@@ -273,47 +267,26 @@ actor LlamaCppEngine: LLMEngine {
                     requestedReply: options.maxTokens
                 ).reservedReply
             ).answer
+            // Never past the end of the window, where the reply would stop without saying why.
+            let replyLimit = min(kept, max(window - prompt.count - 2, 1))
             let stopFlag = self.stopFlag
 
-            await withTaskCancellationHandler {
-                await llm.respond(to: lastMessage.content) { tokenStream in
-                    // Read in a task of its own, which a cancel doesn't reach: a cancelled task
-                    // stops reading at once. Reading has to go on until LLM.swift ends the
-                    // stream, because only then has the decode stopped, and until then the model
-                    // can't be freed or used for another reply. The abort makes that quick.
-                    await Task {
-                        var accumulated = ""
-                        var tokens = 0
+            let ending = await withTaskCancellationHandler {
+                await llm.core.writeReply(
+                    to: prompt,
+                    stopSequence: template.stopSequence,
+                    temperature: Float(options.temperature),
+                    topP: Float(options.topP),
+                    limit: replyLimit,
+                    stopFlag: stopFlag
+                ) { text in
+                    // In tool mode, the filter holds back anything that might be a tool call so
+                    // the raw block never flashes into the chat.
+                    let visible = offersTools ? filterBox.filter.consume(text) : text
 
-                        for await delta in tokenStream {
-                            // Anything after the limit is only read to the end of the stream.
-                            if filterBox.reachedLimit {
-                                continue
-                            }
-
-                            tokens += 1
-
-                            // Asking LLM.swift to stop would only take effect once the model
-                            // finished on its own, so abort the decode instead.
-                            guard tokens <= replyLimit else {
-                                filterBox.reachedLimit = true
-                                stopFlag.raise()
-                                continue
-                            }
-
-                            // In tool mode, the filter holds back anything that might be a tool
-                            // call so the raw block never flashes into the chat.
-                            let visible = offersTools ? filterBox.filter.consume(delta) : delta
-
-                            if !visible.isEmpty {
-                                continuation.yield(.token(visible))
-                            }
-
-                            accumulated += delta
-                        }
-
-                        return accumulated
-                    }.value
+                    if !visible.isEmpty {
+                        continuation.yield(.token(visible))
+                    }
                 }
             } onCancel: {
                 stopFlag.raise()
@@ -323,8 +296,13 @@ actor LlamaCppEngine: LLMEngine {
                 continuation.finishToolAwareStream(&filterBox.filter)
             }
 
-            if filterBox.reachedLimit {
+            switch ending {
+            case .finished, .stopped:
+                break
+            case .reachedLimit:
                 continuation.yield(.reachedTokenLimit)
+            case .failed:
+                throw LLMEngineError.localReplyFailed(model.displayName)
             }
 
             continuation.yield(.completed)
@@ -334,12 +312,11 @@ actor LlamaCppEngine: LLMEngine {
         }
     }
 
-    /// Carries the filter out of the `respond` closure without capturing a mutable `var`
-    /// across the concurrent boundary. It's only used by one side at a time: the closure
-    /// while generating, then the actor after `respond` returns.
+    /// Carries the filter out of the closure that gets the reply's text without capturing a
+    /// mutable `var` across the concurrent boundary. It's only used by one side at a time: the
+    /// closure while the reply is written, then the engine once `writeReply` has returned.
     private nonisolated final class FilterBox: @unchecked Sendable {
         var filter = ToolAwareStreamFilter()
-        var reachedLimit = false
     }
 
     private func clampedContextLength(for model: LLMModel) -> Int {
@@ -401,20 +378,74 @@ private nonisolated enum LlamaChatFormat {
     }
 }
 
-/// Lets the engine abort llama.cpp's decode from outside LLM.swift, which has no way to.
+/// Joins the raw bytes of a reply's tokens into text, giving out only whole characters.
+///
+/// A token can hold just part of a character: an emoji is often split over two to four of them.
+/// Those bytes mean nothing on their own, so they're kept until the rest has arrived.
+nonisolated struct TokenTextJoiner {
+    /// The start of a character whose other bytes haven't arrived yet. When the reply ends
+    /// first, it's left out, as there's nothing to show for it.
+    private var unfinished: [UInt8] = []
+
+    /// Adds a token's bytes and returns the text that's complete with them.
+    mutating func consume(_ bytes: [UInt8]) -> String {
+        unfinished += bytes
+        let complete = unfinished.count - Self.unfinishedLength(of: unfinished)
+
+        guard complete > 0 else {
+            return ""
+        }
+
+        let text = String(decoding: unfinished[..<complete], as: UTF8.self)
+        unfinished.removeFirst(complete)
+        return text
+    }
+
+    /// How many bytes at the end are the start of a character that needs more of them.
+    private static func unfinishedLength(of bytes: [UInt8]) -> Int {
+        // A character has at most four bytes, so an unfinished one has at most three.
+        for length in 1...3 where length <= bytes.count {
+            let characterLength: Int
+
+            switch bytes[bytes.count - length] {
+            case 0x80...0xBF:
+                // Belongs to a character that starts further back.
+                continue
+            case 0xC2...0xDF:
+                characterLength = 2
+            case 0xE0...0xEF:
+                characterLength = 3
+            case 0xF0...0xF4:
+                characterLength = 4
+            default:
+                characterLength = 1
+            }
+
+            return characterLength > length ? length : 0
+        }
+
+        return 0
+    }
+}
+
+/// Lets the engine stop a reply that llama.cpp is in the middle of.
 nonisolated final class LlamaStopFlag: Sendable {
-    private let isRaised = Atomic<Bool>(false)
+    private let flag = Atomic<Bool>(false)
+
+    var isRaised: Bool {
+        flag.load(ordering: .relaxed)
+    }
 
     func raise() {
-        isRaised.store(true, ordering: .relaxed)
+        flag.store(true, ordering: .relaxed)
     }
 
     func lower() {
-        isRaised.store(false, ordering: .relaxed)
+        flag.store(false, ordering: .relaxed)
     }
 
     /// Has llama.cpp check this flag while it decodes, and give up when it's raised. The
-    /// decode then fails, which ends LLM.swift's loop at once.
+    /// decode then fails, which ends the reply at once.
     func install(on context: OpaquePointer?) {
         guard let context else {
             return
@@ -433,17 +464,34 @@ nonisolated final class LlamaStopFlag: Sendable {
             return Unmanaged<LlamaStopFlag>.fromOpaque(data)
                 .takeUnretainedValue()
                 .isRaised
-                .load(ordering: .relaxed)
         }, data)
     }
 }
 
+/// Why a reply ended.
+private nonisolated enum LlamaReplyEnding {
+    case finished
+    case reachedLimit
+    case stopped
+    /// llama.cpp couldn't carry on, such as when memory ran out.
+    case failed
+}
+
 private extension LLMCore {
     /// LLM.swift keeps its llama.cpp context private, and reading it by reflection is the only
-    /// way to reach it without forking the package. Nil if a later version renames it, in which
-    /// case replies use a fresh instance each time and can't be stopped early.
+    /// way to reach it without forking the package. Nil if a later version renames it, and then
+    /// no reply can be written.
     nonisolated var llamaContext: OpaquePointer? {
         Mirror(reflecting: self).children.first { $0.label == "context" }?.value as? OpaquePointer
+    }
+
+    /// How many tokens the context really holds, which is less than was asked for when the
+    /// model was trained on less. Nil if the context can't be reached.
+    ///
+    /// Never more than llama.cpp reads at once. It rounds the context up but not that, and quits
+    /// the app when it's given more.
+    var contextSize: Int? {
+        llamaContext.map { Int(min(llama_n_ctx($0), llama_n_batch($0))) }
     }
 
     /// Readies the context for the next reply. This runs on the core, so it first waits for
@@ -461,5 +509,116 @@ private extension LLMCore {
         // gigabytes on every reply with a long context.
         llama_memory_clear(llama_get_memory(context), false)
         return true
+    }
+
+    /// Writes a reply to `prompt`, one token at a time, giving out its text as it goes. Only call
+    /// after `prepareForReply`.
+    ///
+    /// LLM.swift has a loop for this, but it turns each token into text on its own and drops
+    /// those that aren't whole characters, so replies lost their emoji. It also adds an empty
+    /// character to the stop sequence, which then never matched.
+    ///
+    /// - Parameter limit: The most tokens to write.
+    func writeReply(
+        to prompt: [Token],
+        stopSequence: String?,
+        temperature: Float,
+        topP: Float,
+        limit: Int,
+        stopFlag: LlamaStopFlag,
+        onText: @Sendable (String) -> Void
+    ) -> LlamaReplyEnding {
+        guard let context = llamaContext,
+              let vocabulary = llama_model_get_vocab(llama_get_model(context)),
+              let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            return .failed
+        }
+
+        defer { llama_sampler_free(sampler) }
+
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40))
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(topP, 1))
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature))
+        // This one has llama.cpp pick a new seed each time, so trying again gives another reply.
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(UInt32(LLAMA_DEFAULT_SEED)))
+
+        let stopTokens = stopSequence.map { tokens(in: $0, startsText: false) } ?? []
+        var joiner = TokenTextJoiner()
+        var reply: [Token] = []
+        var unread = prompt
+
+        while !stopFlag.isRaised {
+            let isRead = unread.withUnsafeMutableBufferPointer { tokens in
+                llama_decode(context, llama_batch_get_one(tokens.baseAddress, Int32(tokens.count))) == 0
+            }
+
+            // A decode also fails when the flag is raised partway through it.
+            guard isRead else {
+                return stopFlag.isRaised ? .stopped : .failed
+            }
+
+            let token = llama_sampler_sample(sampler, context, -1)
+
+            if llama_vocab_is_eog(vocabulary, token) {
+                return .finished
+            }
+
+            reply.append(token)
+
+            if !stopTokens.isEmpty, reply.suffix(stopTokens.count) == stopTokens[...] {
+                return .finished
+            }
+
+            // Only once there's a token past the limit was the reply really cut off.
+            if reply.count > limit {
+                return .reachedLimit
+            }
+
+            let text = joiner.consume(bytes(of: token, in: vocabulary))
+
+            if !text.isEmpty {
+                onText(text)
+            }
+
+            unread = [token]
+        }
+
+        return .stopped
+    }
+
+    /// The tokens for a text. LLM.swift's own `encode` adds an empty character at the end.
+    ///
+    /// - Parameter startsText: Whether to add the token that some models start every text with.
+    func tokens(in text: String, startsText: Bool) -> [Token] {
+        guard let context = llamaContext,
+              let vocabulary = llama_model_get_vocab(llama_get_model(context)) else {
+            return []
+        }
+
+        let length = Int32(text.utf8.count)
+        var tokens = [Token](repeating: 0, count: Int(length) + 2)
+        var count = llama_tokenize(vocabulary, text, length, &tokens, Int32(tokens.count), startsText, true)
+
+        // Negative when there are more than there was room for.
+        if count < 0 {
+            tokens = [Token](repeating: 0, count: Int(-count))
+            count = llama_tokenize(vocabulary, text, length, &tokens, Int32(tokens.count), startsText, true)
+        }
+
+        return Array(tokens.prefix(max(Int(count), 0)))
+    }
+
+    /// A token's own bytes, which may be only part of a character. None for control tokens.
+    private func bytes(of token: Token, in vocabulary: Vocab) -> [UInt8] {
+        var buffer = [CChar](repeating: 0, count: 32)
+        var count = llama_token_to_piece(vocabulary, token, &buffer, Int32(buffer.count), 0, false)
+
+        // Negative when there are more than there was room for.
+        if count < 0 {
+            buffer = [CChar](repeating: 0, count: Int(-count))
+            count = llama_token_to_piece(vocabulary, token, &buffer, Int32(buffer.count), 0, false)
+        }
+
+        return buffer.prefix(max(Int(count), 0)).map { UInt8(bitPattern: $0) }
     }
 }

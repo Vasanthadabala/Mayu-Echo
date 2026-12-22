@@ -24,6 +24,7 @@ nonisolated enum WebPageText {
     /// - Parameter publicOnly: For pages the model asks for. Refuses a page that's on this
     ///   Mac or its network, whether its name stands for a local address or it sends the
     ///   request on to one. Pages the user mentions themselves can be anywhere.
+    @concurrent
     static func fetch(_ url: URL, publicOnly: Bool = false) async throws -> String {
         if publicOnly, await WebAccess.leadsToLocalAddress(url) {
             throw FetchError.localAddress

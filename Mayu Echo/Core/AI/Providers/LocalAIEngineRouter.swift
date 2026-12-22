@@ -103,6 +103,19 @@ actor LocalAIEngineRouter: LLMEngine {
         }
     }
 
+    /// Frees a model on this Mac once no reply is using it, in this session or another. Never
+    /// cuts a reply short.
+    func unloadWhenIdle(model: LLMModel) async {
+        switch model.provider {
+        case .api:
+            break
+        case .mlx:
+            await mlxEngine.unloadWhenIdle(model: model)
+        case .llamaCpp:
+            await llamaCppEngine.unloadWhenIdle(model: model)
+        }
+    }
+
     /// Frees the model in the local engine that isn't `provider`'s. Each engine only keeps one
     /// model, but together they could hold two multi-gigabyte models at once.
     private func unloadOtherLocalEngine(than provider: LLMModel.Provider) async {

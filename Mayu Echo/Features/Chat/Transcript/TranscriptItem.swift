@@ -267,8 +267,11 @@ nonisolated enum TranscriptBuilder {
 
                 if !listed.isEmpty {
                     if case .activity(var group)? = items.last {
+                        // Taken out first, so the steps are added to in place. With a copy still
+                        // in the list, every step copied all the ones before it.
+                        items.removeLast()
                         group.steps += listed
-                        items[items.count - 1] = .activity(group)
+                        items.append(.activity(group))
                     } else {
                         items.append(.activity(ActivityGroup(id: "activity-\(message.id.uuidString)", steps: listed)))
                     }

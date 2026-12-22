@@ -175,6 +175,12 @@ nonisolated extension APIProviderConfig {
             || host.hasSuffix(".localhost")
     }
 
+    /// Whether nothing works here without a key. Other servers decide that for themselves:
+    /// many on a home or office network don't use one.
+    var requiresKey: Bool {
+        isOpenAI || isAnthropic || isGoogleGemini || isOpenRouter
+    }
+
     /// Returns `true` when this config targets OpenRouter.
     var isOpenRouter: Bool {
         normalizedBaseURL.contains("openrouter.ai")
@@ -239,6 +245,33 @@ nonisolated extension APIProviderConfig {
         case "api.anthropic.com": return "Anthropic"
         default: return nil
         }
+    }
+}
+
+nonisolated extension Collection where Element == LLMModel {
+    /// The model a chat or Settings was set to, from its saved ID.
+    ///
+    /// A connection's IDs change when it's edited to offer every model the server lists, or
+    /// back to one. The same connection's own model is used then, so a chat isn't moved to
+    /// some other provider's model.
+    func model(savedAs id: LLMModel.ID, configs: () -> [APIProviderConfig] = APIProviderCatalog.all) -> LLMModel? {
+        if let exact = first(where: { $0.id == id }) {
+            return exact
+        }
+
+        guard let config = configs().first(where: { $0.offers(id) }) else {
+            return nil
+        }
+
+        let offered = filter { $0.apiProviderConfigID == config.id }
+
+        // It offered every model, and now one.
+        if offered.count == 1 {
+            return offered.first
+        }
+
+        // It offered one, and now every model.
+        return id == config.llmModelID ? offered.first { $0.repository == config.modelID } : nil
     }
 }
 

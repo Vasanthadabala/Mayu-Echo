@@ -431,7 +431,15 @@ nonisolated struct ProjectContextBuilder {
                     limit: profile.maximumItems - itemCount + 1
                 )
             } catch {
-                failedToRead = true
+                // Only the project's own folder says anything about access to the project. A
+                // folder inside it can belong to someone else, like a database's data, and that
+                // one used to cost the agent all of its instructions.
+                if depth == 1 {
+                    failedToRead = true
+                } else {
+                    lines.append("\(prefix)`-- (can't be read)")
+                }
+
                 return
             }
 

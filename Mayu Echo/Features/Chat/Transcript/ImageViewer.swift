@@ -16,7 +16,7 @@ struct ViewedImage: Identifiable {
 
     /// Nil if the attachment isn't a picture that can be shown.
     init?(attachment: MessageAttachment) {
-        guard attachment.kind == .image, let image = PictureFiles.image(for: attachment) else {
+        guard attachment.kind == .image, let image = PictureFiles.fullSize(attachment) else {
             return nil
         }
 

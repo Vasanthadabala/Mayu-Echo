@@ -37,6 +37,12 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         self.command = command
     }
 
+    /// It can go away before the command has ended, when its chat is closed just after stopping
+    /// it. `finish` doesn't run then, and the access to the folder was never given back.
+    deinit {
+        accessedDirectory?.stopAccessingSecurityScopedResource()
+    }
+
     var isRunning: Bool {
         lock.withLock { process != nil && exitCode == nil }
     }
@@ -101,7 +107,14 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         }
 
         do {
-            try process.run()
+            // Under the lock, so a command that ends at once isn't seen ending before it's
+            // known to have started.
+            try lock.withLock {
+                try process.run()
+                MCPProcesses.track(process.processIdentifier)
+                self.process = process
+                accessedDirectory = isAccessing ? directory : nil
+            }
         } catch {
             if isAccessing {
                 directory.stopAccessingSecurityScopedResource()
@@ -109,17 +122,13 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
 
             throw error
         }
-
-        MCPProcesses.track(process.processIdentifier)
-
-        lock.withLock {
-            self.process = process
-            accessedDirectory = isAccessing ? directory : nil
-        }
     }
 
     /// Stops it and everything it started, as Control-C and then a hard stop would.
-    func stop() {
+    ///
+    /// - Returns: False if it had already ended.
+    @discardableResult
+    func stop() -> Bool {
         guard let pid = lock.withLock({ () -> pid_t? in
             guard let process, exitCode == nil else {
                 return nil
@@ -128,25 +137,25 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
             wasStopped = true
             return process.processIdentifier
         }) else {
-            return
+            return false
         }
 
-        // Whether it leads its own group, asked while the shell is still there to ask.
-        let isLeader = getpgid(pid) == pid
-        Self.signal(pid, SIGTERM)
+        // Asked while there's still something there to ask about.
+        let target = MCPProcesses.target(for: pid)
+        kill(target, SIGTERM)
 
         // Doesn't depend on this object: the chat may be deleted, or its window closed, right
         // after stopping. And it looks at the whole group, because the shell can exit on the
         // first signal while a server it started ignores it.
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-            let target = isLeader ? -pid : pid
-
             if kill(target, 0) == 0 {
                 kill(target, SIGKILL)
             }
 
             MCPProcesses.forget(pid)
         }
+
+        return true
     }
 
     /// What it printed since the agent last looked, or all of it that's kept, and how it's
@@ -155,7 +164,7 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         lock.withLock {
             let total = dropped + bufferCount
             let from = onlyNew ? max(readUpTo, dropped) : dropped
-            let available = String(buffer.suffix(total - from))
+            let available = String(buffer.suffix(max(0, total - from)))
             readUpTo = total
 
             let shown = available.count > limit
@@ -199,7 +208,21 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         onChange?()
     }
 
+    /// The shell ended. With a command like `npm run dev &` the server it started is still
+    /// running, so this carries on until that's gone too. Otherwise nothing could stop it, and
+    /// it would keep its port after the app quit.
     private func ended(status: Int32) {
+        guard let pid = lock.withLock({ process?.processIdentifier }), kill(-pid, 0) == 0 else {
+            finish(status: status)
+            return
+        }
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.ended(status: status)
+        }
+    }
+
+    private func finish(status: Int32) {
         let directory = lock.withLock { () -> URL? in
             exitCode = status
             endedAt = Date()
@@ -214,16 +237,5 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
 
         directory?.stopAccessingSecurityScopedResource()
         onChange?()
-    }
-
-    /// The whole process group, so a server the shell started stops too.
-    private static func signal(_ pid: pid_t, _ signal: Int32) {
-        let group = getpgid(pid)
-
-        if group == pid {
-            kill(-pid, signal)
-        } else {
-            kill(pid, signal)
-        }
     }
 }

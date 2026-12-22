@@ -39,10 +39,7 @@ nonisolated enum CodeAssist {
     // MARK: - Suggestions
 
     /// The request for a suggestion at `location` (in UTF-16 units, as `NSString` counts).
-    static func completionRequest(text: String, location: Int, path: String) -> CompletionRequest {
-        completionRequest(text: text as NSString, location: location, path: path)
-    }
-
+    ///
     /// Reads only the stretch around the cursor, not the whole file: it's asked for on every
     /// keystroke, in files of up to 2 MB.
     static func completionRequest(text: NSString, location: Int, path: String) -> CompletionRequest {
@@ -207,7 +204,10 @@ nonisolated enum CodeAssist {
                 .joined(separator: "\n")
         }
 
-        let lineEnding = request.selection.hasSuffix("\r\n") || (request.selection.isEmpty && request.after.hasPrefix("\r\n")) ? "\r\n" : "\n"
+        // As the lines themselves end, or else as the line before them does: at the end of a file
+        // there may be nothing in or after the selection to go by.
+        let nearest = [request.selection, request.after, request.before].first(where: { $0.utf8.contains(0x0A) }) ?? ""
+        let lineEnding = nearest.contains("\r\n") ? "\r\n" : "\n"
 
         if lineEnding == "\r\n" {
             text = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")

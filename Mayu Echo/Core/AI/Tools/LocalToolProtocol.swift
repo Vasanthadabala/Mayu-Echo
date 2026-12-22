@@ -344,13 +344,9 @@ nonisolated enum LocalToolProtocol {
     }
 
     /// The `{…}` objects the text starts with, one after another, up to the first thing that
-    /// isn't one. Commas and white space between them are skipped.
-    static func leadingObjects(in text: String) -> [String] {
-        leadingObjectsAndRest(in: text).objects
-    }
-
-    /// The leading objects, and the text after them. Read once, start to end.
-    private static func leadingObjectsAndRest(in text: String) -> (objects: [String], rest: Substring) {
+    /// isn't one, and the text after them. Commas and white space between them are skipped.
+    /// Read once, start to end.
+    static func leadingObjectsAndRest(in text: String) -> (objects: [String], rest: Substring) {
         var objects: [String] = []
         var rest = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
 

@@ -287,11 +287,15 @@ nonisolated enum ConversationHistory {
     }
 
     private static func shortenToolResult(_ message: inout LLMMessage) {
-        guard message.content.count > shortenedResultLength else {
+        // Only as far as it needs to look. Counting all of every old result, many times a turn,
+        // took a while: they can be 100,000 characters each.
+        let start = message.content.prefix(shortenedResultLength)
+
+        guard start.endIndex < message.content.endIndex else {
             return
         }
 
-        message.content = String(message.content.prefix(shortenedResultLength))
+        message.content = String(start)
             + "\n… [older result shortened to save context. Run the tool again if you need the rest.]"
     }
 
@@ -302,7 +306,8 @@ nonisolated enum ConversationHistory {
         }
 
         message.toolCalls = calls.map { call in
-            guard call.argumentsJSON.count > shortenedResultLength,
+            // Never shorter in bytes than in characters, and bytes are already counted.
+            guard call.argumentsJSON.utf8.count > shortenedResultLength,
                   var arguments = (try? JSONSerialization.jsonObject(
                       with: Data(call.argumentsJSON.utf8)
                   )) as? [String: Any] else {

@@ -161,7 +161,7 @@ nonisolated final class HuggingFaceModelDownloader {
             await progress(downloadProgress(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
         }
 
-        try writeManifest(info: info, model: model, files: files.map(\.filename), directory: directory)
+        try writeManifest(info: info, model: model, files: files.map(\.filename))
         await progress(DownloadProgress(fraction: 1, completedBytes: totalDownloadSize, totalBytes: totalDownloadSize))
         return directory
     }
@@ -204,6 +204,16 @@ nonisolated final class HuggingFaceModelDownloader {
         }
 
         try fileManager.removeItem(at: directory)
+    }
+
+    /// Whether a download that failed this way may get through if it's tried again, carrying on
+    /// from what arrived.
+    static func isWorthRetrying(_ error: Error) -> Bool {
+        if case HuggingFaceDownloadError.badResponse(_, let statusCode) = error {
+            return RemoteAPIEngine.mayPass(statusCode: statusCode)
+        }
+
+        return NetworkRetry.isTransient(error)
     }
 
     /// Less than this is only a model's small files, not part of its weights.
@@ -275,13 +285,15 @@ nonisolated final class HuggingFaceModelDownloader {
 
         // A .gguf file the user added from elsewhere on disk has no marker here; keep its path.
         if fileURL == nil,
-           let importedPath = model.localPath,
-           importedPath.lowercased().hasSuffix(".gguf"),
-           fileManager.fileExists(atPath: importedPath) {
-            fileURL = URL(fileURLWithPath: importedPath)
+           let imported = model.importedFileURL,
+           imported.pathExtension.lowercased() == "gguf",
+           fileManager.fileExists(atPath: imported.path) {
+            fileURL = imported
         }
 
-        resolved.localPath = fileURL?.path
+        // An added file that's missing keeps its path. It may only be on a disk that isn't
+        // connected, and without a path it would look like a model to download.
+        resolved.localPath = fileURL?.path ?? (model.bookmarkData == nil ? nil : model.localPath)
         resolved.isDownloaded = fileURL != nil
 
         if let fileURL, let header = GGUFHeader(fileAt: fileURL) {
@@ -427,8 +439,7 @@ nonisolated final class HuggingFaceModelDownloader {
     private func writeManifest(
         info: HuggingFaceModelInfo,
         model: LLMModel,
-        files: [String],
-        directory: URL
+        files: [String]
     ) throws {
         let manifest = HuggingFaceModelManifest(
             repository: model.repository,
@@ -815,8 +826,14 @@ private nonisolated enum HuggingFaceDownloadError: LocalizedError {
             return "\(filename) is already downloading."
         case .notMLXModel(let repository):
             return "\(repository) has no MLX weights (.safetensors files), so it can't run with MLX."
-        case .badResponse(let filename, let statusCode):
-            return "Hugging Face returned \(statusCode) for \(filename)."
+        case .badResponse(let name, 401):
+            return "Hugging Face has no public model with \(name). It may be misspelled, or be private, or ask you to sign in and accept its terms first. Mayu Echo can only download public models."
+        case .badResponse(let name, 403):
+            return "Hugging Face asks you to accept this model’s terms before downloading \(name). Mayu Echo can only download models that don’t."
+        case .badResponse(let name, 404):
+            return "Hugging Face couldn’t find \(name). It may have been moved or removed."
+        case .badResponse(let name, let statusCode):
+            return "Hugging Face couldn’t send \(name) (HTTP \(statusCode)). Try again in a while."
         case .emptyRepository(let repository):
             return "No downloadable files were found for \(repository)."
         case .invalidModelInfo(let repository):
@@ -907,7 +924,7 @@ private final class HuggingFaceResumableDownloadDelegate: NSObject, URLSessionDa
             let statusCode = (response as? HTTPURLResponse)?.statusCode
             if let statusCode, !(200..<300).contains(statusCode) {
                 lock.withLock {
-                    deferredError = HuggingFaceDownloadError.badResponse(partialURL.lastPathComponent, statusCode)
+                    deferredError = HuggingFaceDownloadError.badResponse(destinationURL.lastPathComponent, statusCode)
                 }
                 completionHandler(.cancel)
                 return

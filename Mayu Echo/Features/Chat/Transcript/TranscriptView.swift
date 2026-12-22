@@ -14,6 +14,8 @@ struct TranscriptView: View {
     /// Starts a new chat with the conversation up to a reply. Nil where there's no saved chat.
     var branch: ((LLMMessage.ID) -> Void)?
 
+    /// Whether this is the window in use. The chat may be open in others too.
+    @Environment(\.appearsActive) private var isWindowInUse
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var isAtBottom = true
     /// While Jump to latest scrolls down. The distance to the bottom shrinks over several
@@ -196,7 +198,12 @@ struct TranscriptView: View {
             handleScroll(from: old, to: new)
         }
         .onChange(of: lastUserMessageID) {
-            // The user just sent something, so show it.
+            // The user just sent something, so show it. If they sent it from another window,
+            // they may be reading further up in this one, so it stays where it is.
+            guard isWindowInUse || isAtBottom else {
+                return
+            }
+
             isAtBottom = true
             settlesUntil = Date().addingTimeInterval(Self.settlingTime)
             scrollToBottom()

@@ -611,7 +611,7 @@ struct ReasoningTextTests {
         #expect(ReasoningText.split("\n<think>\nhmm\n</think>\n\nAnswer")
             == .init(reasoning: "hmm", answer: "Answer"))
         #expect(ReasoningText.split("<think>still going")
-            == .init(reasoning: "still going", answer: "", isThinking: true))
+            == .init(reasoning: "still going", answer: ""))
         #expect(ReasoningText.split("<think></think>Hi") == .init(reasoning: nil, answer: "Hi"))
     }
 
@@ -1282,7 +1282,7 @@ struct LocalToolCallTextTests {
 
         let tagged = try #require(LocalToolProtocol.parseToolCalls(in: "<tool_call>\(call)\nDone, the PDF is ready.</tool_call>"))
         #expect(tagged.calls.count == 1)
-        #expect(LocalToolProtocol.leadingObjects(in: #" {"a": 1}, {"b": "}"} then {"c": 3}"#) == [#"{"a": 1}"#, #"{"b": "}"}"#])
+        #expect(LocalToolProtocol.leadingObjectsAndRest(in: #" {"a": 1}, {"b": "}"} then {"c": 3}"#).objects == [#"{"a": 1}"#, #"{"b": "}"}"#])
     }
 
     /// A second call whose content has a fence in it isn't lost: the fence inside it isn't

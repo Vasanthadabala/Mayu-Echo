@@ -24,13 +24,6 @@ final class AgentStatus: ObservableObject {
     private var sessions: [ObjectIdentifier: BusyChat] = [:]
     private var subscriptions: [ObjectIdentifier: AnyCancellable] = [:]
 
-    init() {}
-
-    convenience init(following viewModel: ChatSessionViewModel) {
-        self.init()
-        follow(viewModel)
-    }
-
     func follow(_ viewModel: ChatSessionViewModel) {
         let key = ObjectIdentifier(viewModel)
 

@@ -10,7 +10,10 @@ nonisolated struct ToolAwareStreamFilter {
     /// Text not shown yet, because it might be (the start of) a tool call.
     private var held = ""
     private var state = State.start
-    /// How much of `fullText` is the model's thinking, which never holds a tool call.
+    /// How much of `fullText` is the model's thinking, which never holds a tool call. In Unicode
+    /// scalars, not characters: a character can be split between two tokens, as with many emoji
+    /// and Indic vowel signs, and was then counted twice. The answer lost its start, and any tool
+    /// call there with it.
     private var thinkingLength = 0
     /// How many characters were added to the end of `held` since a candidate was last searched
     /// for its closing fence, or nil if it hasn't been searched yet. Only that part needs
@@ -45,7 +48,7 @@ nonisolated struct ToolAwareStreamFilter {
     /// Call when generation ends. Returns the remaining text to show and any tool calls.
     mutating func finish() -> (text: String, calls: [ToolCallRequest]) {
         // Only the answer can call a tool: thinking often talks about the calls it'll make.
-        let answer = String(fullText.dropFirst(thinkingLength))
+        let answer = String(fullText.unicodeScalars.dropFirst(thinkingLength))
 
         if case .thinking = state {
             let remainder = held
@@ -93,13 +96,13 @@ nonisolated struct ToolAwareStreamFilter {
             case .thinking(let close):
                 guard let end = held.range(of: close) else {
                     let released = releaseAllButPartialMarker(close)
-                    thinkingLength += released.count
+                    thinkingLength += released.unicodeScalars.count
                     output += released
                     return output
                 }
 
                 let thinking = held[..<end.upperBound]
-                thinkingLength += thinking.count
+                thinkingLength += thinking.unicodeScalars.count
                 output += thinking
                 held.removeSubrange(..<end.upperBound)
                 state = .prose

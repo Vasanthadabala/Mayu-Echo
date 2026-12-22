@@ -7,6 +7,9 @@ nonisolated enum MayuMetrics {
     static let columnWidth: CGFloat = 760
     static let columnPadding: CGFloat = 22
 
+    /// The column for the icon at the start of a row, so the text after it lines up.
+    static let iconWidth: CGFloat = 16
+
     /// Rows, buttons, and chips.
     static let smallRadius: CGFloat = 7
     /// Cards and code blocks.

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PDFKit
 import SwiftData
@@ -532,18 +533,22 @@ struct AgentTests {
 
     @Test func stopEndsAnApprovedCommand() async throws {
         let session = try Session(script: [
-            .tools([("run_terminal_command", ["command": "sleep 2; touch finished.txt"])])
+            .tools([("run_terminal_command", ["command": "echo started; sleep 2; touch finished.txt"])])
         ])
         session.viewModel.send("Run it")
         try await session.wait("the command") { session.viewModel.pendingProposals.count == 1 }
         session.viewModel.approve(session.viewModel.pendingProposals[0])
-        try await session.wait("the command to start") { session.viewModel.liveCommand != nil }
+        try await session.wait("the command to start") { session.viewModel.live.commandOutput.contains("started") }
         session.viewModel.cancel()
 
         #expect(session.viewModel.liveCommand == nil)
         try await Task.sleep(for: .seconds(3))
         #expect(!session.project.exists("finished.txt"))
-        #expect(session.viewModel.messages.last?.content == ToolOutcome.cancelledMessage)
+        // It did run, and what it printed is kept.
+        let result = try #require(session.viewModel.messages.last?.content)
+        #expect(result.hasPrefix("Terminal command was stopped by the user") && result.contains("started"))
+        #expect(session.viewModel.messages.count { $0.role == .tool } == 1)
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
         #expect(!session.viewModel.isGenerating)
     }
 
@@ -818,12 +823,15 @@ struct AgentTests {
 
     /// A wrong key won't fix itself, so it's reported at once.
     @Test func aRefusedKeyIsReportedAtOnce() async throws {
-        let session = try Session(script: [.error(401, "Invalid API key"), .text("unused")])
-        session.viewModel.send("Hi")
-        try await session.finish()
+        // The connection here has no key, so a 401 says that's what is missing.
+        for (status, error) in [(403, "Invalid API key"), (401, "Scripted has no API key")] {
+            let session = try Session(script: [.error(status, "Invalid API key"), .text("unused")])
+            session.viewModel.send("Hi")
+            try await session.finish()
 
-        #expect(session.viewModel.turnError == "Invalid API key")
-        #expect(ScriptedProvider.requests.count == 1)
+            #expect(session.viewModel.turnError?.hasPrefix(error) == true)
+            #expect(ScriptedProvider.requests.count == 1)
+        }
     }
 
     /// A helper that's stopped keeps what it read. Run again with the same title, it carries
@@ -1109,7 +1117,8 @@ struct AgentTests {
     @Test func returnWhileTheReplyIsThinkingStartsItAgain() async throws {
         let session = try Session(mode: .ask, script: [.hang, .text("An ant and a lion walk into a bar.")])
         session.viewModel.send("Tell me a joke in 10 lines")
-        try await session.wait("the reply to start") { session.viewModel.isReplyStillThinking }
+        // Once the request has arrived too. Before that, the second would get the first's reply.
+        try await session.wait("the reply to start") { session.viewModel.isReplyStillThinking && ScriptedProvider.requests.count == 1 }
 
         session.viewModel.send("It should be about an ant and a lion")
         try await session.wait("the reply") { session.lastReply == "An ant and a lion walk into a bar." && !session.viewModel.isGenerating }
@@ -1840,9 +1849,8 @@ struct AgentTests {
     @Test func responsesErrorsPartwayThroughKeepTheText() async throws {
         let half: [String: Any] = ["type": "response.output_text.delta", "output_index": 0, "delta": "Half an answer"]
         let endings: [(event: [String: Any]?, error: String)] = [
-            (["type": "error", "code": "server_error", "message": "It broke", "param": NSNull()], "It broke"),
-            (["type": "response.failed", "response": ["error": ["code": "server_error", "message": "It failed"]]], "It failed"),
-            (nil, "The provider stopped responding partway through.")
+            (["type": "error", "code": "ERR_SOMETHING", "message": "It broke", "param": NSNull()], "It broke"),
+            (["type": "response.failed", "response": ["error": ["code": "invalid_prompt", "message": "It failed"]]], "It failed")
         ]
 
         for (event, error) in endings {
@@ -1854,6 +1862,94 @@ struct AgentTests {
             #expect(session.viewModel.turnError == error)
             #expect(session.lastReply == "Half an answer")
         }
+    }
+
+    /// The server's own faults, and replies that just stop, used to end the turn here.
+    @Test func responsesRepliesTheServerDropsAreAskedForAgain() async throws {
+        let half: [String: Any] = ["type": "response.output_text.delta", "output_index": 0, "delta": "Half an answer"]
+        let session = try Session(format: .openAIResponses, script: [
+            Self.responsesEvents([half, ["type": "response.failed", "response": ["error": ["code": "server_error", "message": "It failed"]]]]),
+            Self.responsesEvents([half]),
+            Self.responsesText("A whole answer.")
+        ])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.lastReply == "A whole answer." && session.viewModel.turnError == nil)
+        #expect(ScriptedProvider.requests.count == 3)
+    }
+
+    @Test func aReplyTheFilterStoppedSaysSo() async throws {
+        for (reason, error) in [("content_filter", "content filter"), ("refusal", "declined to answer")] {
+            let session = try Session(script: [.events([
+                ScriptedProvider.delta(["content": "Half"]),
+                ScriptedProvider.json(["choices": [["delta": [:] as [String: Any], "finish_reason": reason]]]),
+                // Counts come after the reason, and still arrive.
+                ScriptedProvider.json(["choices": [], "usage": ["prompt_tokens": 7, "completion_tokens": 1]])
+            ])])
+            session.viewModel.send("Hello")
+            try await session.finish()
+            #expect(session.viewModel.turnError?.contains(error) == true)
+            #expect(session.lastReply == "Half")
+        }
+    }
+
+    @Test func anAnswerThatIsntAReplyPointsAtTheAddress() async throws {
+        // How LM Studio answers an address with no /v1.
+        let session = try Session(script: [.error(200, "Unexpected endpoint or method")])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        let error = try #require(session.viewModel.turnError)
+        #expect(error.contains("Unexpected endpoint or method") && error.contains("base URL"))
+    }
+
+    @Test func aCommandThatCantRunChangesNothing() async throws {
+        let session = try Session(script: [.text("Hi."), .text("Again.")])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        let before = session.viewModel.messages
+
+        #expect(session.viewModel.refusal(of: "/terminal") != nil)
+        #expect(session.viewModel.refusal(of: "/terminal ls") == nil && session.viewModel.refusal(of: "Hello") == nil)
+
+        let settings = AppSettings(defaults: try #require(UserDefaults(suiteName: "refused-\(UUID().uuidString)")))
+        settings.allowTerminalCommands = false
+        session.viewModel.applyPermissions(from: settings)
+        #expect(session.viewModel.refusal(of: "$ ls") != nil)
+        #expect(!session.viewModel.updateUserMessageAndRegenerate(id: before[0].id, content: "$ ls"))
+        #expect(session.viewModel.messages == before)
+        #expect(session.viewModel.notice?.contains("turned off") == true)
+    }
+
+    /// The reply used to answer only the message the summary was made for.
+    @Test func messagesSentWhileSummarizingAreAnsweredToo() async throws {
+        let session = try Session(["a.txt": "SECRET"], script: [
+            .text("First answer"), .text("SUMMARY OF EARLIER"), .text("Second answer")
+        ])
+        var small = session.config.asLLMModel
+        small.contextLength = 4_096
+        session.viewModel.selectedModel = small
+        session.viewModel.send("Remember this: " + String(repeating: "filler ", count: 1_500))
+        try await session.finish()
+
+        session.viewModel.send("What does @a.txt say?")
+        #expect(session.viewModel.isCompacting)
+        session.viewModel.send("And be brief")
+        try await session.wait("the reply") { !session.viewModel.isGenerating && session.viewModel.queuedPrompts.isEmpty }
+
+        #expect(session.viewModel.messages.map(\.role) == [.user, .assistant, .system, .user, .user, .assistant])
+        #expect(ScriptedProvider.requests.count == 3)
+        let sent = ScriptedProvider.json(ScriptedProvider.messages(inRequest: 2))
+        #expect(sent.contains("What does @a.txt say?") && sent.contains("And be brief") && sent.contains("SECRET"))
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
+    }
+
+    @Test func clearingForgetsHowFullTheChatWas() async throws {
+        let session = try Session(script: [.text("Hi.")])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.viewModel.requestOverhead != nil)
+        session.viewModel.clearMessages()
+        #expect(session.viewModel.requestOverhead == nil && session.viewModel.backgroundCommands.isEmpty)
     }
 
     @Test func responsesRepliesThatReachTheLimitSaySo() async throws {
@@ -1933,6 +2029,7 @@ struct AgentTests {
         try context.save()
 
         let sessions = WindowSessions()
+        defer { sessions.close() }
         let busySession = sessions.session(for: busy, in: .code)
         busySession.viewModel.configure(item: busy, modelContext: context)
         busySession.viewModel.selectedModel = first.config.asLLMModel
@@ -1964,6 +2061,7 @@ struct AgentTests {
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let sessions = WindowSessions()
+        defer { sessions.close() }
         let blank = sessions.session(for: nil, in: .chat)
         let chat = Item(timestamp: Date(), title: "New chat 1")
         container.mainContext.insert(chat)
@@ -1971,6 +2069,222 @@ struct AgentTests {
 
         #expect(sessions.session(for: chat, in: .chat) === blank)
         #expect(sessions.session(for: nil, in: .chat) !== blank)
+    }
+
+    // MARK: The same chat in two windows
+
+    /// What's sent in one window shows in the other, and joins the agent that's already
+    /// working instead of starting a second one.
+    @Test func aChatInTwoWindowsHasOneAgent() async throws {
+        let first = try Session(script: [.hang, .hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+
+        let session = window.session(for: chat, in: .code)
+        session.viewModel.configure(item: chat, modelContext: context)
+        session.viewModel.selectedModel = first.config.asLLMModel
+        session.viewModel.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+
+        // As the other window does when the chat is opened in it.
+        let otherSession = other.session(for: chat, in: .code)
+        otherSession.viewModel.configure(item: chat, modelContext: context)
+        #expect(otherSession === session, "The other window made a copy of the chat")
+        #expect(otherSession.viewModel.isGenerating, "Opening it in another window hid or stopped the reply")
+        #expect(other.status(for: .code).activity(for: chat) == .working)
+
+        otherSession.viewModel.send("/plan")
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["/plan"])
+        #expect(ScriptedProvider.requests.count == 1, "A second agent started in the same chat")
+
+        session.viewModel.cancel()
+        #expect(!otherSession.viewModel.isGenerating)
+    }
+
+    /// Each window drops what it's done with, but never for the others.
+    @Test func droppingAnIdleChatLeavesItInTheOtherWindow() async throws {
+        let first = try Session(script: [])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        weak var session: AgentSession?
+
+        do {
+            let shared = window.session(for: chat, in: .code)
+            #expect(other.session(for: chat, in: .code) === shared)
+            session = shared
+        }
+
+        // Another chat is opened in the first window, long enough ago for idle ones to go.
+        _ = window.session(for: nil, in: .code)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session != nil, "One window dropped a chat the other still shows")
+        #expect(other.session(for: chat, in: .code) === session)
+        #expect(window.session(for: chat, in: .code) === session, "Coming back made a copy")
+
+        // Once neither shows it, it goes.
+        _ = window.session(for: nil, in: .code)
+        _ = other.session(for: nil, in: .code)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session == nil)
+    }
+
+    /// Closing one of two windows leaves the work going in the other, without asking. Closing
+    /// the last one asks, then stops it.
+    @Test func onlyClosingTheLastWindowStopsAChat() async throws {
+        let first = try Session(script: [.hang, .hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let alone = Item(timestamp: Date(), title: "Alone", parentProjectPath: chat.parentProjectPath)
+        context.insert(alone)
+        try context.save()
+
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        let shared = window.session(for: chat, in: .code).viewModel
+        _ = other.session(for: chat, in: .code)
+        let single = window.session(for: alone, in: .code).viewModel
+
+        for (viewModel, item) in [(shared, chat), (single, alone)] {
+            viewModel.configure(item: item, modelContext: context)
+            viewModel.selectedModel = first.config.asLLMModel
+            viewModel.send("Wait")
+        }
+
+        shared.send("/plan")
+        try await first.wait("both requests") { ScriptedProvider.requests.count == 2 }
+
+        #expect(window.runningWork == RunningWork(busyChats: 1), "It should only count the chat nobody else has")
+        #expect(other.runningWork == RunningWork())
+
+        // Both are still around, as they are when every window is closed at once.
+        window.close()
+        #expect(!single.isGenerating, "Closing the only window with a chat left its agent working")
+        #expect(shared.isGenerating, "Closing one window stopped the other's agent")
+        #expect(shared.queuedPrompts.count == 1)
+        #expect(other.status(for: .code).activity(for: chat) == .working)
+        #expect(other.runningWork == RunningWork(busyChats: 1, queuedMessages: 1))
+
+        other.close()
+        #expect(!shared.isGenerating, "Closing the last window left the agent working")
+    }
+
+    /// Work left going in the background of a window counts as that window's too.
+    @Test func aChatWorkingInTheBackgroundKeepsGoingWhenTheWindowShowingItCloses() async throws {
+        let first = try Session(script: [.hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        let session = window.session(for: chat, in: .code).viewModel
+        session.configure(item: chat, modelContext: context)
+        session.selectedModel = first.config.asLLMModel
+        session.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+
+        _ = window.session(for: nil, in: .code)
+        _ = other.session(for: chat, in: .code)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(other.runningWork == RunningWork())
+
+        other.close()
+        #expect(session.isGenerating)
+        #expect(window.status(for: .code).activity(for: chat) == .working)
+    }
+
+    @Test func deletingAChatEndsItInEveryWindow() async throws {
+        let first = try Session(script: [.hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        let session = window.session(for: chat, in: .code)
+        let viewModel = session.viewModel
+        viewModel.configure(item: chat, modelContext: context)
+        viewModel.selectedModel = first.config.asLLMModel
+        viewModel.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+        // Text that hasn't been sent would keep a session that was only idle.
+        session.draft.text = "Not sent"
+        #expect(other.session(for: chat, in: .code) === session)
+
+        window.end(chats: [chat.persistentModelID], modelContext: context)
+        #expect(!viewModel.isGenerating)
+        #expect(viewModel.messages.isEmpty)
+        #expect(other.status(for: .code).busyChats.isEmpty)
+        #expect(other.shownChatID(in: .code) == nil)
+        #expect(other.session(for: chat, in: .code) !== session, "The other window kept a deleted chat")
+    }
+
+    /// Two windows can each be starting a different chat, in the same project too.
+    @Test func blankPagesAreNotShared() throws {
+        let container = try ModelContainer(
+            for: Item.self, ChatMessageRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let project = Item(timestamp: Date(), title: "app", isProject: true, projectPath: "/a/app")
+        let second = Item(timestamp: Date(), title: "web", isProject: true, projectPath: "/a/web")
+        context.insert(project)
+        context.insert(second)
+        try context.save()
+
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        #expect(window.session(for: nil, in: .chat) !== other.session(for: nil, in: .chat))
+
+        let page = window.session(for: project, in: .code)
+        let otherPage = other.session(for: project, in: .code)
+        page.viewModel.configure(item: project, modelContext: context)
+        #expect(page !== otherPage)
+
+        // What's written moves between projects in its own window only.
+        page.draft.text = "Fix the login"
+        otherPage.draft.text = "Something else"
+        window.moveDraft(from: project, to: second)
+        #expect(window.session(for: second, in: .code).draft.text == "Fix the login")
+        #expect(other.session(for: second, in: .code).draft.isEmpty)
+        #expect(otherPage.draft.text == "Something else")
+
+        // Once its first message makes a chat, that chat is shared like any other. Also before
+        // the window that started it is drawn again.
+        let chat = Item(timestamp: Date(), title: "New chat 1", parentProjectPath: "/a/app")
+        context.insert(chat)
+        try context.save()
+        page.viewModel.configure(item: chat, modelContext: context)
+        #expect(other.session(for: chat, in: .code) === page)
+        #expect(window.session(for: chat, in: .code) === page)
+        #expect(window.session(for: project, in: .code) !== page)
+        #expect(other.session(for: project, in: .code) === otherPage)
+        #expect(otherPage.draft.text == "Something else")
+    }
+
+    @Test func aClosingWindowSaysSo() {
+        final class Original: NSObject, NSWindowDelegate {
+            var closed = false
+            func windowWillClose(_ notification: Notification) { closed = true }
+        }
+
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let original = Original()
+        var mayClose = false
+        var closed = false
+        let delegate = WindowCloseDelegate(
+            original: original, shouldClose: { mayClose }, willClose: { closed = true }
+        )
+        window.delegate = delegate
+
+        window.performClose(nil)
+        #expect(!closed && !original.closed)
+
+        mayClose = true
+        window.performClose(nil)
+        #expect(closed)
+        #expect(original.closed, "SwiftUI has to hear about it too")
     }
 
     @Test func onlyOneSessionUsesALocalModelAtATime() async throws {

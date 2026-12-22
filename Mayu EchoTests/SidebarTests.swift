@@ -444,7 +444,8 @@ struct SidebarTests {
         let busy = try chat("a")
         let other = try chat("b")
         let viewModel = ChatSessionViewModel(engine: LocalAIEngineRouter())
-        let status = AgentStatus(following: viewModel)
+        let status = AgentStatus()
+        status.follow(viewModel)
 
         viewModel.configure(item: busy, modelContext: container.mainContext)
         #expect(status.activity(for: busy) == nil)

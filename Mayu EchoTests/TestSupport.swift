@@ -92,3 +92,16 @@ func expectValid(_ messages: [LLMMessage], sourceLocation: SourceLocation = #_so
 
     #expect(expected.isEmpty, "Calls without results: \(expected)", sourceLocation: sourceLocation)
 }
+
+extension ProjectGitChangeLoader {
+    /// The project's changes, read afresh.
+    static func loadSnapshot(projectPath: String, bookmarkData: Data?) -> ProjectChangesSnapshot {
+        load(projectPath: projectPath, bookmarkData: bookmarkData, unless: nil)?.snapshot
+            ?? ProjectChangesSnapshot(projectPath: projectPath)
+    }
+
+    /// Every line of each file in the diff.
+    static func parseDiff(_ diff: String) -> [String: [ProjectDiffLine]] {
+        parseDiff(diff, maximumLinesPerFile: .max).mapValues(\.lines)
+    }
+}

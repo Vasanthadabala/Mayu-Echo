@@ -317,6 +317,12 @@ struct HighlightedCode: View {
     }()
 
     private static func attributed(_ code: String, language: String) -> AttributedString {
+        // Nothing to style, which includes code still being written. Keeping every version of
+        // that pushed the finished blocks out, and they were styled again on each update.
+        guard !language.isEmpty else {
+            return AttributedString(code)
+        }
+
         let key = "\(language)\u{1}\(code)" as NSString
 
         if let styled = cache.object(forKey: key) {

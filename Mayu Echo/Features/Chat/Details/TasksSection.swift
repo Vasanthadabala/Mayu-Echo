@@ -25,7 +25,6 @@ struct TasksSection: View {
 
     @State private var expandedIDs: Set<String> = []
     @State private var showsAll = false
-    @State private var isHeadingHovered = false
 
     /// Rows shown before "Show more".
     private static let shownCount = 4
@@ -39,12 +38,9 @@ struct TasksSection: View {
             Button(action: openPanel) {
                 Text("Background tasks")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isHeadingHovered ? Color.primary : Color.mayuSecondary)
                     .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-                    .contentShape(.rect)
             }
-            .buttonStyle(.plain)
-            .onHover { isHeadingHovered = $0 }
+            .buttonStyle(.mayuText)
             .help("Show running and finished tasks in a tab")
             .accessibilityHint("Opens the Background tasks panel")
             .accessibilityAddTraits(.isHeader)
@@ -59,9 +55,8 @@ struct TasksSection: View {
                         showsAll.toggle()
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.mayuText)
                 .font(.system(size: 13))
-                .foregroundStyle(Color.mayuSecondary)
                 .frame(height: 28)
             }
 
@@ -170,7 +165,6 @@ private struct FinishedGroup: View {
             } label: {
                 HStack(spacing: 6) {
                     Text("Finished")
-                        .foregroundStyle(Color.mayuSecondary)
 
                     Text("\(tasks.count)")
                         .foregroundStyle(Color.mayuTertiary)
@@ -190,9 +184,8 @@ private struct FinishedGroup: View {
                 }
                 .font(.system(size: 13))
                 .frame(height: 26)
-                .contentShape(.rect)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.mayuText)
             .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
             if isExpanded {
@@ -263,14 +256,11 @@ private struct GroupLabel: View {
 /// Stops the agent, along with the helpers and commands it started.
 private struct StopAllButton: View {
     let stop: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         Button("Stop all tasks", action: stop)
-            .buttonStyle(.plain)
+            .buttonStyle(.mayuText)
             .font(.system(size: 13))
-            .foregroundStyle(isHovered ? Color.primary : Color.mayuSecondary)
-            .onHover { isHovered = $0 }
             .help("Stop the agent, its helpers and its commands (⌘.)")
     }
 }

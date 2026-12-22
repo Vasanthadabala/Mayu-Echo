@@ -347,7 +347,9 @@ final class AppSettings: ObservableObject {
             return
         }
 
-        selectedModelID = availableModels.first { $0.provider == provider }?.id
+        // One that's ready to use, if there is one.
+        let offered = availableModels.filter { $0.provider == provider }
+        selectedModelID = (offered.first(where: \.isDownloaded) ?? offered.first)?.id
     }
 
     func allowCommand(_ command: String) {
@@ -369,15 +371,15 @@ final class AppSettings: ObservableObject {
     }
 
     func selectedModel(in models: [LLMModel]) -> LLMModel? {
-        if let selectedModelID,
-           let model = models.first(where: { $0.id == selectedModelID }) {
+        if let selectedModelID, let model = models.model(savedAs: selectedModelID) {
             return model
         }
 
         // Only fall back within the active provider. Never cross to another provider's
         // first model — doing so would flip `preferredProvider` and bounce an engine that
         // simply has no models available (e.g. API with no connection configured).
-        return models.first { $0.provider == preferredProvider }
+        let offered = models.filter { $0.provider == preferredProvider }
+        return offered.first(where: \.isDownloaded) ?? offered.first
     }
 
     private func saveGenerationOptions() {
