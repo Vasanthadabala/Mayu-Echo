@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// The services the API sheet connects to. Each one lists the models a key can use, so nobody
 /// has to look up a model's ID.
@@ -349,12 +350,25 @@ nonisolated enum ServerModelCache {
         }
     }
 
+    /// The lists as last read, with the data they came from. The model menus and the Models
+    /// screen ask for one connection's list at a time, and each time every connection's was
+    /// decoded: hundreds of models each.
+    private static let decoded = Mutex<(data: Data, entries: [String: Entry])?>(nil)
+
     private static func all() -> [String: Entry] {
-        guard let data = AppEnvironment.defaults.data(forKey: storageKey),
-              let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+        guard let data = AppEnvironment.defaults.data(forKey: storageKey) else {
             return [:]
         }
 
+        if let known = decoded.withLock({ $0?.data == data ? $0?.entries : nil }) {
+            return known
+        }
+
+        guard let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+            return [:]
+        }
+
+        decoded.withLock { $0 = (data, entries) }
         return entries
     }
 

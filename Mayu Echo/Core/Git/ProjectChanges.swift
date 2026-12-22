@@ -142,6 +142,14 @@ final class ProjectChangesViewModel: ObservableObject {
     private var bookmarkData: Data?
     private var refreshTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
+    /// What Git said when `snapshot` was made.
+    private var fingerprint: ProjectGitChangeLoader.Fingerprint?
+    private var lastLoadFailed = false
+    /// How long Git took last time.
+    private var loadingTime: TimeInterval = 0
+    /// The last change asked of Git. Each waits for the one before: Git allows one at a time, and
+    /// a second one started meanwhile failed.
+    private var lastAction: Task<Void, Never>?
 
     deinit {
         refreshTask?.cancel()
@@ -165,6 +173,9 @@ final class ProjectChangesViewModel: ObservableObject {
         pollingTask?.cancel()
         actionMessage = nil
         hasLoaded = projectPath == nil
+        fingerprint = nil
+        lastLoadFailed = false
+        loadingTime = 0
 
         guard let projectPath else {
             snapshot = .empty
@@ -188,25 +199,37 @@ final class ProjectChangesViewModel: ObservableObject {
         isLoading = true
 
         let current = snapshot
+        let fingerprint = fingerprint
+        let started = Date()
 
         refreshTask = Task { [weak self] in
             // Compared there too: with a big diff, comparing every few seconds on the main
             // thread made the app hitch.
-            let nextSnapshot = await BlockingWork.run(qos: .utility) { () -> ProjectChangesSnapshot? in
-                let next = ProjectGitChangeLoader.loadSnapshot(projectPath: projectPath, bookmarkData: bookmark)
-                return next == current ? nil : next
+            let (result, isDifferent) = await BlockingWork.run(qos: .utility) {
+                let result = ProjectGitChangeLoader.load(projectPath: projectPath, bookmarkData: bookmark, unless: fingerprint)
+                return (result, result.map { $0.snapshot != current } ?? false)
             }
 
             guard !Task.isCancelled, let self else {
                 return
             }
 
-            // Only publish real changes, so an idle panel doesn't redraw every few seconds.
-            if let nextSnapshot {
-                self.snapshot = nextSnapshot
-            }
-
+            self.loadingTime = Date().timeIntervalSince(started)
             self.isLoading = false
+
+            // Git can fail once, as when something else is changing the repository. That used to
+            // look like there were no changes at all. It's only said if it happens again.
+            let isPassingFailure = result?.failed == true && !self.lastLoadFailed && self.hasLoaded
+            self.lastLoadFailed = result?.failed == true
+
+            // Only publish real changes, so an idle panel doesn't redraw every few seconds.
+            if let result, !isPassingFailure {
+                self.fingerprint = result.fingerprint
+
+                if isDifferent {
+                    self.snapshot = result.snapshot
+                }
+            }
 
             if !self.hasLoaded {
                 self.hasLoaded = true
@@ -219,7 +242,9 @@ final class ProjectChangesViewModel: ObservableObject {
 
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
+                // Less often where it takes long, so it's never at it more than a tenth of the time.
+                let pause = min(max(3, (self?.loadingTime ?? 0) * 10), 60)
+                try? await Task.sleep(for: .seconds(pause))
 
                 guard !Task.isCancelled, let self else {
                     return
@@ -257,16 +282,18 @@ final class ProjectChangesViewModel: ObservableObject {
         }
 
         let bookmark = bookmarkData
+        // A renamed file's old path too. Otherwise its deletion stayed staged, and the row split
+        // in two.
+        let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
 
-        Task { [weak self] in
-            let hasCommits = await Task.detached(priority: .userInitiated) {
-                GitClient.hasCommits(projectPath, bookmarkData: bookmark)
-            }.value
-
-            // A renamed file's old path too. Otherwise its deletion stayed staged, and the
-            // row split in two.
-            let paths = [file.path] + (file.originalPath.map { [$0] } ?? [])
-            self?.runAction([Self.unstageCommand(paths, hasCommits: hasCommits)])
+        change {
+            let result = GitClient.run(
+                Self.unstageCommand(paths, hasCommits: GitClient.hasCommits(projectPath, bookmarkData: bookmark)),
+                in: projectPath,
+                bookmarkData: bookmark,
+                timeout: 900
+            )
+            return result.succeeded ? nil : result.failureMessage
         }
     }
 
@@ -390,11 +417,18 @@ final class ProjectChangesViewModel: ObservableObject {
         }
 
         let bookmark = bookmarkData
+        change { discard(projectPath, bookmark) }
+    }
 
-        Task { [weak self] in
-            let failure = await BlockingWork.run {
-                discard(projectPath, bookmark)
-            }
+    /// Changes the repository off the main thread, once any earlier change is done, then shows
+    /// what went wrong, if anything.
+    private func change(_ action: @escaping @Sendable () -> String?) {
+        let projectPath = projectPath
+        let previous = lastAction
+
+        lastAction = Task { [weak self] in
+            await previous?.value
+            let failure = await BlockingWork.run { action() }
 
             guard let self, self.projectPath == projectPath else {
                 return
@@ -417,7 +451,7 @@ final class ProjectChangesViewModel: ObservableObject {
             return false
         }
 
-        let stagesEverything = snapshot.stagedCount == 0
+        let showedNothingStaged = snapshot.stagedCount == 0
         let bookmark = bookmarkData
         let identity = author.map { author in
             // For every project: the app's own settings, which its terminal and the agent use too.
@@ -426,9 +460,6 @@ final class ProjectChangesViewModel: ObservableObject {
                 ["config", "--global", "user.email", author.email.trimmingCharacters(in: .whitespaces)]
             ]
         } ?? []
-        let commands = identity
-            + (stagesEverything ? [["add", "-A", "--", "."]] : [])
-            + [["-c", "user.useConfigOnly=true", "commit", "-m", trimmed]]
 
         isCommitting = true
 
@@ -444,7 +475,27 @@ final class ProjectChangesViewModel: ObservableObject {
             }
         }
 
-        let failure = await Self.run(commands, in: projectPath, bookmarkData: bookmark)
+        let previous = lastAction
+        let work = Task {
+            // A file staged just before has to be in it.
+            await previous?.value
+
+            // Asked of Git, not taken from the list, which can be a moment old: with a file staged
+            // just before, everything else was staged and committed along with it.
+            let stagesEverything = await BlockingWork.run {
+                showedNothingStaged && !GitClient.hasStagedChanges(projectPath, bookmarkData: bookmark)
+            }
+
+            return await Self.run(
+                identity
+                    + (stagesEverything ? [["add", "-A", "--", "."]] : [])
+                    + [["-c", "user.useConfigOnly=true", "commit", "-m", trimmed]],
+                in: projectPath,
+                bookmarkData: bookmark
+            )
+        }
+        lastAction = Task { _ = await work.value }
+        let failure = await work.value
         isCommitting = false
 
         // The user may have switched projects while a slow commit hook was running.
@@ -488,16 +539,8 @@ final class ProjectChangesViewModel: ObservableObject {
             return
         }
 
-        Task { [weak self] in
-            let failure = await Self.run(commands, in: projectPath, bookmarkData: self?.bookmarkData)
-
-            guard let self, self.projectPath == projectPath else {
-                return
-            }
-
-            self.actionMessage = failure
-            self.refresh()
-        }
+        let bookmark = bookmarkData
+        change { Self.runInOrder(commands, in: projectPath, bookmarkData: bookmark) }
     }
 
     /// Runs commands in order and stops at the first failure, returning its message.
@@ -507,19 +550,27 @@ final class ProjectChangesViewModel: ObservableObject {
         bookmarkData: Data?
     ) async -> String? {
         // On a thread of its own: it can wait on hooks for minutes.
-        await BlockingWork.run { () -> String? in
-            for command in commands {
-                // The user asked for these, and a commit's hooks (tests, linters) can take a
-                // while, so allow much longer than the usual git time limit.
-                let result = GitClient.run(command, in: projectPath, bookmarkData: bookmarkData, timeout: 900)
-
-                if !result.succeeded {
-                    return result.failureMessage
-                }
-            }
-
-            return nil
+        await BlockingWork.run {
+            runInOrder(commands, in: projectPath, bookmarkData: bookmarkData)
         }
+    }
+
+    nonisolated private static func runInOrder(
+        _ commands: [[String]],
+        in projectPath: String,
+        bookmarkData: Data?
+    ) -> String? {
+        for command in commands {
+            // The user asked for these, and a commit's hooks (tests, linters) can take a while, so
+            // allow much longer than the usual git time limit.
+            let result = GitClient.run(command, in: projectPath, bookmarkData: bookmarkData, timeout: 900)
+
+            if !result.succeeded {
+                return result.failureMessage
+            }
+        }
+
+        return nil
     }
 }
 
@@ -707,56 +758,99 @@ nonisolated enum ProjectGitChangeLoader {
     /// poll is too slow when a whole new folder (like an unignored build folder) appears.
     private static let maximumUntrackedPreviews = 50
 
-    static func loadSnapshot(projectPath: String, bookmarkData: Data?) -> ProjectChangesSnapshot {
+    /// What Git said, in brief, to tell whether it's saying the same again. Going through a big
+    /// diff line by line every few seconds only to find that nothing changed kept a core busy.
+    struct Fingerprint: Equatable, Sendable {
+        fileprivate let status: String
+        fileprivate let diffHash: Int
+        /// New files aren't in the diff, so their dates and sizes stand in for what's in them.
+        fileprivate let untracked: [String]
+    }
+
+    struct Loaded: Sendable {
+        let snapshot: ProjectChangesSnapshot
+        var fingerprint: Fingerprint?
+        /// Git couldn't say, so `snapshot` only holds the reason.
+        var failed = false
+    }
+
+    /// Reads the changes, or returns nil if they're the ones `fingerprint` is of.
+    static func load(projectPath: String, bookmarkData: Data?, unless fingerprint: Fingerprint?) -> Loaded? {
         // Resolving the bookmark is slow, and this runs every few seconds, so open the folder
         // once for the whole snapshot. Everything inside passes no bookmark.
         ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
-            loadSnapshotInScope(projectPath: projectPath)
+            loadInScope(projectPath: projectPath, unless: fingerprint)
         }
     }
 
     /// Caller must already hold the project's security scope.
-    private static func loadSnapshotInScope(projectPath: String) -> ProjectChangesSnapshot {
+    private static func loadInScope(projectPath: String, unless fingerprint: Fingerprint?) -> Loaded? {
         guard ProjectFileAccess.kind(atPath: projectPath, bookmarkData: nil) == .directory else {
-            return ProjectChangesSnapshot(
+            return Loaded(snapshot: ProjectChangesSnapshot(
                 projectPath: projectPath,
                 errorMessage: "Project folder not found",
                 errorDetail: "It may have been moved, renamed or deleted. If it’s back, choose it with Open project."
-            )
+            ))
         }
 
         guard DeveloperToolPaths.gitExecutable != nil else {
-            return ProjectChangesSnapshot(
+            return Loaded(snapshot: ProjectChangesSnapshot(
                 projectPath: projectPath,
                 errorMessage: "Git isn’t installed",
                 errorDetail: "Install Xcode or its Command Line Tools to see changes here."
-            )
+            ))
         }
 
-        func git(_ arguments: [String]) -> String {
-            GitClient.output(arguments, in: projectPath, bookmarkData: nil) ?? ""
-        }
+        // Each of these starts a process, every few seconds, so one answers as much as it can.
+        let place = GitClient.output(["rev-parse", "--is-inside-work-tree", "--show-prefix"], in: projectPath, bookmarkData: nil)?
+            .split(separator: "\n", omittingEmptySubsequences: false)
 
-        guard GitClient.isRepository(projectPath, bookmarkData: nil) else {
-            return ProjectChangesSnapshot(
+        guard let place, place.first == "true" else {
+            return Loaded(snapshot: ProjectChangesSnapshot(
                 projectPath: projectPath,
                 errorMessage: "No Git repository found"
+            ))
+        }
+
+        let status = GitClient.run(
+            ["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all", "--", "."],
+            in: projectPath,
+            bookmarkData: nil
+        )
+
+        guard status.succeeded else {
+            return Loaded(
+                snapshot: ProjectChangesSnapshot(
+                    projectPath: projectPath,
+                    errorMessage: "Git couldn’t list the changes",
+                    errorDetail: status.failureMessage
+                ),
+                failed: true
             )
         }
 
         // Status paths start at the repository's root, but the project may be a folder inside
         // it. Remove that prefix so every path here is relative to the project.
-        let prefix = git(["rev-parse", "--show-prefix"]).trimmingCharacters(in: .newlines)
-        let entries = parseStatus(
-            git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."]),
-            removingPrefix: prefix
+        let prefix = place.count > 1 ? String(place[1]) : ""
+        let (head, changes) = splitBranch(from: status.output)
+        let entries = parseStatus(changes, removingPrefix: prefix)
+        let diff = entries.isEmpty
+            ? ""
+            : GitClient.workingTreeDiff(projectPath, bookmarkData: nil, hasCommits: head.hasCommits) ?? ""
+        let next = Fingerprint(
+            status: status.output,
+            diffHash: diff.hashValue,
+            untracked: entries.lazy
+                .filter { $0.status == "??" }
+                .prefix(maximumUntrackedPreviews)
+                .map { signature(ofFileAt: (projectPath as NSString).appendingPathComponent($0.path)) }
         )
-        let diffs = entries.isEmpty
-            ? [:]
-            : parseDiff(
-                GitClient.workingTreeDiff(projectPath, bookmarkData: nil) ?? "",
-                maximumLinesPerFile: maximumLinesPerFile
-            )
+
+        guard next != fingerprint else {
+            return nil
+        }
+
+        let diffs = parseDiff(diff, maximumLinesPerFile: maximumLinesPerFile)
         var untrackedCount = 0
         var listedPaths: Set<String> = []
 
@@ -787,13 +881,45 @@ nonisolated enum ProjectGitChangeLoader {
             )
         }
 
-        let branch = git(["branch", "--show-current"]).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return ProjectChangesSnapshot(
-            projectPath: projectPath,
-            files: files,
-            branch: branch.isEmpty ? nil : branch
+        return Loaded(
+            snapshot: ProjectChangesSnapshot(projectPath: projectPath, files: files, branch: head.branch),
+            fingerprint: next
         )
+    }
+
+    private static func signature(ofFileAt path: String) -> String {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        return "\(attributes?[.size] as? Int ?? -1) \(modified)"
+    }
+
+    /// Takes the first entry off `git status --branch -z`: "## main...origin/main [ahead 1]",
+    /// "## No commits yet on main", or "## HEAD (no branch)".
+    static func splitBranch(from output: String) -> (head: (branch: String?, hasCommits: Bool), changes: String) {
+        guard output.hasPrefix("## ") else {
+            return ((nil, true), output)
+        }
+
+        let end = output.firstIndex(of: "\0") ?? output.endIndex
+        var name = String(output[..<end].dropFirst(3))
+        let changes = end < output.endIndex ? String(output[output.index(after: end)...]) : ""
+        let beforeFirstCommit = "No commits yet on "
+        let hasCommits = !name.hasPrefix(beforeFirstCommit)
+
+        if !hasCommits {
+            name.removeFirst(beforeFirstCommit.count)
+        }
+
+        if name == "HEAD (no branch)" {
+            return ((nil, hasCommits), changes)
+        }
+
+        // A branch's name can't have two dots in a row, or a space.
+        if let upstream = name.range(of: "...") {
+            name = String(name[..<upstream.lowerBound])
+        }
+
+        return ((name, hasCommits), changes)
     }
 
     /// Whether status letters, as in `StatusEntry.status`, mean a merge conflict. Most have a
@@ -852,13 +978,9 @@ nonisolated enum ProjectGitChangeLoader {
         return entries
     }
 
-    /// Splits one combined diff into lines for each file, keyed by path.
-    static func parseDiff(_ diff: String) -> [String: [ProjectDiffLine]] {
-        parseDiff(diff, maximumLinesPerFile: .max).mapValues(\.lines)
-    }
-
-    /// Like `parseDiff(_:)`, but stops keeping a file's lines past `maximumLinesPerFile`, adding
-    /// a note in their place. They're still counted, so the totals stay right.
+    /// Splits one combined diff into lines for each file, keyed by path. Stops keeping a file's
+    /// lines past `maximumLinesPerFile`, adding a note in their place. They're still counted, so
+    /// the totals stay right.
     static func parseDiff(_ diff: String, maximumLinesPerFile: Int) -> [String: FileDiff] {
         var files: [String: FileDiff] = [:]
         var file = FileDiff()

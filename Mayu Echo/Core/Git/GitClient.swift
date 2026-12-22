@@ -181,15 +181,22 @@ nonisolated enum GitClient {
         }
     }
 
+    /// Whether anything in the project's folder is staged. `--quiet` answers with its exit code.
+    static func hasStagedChanges(_ projectPath: String, bookmarkData: Data?) -> Bool {
+        run(["diff", "--cached", "--quiet", "--", "."], in: projectPath, bookmarkData: bookmarkData).exitCode == 1
+    }
+
     static func hasCommits(_ projectPath: String, bookmarkData: Data?) -> Bool {
         run(["rev-parse", "--verify", "--quiet", "HEAD"], in: projectPath, bookmarkData: bookmarkData).succeeded
     }
 
     /// Every uncommitted change to tracked files, staged or not. Returns nil outside a
     /// repository, and an empty string when there's nothing to show.
-    static func workingTreeDiff(_ projectPath: String, bookmarkData: Data?) -> String? {
+    ///
+    /// - Parameter hasCommits: If the caller knows, which saves asking.
+    static func workingTreeDiff(_ projectPath: String, bookmarkData: Data?, hasCommits: Bool? = nil) -> String? {
         // A new repository has no HEAD to compare with, so show what's staged instead.
-        let target = hasCommits(projectPath, bookmarkData: bookmarkData) ? "HEAD" : "--cached"
+        let target = hasCommits ?? self.hasCommits(projectPath, bookmarkData: bookmarkData) ? "HEAD" : "--cached"
 
         return output(
             ["diff", target, "--no-ext-diff", "--relative", "--", "."],

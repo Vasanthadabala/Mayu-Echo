@@ -10,17 +10,6 @@ nonisolated enum NetworkRetry {
     // longer each time, for as long as `patience`. Then the work stops where it is, with
     // everything it did kept, and Continue carries on from there.
 
-    /// Failures that mean there's no internet at all, even if the Mac thinks it's connected,
-    /// like a name that can't be looked up.
-    static func isOffline(_ error: Error) -> Bool {
-        guard let code = (error as? URLError)?.code else {
-            return false
-        }
-
-        return [.notConnectedToInternet, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .dataNotAllowed]
-            .contains(code)
-    }
-
     /// The server itself can't be reached: it isn't running, the address is wrong, or its
     /// certificate is. With the Mac online, trying for ever doesn't help.
     static func isUnreachableServer(_ error: Error) -> Bool {

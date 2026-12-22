@@ -72,6 +72,10 @@ nonisolated enum WebAccess {
     }
 
     /// The text to send back to the model.
+    ///
+    /// Off the main actor, whoever calls it: reading a big page and turning it into text takes
+    /// long enough to freeze the app.
+    @concurrent
     static func run(_ call: ToolCallRequest, characterLimit: Int, search method: SearchMethod?) async -> String {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.argumentsJSON.utf8))) as? [String: Any] ?? [:]
 
@@ -570,7 +574,12 @@ actor SearchModelLists {
         }
 
         let models = ids.map(GoogleAI.nativeModelName)
-        found[config.id] = (models, Date())
+
+        // Stopped, or offline: that says nothing about what the connection offers.
+        if !models.isEmpty || (!Task.isCancelled && NetworkWatcher.shared.isOnline) {
+            found[config.id] = (models, Date())
+        }
+
         return models
     }
 

@@ -6,11 +6,11 @@ import Testing
 /// The prompts and clean-up for suggestions and ⌘K edits.
 struct CodeAssistTests {
     private func request(_ prefix: String, _ suffix: String = "") -> CodeAssist.CompletionRequest {
-        CodeAssist.completionRequest(text: prefix + suffix, location: (prefix as NSString).length, path: "Sources/App.swift")
+        CodeAssist.completionRequest(text: (prefix + suffix) as NSString, location: (prefix as NSString).length, path: "Sources/App.swift")
     }
 
     @Test func splitsTheFileAtTheCursor() {
-        let request = CodeAssist.completionRequest(text: "let a = 1\nlet b = 2\n", location: 13, path: "a.swift")
+        let request = CodeAssist.completionRequest(text: "let a = 1\nlet b = 2\n" as NSString, location: 13, path: "a.swift")
 
         #expect(request.prefix == "let a = 1\nlet")
         #expect(request.suffix == " b = 2\n")
@@ -19,7 +19,7 @@ struct CodeAssistTests {
 
     @Test func cutsLongFilesAtWholeLines() {
         let long = (0..<2_000).map { "line \($0)" }.joined(separator: "\n")
-        let request = CodeAssist.completionRequest(text: long, location: (long as NSString).length / 2, path: "a.txt")
+        let request = CodeAssist.completionRequest(text: long as NSString, location: (long as NSString).length / 2, path: "a.txt")
 
         #expect(request.prefix.count <= CodeAssist.prefixLimit)
         #expect(request.prefix.hasPrefix("line "))

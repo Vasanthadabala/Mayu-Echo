@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// One part of an edit with its lines ready to show. Working them out again on every redraw
+/// added up in a long diff.
+nonisolated struct DiffPart: Identifiable, Sendable {
+    let hunk: LineDiff.Hunk
+    let lines: [ProjectDiffLine]
+
+    var id: LineDiff.Hunk.ID {
+        hunk.id
+    }
+
+    init(_ hunk: LineDiff.Hunk) {
+        self.hunk = hunk
+        lines = hunk.diffLines
+    }
+}
+
 /// The lines of a diff. The caller chooses the container: use a lazy stack for long diffs.
 struct DiffRows: View {
     let lines: [ProjectDiffLine]

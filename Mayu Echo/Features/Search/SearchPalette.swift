@@ -178,9 +178,15 @@ struct SearchPaletteOverlay: View {
 
         // Off the main thread: a common word can match most messages in a long history.
         let container = modelContext.container
-        let snippets = await Task.detached(priority: .userInitiated) {
+        let scan = Task.detached(priority: .userInitiated) {
             Self.messageSnippets(matching: text, in: container)
-        }.value
+        }
+        // Typing on ends it, so the searches for each stage of a word don't pile up.
+        let snippets = await withTaskCancellationHandler {
+            await scan.value
+        } onCancel: {
+            scan.cancel()
+        }
 
         guard !Task.isCancelled else {
             return
@@ -222,12 +228,16 @@ struct SearchPaletteOverlay: View {
         )
         descriptor.propertiesToFetch = [\.content, \.roleRawValue, \.createdAt]
 
-        guard let records = try? context.fetch(descriptor) else {
+        guard !Task.isCancelled, let records = try? context.fetch(descriptor) else {
             return [:]
         }
 
         var snippets: [PersistentIdentifier: String] = [:]
         for record in records {
+            if Task.isCancelled {
+                return [:]
+            }
+
             // Only what the chat shows, as Find looks for. A model's thinking isn't.
             guard let chatID = record.chat?.persistentModelID, snippets[chatID] == nil,
                   let role = LLMMessage.Role(rawValue: record.roleRawValue),

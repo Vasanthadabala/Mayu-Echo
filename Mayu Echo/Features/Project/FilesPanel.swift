@@ -12,11 +12,16 @@ struct FilesPanel: View {
     var codeAssistant: CodeAssistant?
     /// Holds the open file and folders, so they're still there after the panel was hidden.
     @ObservedObject var state: ProjectPanelState
-    @ObservedObject var editor: CodeEditorController
+    /// Not observed: only the editor's own view shows what it's doing, and this one was redrawn
+    /// each time the cursor moved.
+    let editor: CodeEditorController
     @ObservedObject private var drafts = EditorDrafts.shared
     @Environment(\.isEnabled) private var isEnabled
     @State private var filter = ""
     @State private var allFiles: [MentionCandidate] = []
+    /// The project `allFiles` is for. Nil until something is looked for: listing every file in a
+    /// project takes a while, and most of the time nothing is.
+    @State private var listedProjectPath: String?
     /// Goes up when `allFiles` changes. Its count wouldn't notice a renamed file.
     @State private var filesVersion = 0
     /// The contents of the root and each open folder, listed off the main thread. The tree is
@@ -26,8 +31,8 @@ struct FilesPanel: View {
     @State private var listingTask: Task<Void, Never>?
 
     /// The files matching what's typed in "Find a file"; nil when nothing is typed. Worked out
-    /// when the text or the files change, not in `body`: the editor redraws this panel on every
-    /// keystroke, and ranking thousands of files each time made typing lag.
+    /// when the text or the files change, not in `body`, which would rank thousands of files
+    /// again each time the panel is redrawn.
     @State private var matches: [MentionCandidate]?
 
     private var selectedPath: String? {
@@ -84,6 +89,10 @@ struct FilesPanel: View {
         }
         // A file from another project can't stay open.
         .onChange(of: projectPath) {
+            allFiles = []
+            listedProjectPath = nil
+            matches = nil
+
             if let selectedPath, !selectedPath.hasPrefix(projectPath + "/") {
                 editor.close()
                 state.selectedPath = nil
@@ -91,23 +100,33 @@ struct FilesPanel: View {
         }
         .task(id: projectPath) {
             reloadTree()
-            await reloadFilesToFind()
+
+            if !query.isEmpty {
+                await reloadFilesToFind()
+            }
         }
         .task(id: changedPaths) {
-            // Not when it first appears: the task above has just done it.
-            guard !allFiles.isEmpty else {
+            // Not when it first appears: the task above has just done it. Nor while it's hidden:
+            // it looks again when it's shown.
+            guard isEnabled, childrenByPath[projectPath] != nil else {
                 return
             }
 
             reloadTree()
-            await reloadFilesToFind()
+
+            if !query.isEmpty {
+                await reloadFilesToFind()
+            }
         }
         // The inspector hides this panel by disabling it rather than removing it, so this is
         // when it's shown again. Files made meanwhile (often by the agent) should be there.
         .onChange(of: isEnabled) {
             if isEnabled {
                 reloadTree()
-                Task { await reloadFilesToFind() }
+
+                if !query.isEmpty {
+                    Task { await reloadFilesToFind() }
+                }
             }
         }
         // While it's showing, look again every few seconds. Without Git there are no changed
@@ -135,7 +154,8 @@ struct FilesPanel: View {
         .task(id: FindKey(query: query, files: filesVersion)) {
             let query = query
 
-            guard !query.isEmpty else {
+            // The tree stays until there are files to look through.
+            guard !query.isEmpty, listedProjectPath == projectPath else {
                 matches = nil
                 return
             }
@@ -165,6 +185,12 @@ struct FilesPanel: View {
                 .textFieldStyle(.plain)
                 .font(.mayuLabel)
 
+            if !query.isEmpty, listedProjectPath != projectPath {
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityLabel("Listing files")
+            }
+
             if !filter.isEmpty {
                 IconButton("Clear", systemImage: "xmark", size: 20) { filter = "" }
             }
@@ -185,8 +211,9 @@ struct FilesPanel: View {
             MentionCandidate.all(projectPath: path, bookmarkData: bookmark, limit: Self.findLimit)
         }.value
 
-        if !Task.isCancelled, path == projectPath, files != allFiles {
+        if !Task.isCancelled, path == projectPath, files != allFiles || listedProjectPath != path {
             allFiles = files
+            listedProjectPath = path
             filesVersion += 1
         }
     }

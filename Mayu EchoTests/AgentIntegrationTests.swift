@@ -1117,7 +1117,8 @@ struct AgentTests {
     @Test func returnWhileTheReplyIsThinkingStartsItAgain() async throws {
         let session = try Session(mode: .ask, script: [.hang, .text("An ant and a lion walk into a bar.")])
         session.viewModel.send("Tell me a joke in 10 lines")
-        try await session.wait("the reply to start") { session.viewModel.isReplyStillThinking }
+        // Once the request has arrived too. Before that, the second would get the first's reply.
+        try await session.wait("the reply to start") { session.viewModel.isReplyStillThinking && ScriptedProvider.requests.count == 1 }
 
         session.viewModel.send("It should be about an ant and a lion")
         try await session.wait("the reply") { session.lastReply == "An ant and a lion walk into a bar." && !session.viewModel.isGenerating }

@@ -78,6 +78,9 @@ nonisolated enum ProviderReply: Codable, Hashable, Sendable {
 /// Collects the extra fields from a streamed OpenAI-format reply.
 nonisolated struct OpenAIReplyFields {
     private var details: [[String: Any]] = []
+    /// The text of the last detail, while more of it may come. Kept on its own so it grows in
+    /// place: put back in the dictionary for each piece, all of it was copied every time.
+    private var openText: (key: String, text: String)?
     private var reasoningContent = ""
     private var extraContent: [Int: Any] = [:]
 
@@ -98,33 +101,46 @@ nonisolated struct OpenAIReplyFields {
     /// Text arrives in pieces, with any signature in the last one. The pieces have to be
     /// rejoined, or the signature would only cover the end of the text.
     private mutating func append(_ detail: [String: Any]) {
-        guard let type = detail["type"] as? String,
-              let key = ["reasoning.text": "text", "reasoning.summary": "summary"][type],
-              var last = details.last,
-              last["type"] as? String == type,
+        let key = (detail["type"] as? String).flatMap {
+            ["reasoning.text": "text", "reasoning.summary": "summary"][$0]
+        }
+
+        guard let key, let open = openText, open.key == key, let last = details.last,
+              last["type"] as? String == detail["type"] as? String,
               last["index"] as? Int == detail["index"] as? Int,
               // A signature marks the end of a block of thinking.
               last["signature"] as? String == nil else {
+            closeText()
             details.append(detail)
+            openText = key.map { (key: $0, text: detail[$0] as? String ?? "") }
             return
         }
 
-        let text = (last[key] as? String ?? "") + (detail[key] as? String ?? "")
+        openText?.text += detail[key] as? String ?? ""
 
-        for (name, value) in detail where !(value is NSNull) {
-            last[name] = value
+        for (name, value) in detail where name != key && !(value is NSNull) {
+            details[details.count - 1][name] = value
+        }
+    }
+
+    /// Puts the text that was being added to in its detail.
+    private mutating func closeText() {
+        // Not for a detail that never had any, like one with only a signature.
+        if let openText, !openText.text.isEmpty, !details.isEmpty {
+            details[details.count - 1][openText.key] = openText.text
         }
 
-        last[key] = text
-        details[details.count - 1] = last
+        openText = nil
     }
 
     /// Nil if there's nothing to send back.
     func reply(callIDs: [Int: String]) -> ProviderReply? {
         var message: [String: Any] = [:]
+        var finished = self
+        finished.closeText()
 
         if !details.isEmpty {
-            message["reasoning_details"] = details
+            message["reasoning_details"] = finished.details
         } else if !reasoningContent.isEmpty {
             message["reasoning_content"] = reasoningContent
         }

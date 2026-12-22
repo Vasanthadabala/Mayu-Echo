@@ -62,9 +62,15 @@ actor MCPRegistry {
     /// Enough for any one turn. More would crowd out the conversation.
     static let maximumTools = 60
     private static let toolsTimeout: TimeInterval = 15
+    /// How long to wait for a server that wasn't ready last time. Every message used to wait the
+    /// whole time again for one that's slow or broken.
+    private static let toolsTimeoutAfterFailure: TimeInterval = 1.5
+    /// Servers that were left out of the last turn.
+    private var wasLeftOut: Set<String> = []
 
     /// The tools of every server that's on, connecting to any that aren't yet. A server that
-    /// doesn't answer in time is left out of this turn, and tried again next time.
+    /// doesn't answer in time is left out of this turn. One that's still starting carries on,
+    /// and one that failed is tried again next time.
     func tools() async -> [ExternalToolSpec] {
         let servers = MCPServerStore.all().filter(\.isEnabled)
         syncConnections(with: servers)
@@ -75,12 +81,11 @@ actor MCPRegistry {
                     continue
                 }
 
+                let limit = wasLeftOut.contains(server.id) ? Self.toolsTimeoutAfterFailure : Self.toolsTimeout
+
                 group.addTask {
                     do {
-                        try await Self.withTimeout(Self.toolsTimeout, "connecting") {
-                            try await connection.start()
-                        }
-
+                        try await connection.start(waitingAtMost: limit)
                         return (server, .success(await connection.tools))
                     } catch {
                         return (server, .failure(error))
@@ -103,6 +108,8 @@ actor MCPRegistry {
         for (server, result) in results.sorted(by: { $0.0.name.localizedCaseInsensitiveCompare($1.0.name) == .orderedAscending }) {
             switch result {
             case .success(let tools):
+                wasLeftOut.remove(server.id)
+
                 for tool in tools where specs.count < Self.maximumTools {
                     let name = Self.uniqueName(server.toolPrefix + Self.slug(tool.name), in: &usedNames)
                     specs.append(ExternalToolSpec(
@@ -115,10 +122,20 @@ actor MCPRegistry {
                         toolName: tool.name
                     ))
                 }
-            case .failure:
-                // Start afresh next time.
-                await connections[server.id]?.stop()
-                connections[server.id] = nil
+            case .failure(let error):
+                // The user pressing Stop says nothing about the server.
+                if !(error is CancellationError) {
+                    wasLeftOut.insert(server.id)
+                }
+
+                // Start afresh next time, unless it's still on its way.
+                if let connection = connections[server.id], await !connection.isStarting {
+                    await connection.stop()
+
+                    if connections[server.id] === connection {
+                        connections[server.id] = nil
+                    }
+                }
             }
         }
 
@@ -160,10 +177,8 @@ actor MCPRegistry {
         connections[server.id] = connection
 
         do {
-            try await Self.withTimeout(Self.toolsTimeout, "connecting") {
-                try await connection.start()
-            }
-
+            try await connection.start(waitingAtMost: Self.toolsTimeout)
+            wasLeftOut.remove(server.id)
             return .ready(toolCount: await connection.tools.count)
         } catch {
             await connection.stop()
@@ -190,6 +205,8 @@ actor MCPRegistry {
 
             if wanted[id] != current || secrets != connection.secrets {
                 connections[id] = nil
+                // With other settings it deserves another chance.
+                wasLeftOut.remove(id)
                 Task { await connection.stop() }
             }
         }
@@ -222,30 +239,5 @@ actor MCPRegistry {
 
         used.insert(candidate)
         return candidate
-    }
-
-    nonisolated static func withTimeout<T: Sendable>(
-        _ seconds: TimeInterval,
-        _ what: String,
-        _ operation: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
-            }
-
-            group.addTask {
-                try await Task.sleep(for: .seconds(seconds))
-                throw MCPError.timedOut(what)
-            }
-
-            defer { group.cancelAll() }
-
-            guard let result = try await group.next() else {
-                throw MCPError.timedOut(what)
-            }
-
-            return result
-        }
     }
 }

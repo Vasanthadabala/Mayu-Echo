@@ -6,8 +6,6 @@ nonisolated enum ReasoningText {
     struct Parts: Equatable, Sendable {
         var reasoning: String?
         var answer: String
-        /// The thinking block hasn't been closed yet, so the model is still thinking.
-        var isThinking = false
     }
 
     /// The tags a thinking block opens and closes with.
@@ -22,8 +20,9 @@ nonisolated enum ReasoningText {
             if trimmed.hasPrefix(open) {
                 let body = trimmed.dropFirst(open.count)
 
+                // Without its end, the model is still thinking.
                 guard let closeRange = body.range(of: close) else {
-                    return Parts(reasoning: clean(body), answer: "", isThinking: true)
+                    return Parts(reasoning: clean(body), answer: "")
                 }
 
                 return Parts(

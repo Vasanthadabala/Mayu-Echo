@@ -8,9 +8,12 @@ import UniformTypeIdentifiers
 final class ComposerDraft: ObservableObject {
     @Published var text = ""
     @Published var attachments: [MessageAttachment] = []
+    /// Files still being read, or images still being made smaller. Sending waits for them, or
+    /// they would be left behind and go with the next message.
+    @Published var loadingAttachments = 0
 
     var isEmpty: Bool {
-        text.isEmpty && attachments.isEmpty
+        text.isEmpty && attachments.isEmpty && loadingAttachments == 0
     }
 }
 
@@ -18,6 +21,7 @@ final class ComposerDraft: ObservableObject {
 struct MessageComposer: View {
     @Binding var message: String
     @Binding var attachments: [MessageAttachment]
+    @Binding var loadingAttachments: Int
     @Binding var selectedModel: LLMModel
     let availableModels: [LLMModel]
     /// The models at the top of the model menu.
@@ -44,6 +48,7 @@ struct MessageComposer: View {
     /// Where ↑ and ↓ are in `sentMessages`, while the message box shows one of them.
     @State private var recalledIndex: Int?
     @State private var inputHeight = ChatInputTextView.minimumHeight
+    @State private var isComposing = false
     @State private var mentionCandidates: [MentionCandidate] = []
     @State private var mentionRanking = MentionRankingCache()
     @State private var mentionLoadTask: Task<Void, Never>?
@@ -57,14 +62,21 @@ struct MessageComposer: View {
 
     private static let maximumAttachments = 8
 
+    /// Whether there's anything to send. Stops at the first letter: this is asked several times
+    /// on each redraw, and the message can be a long paste.
+    private var hasContent: Bool {
+        !attachments.isEmpty || loadingAttachments > 0
+            || message.unicodeScalars.contains { !$0.properties.isWhitespace }
+    }
+
     private var canSend: Bool {
-        !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        hasContent && loadingAttachments == 0
     }
 
     /// While the agent works, an empty composer shows Stop. Once there's a message, it shows
     /// Send, which queues it.
     private var showsStop: Bool {
-        isGenerating && !canSend
+        isGenerating && !hasContent
     }
 
     var body: some View {
@@ -99,7 +111,7 @@ struct MessageComposer: View {
         let shape = RoundedRectangle(cornerRadius: MayuMetrics.panelRadius, style: .continuous)
 
         return VStack(alignment: .leading, spacing: 0) {
-            if !attachments.isEmpty {
+            if !attachments.isEmpty || loadingAttachments > 0 {
                 attachmentArea
             }
 
@@ -143,8 +155,20 @@ struct MessageComposer: View {
 
     private var attachmentArea: some View {
         VStack(alignment: .leading, spacing: 8) {
-            AttachmentStrip(attachments: attachments) { attachment in
-                attachments.removeAll { $0.id == attachment.id }
+            if !attachments.isEmpty {
+                AttachmentStrip(attachments: attachments) { attachment in
+                    attachments.removeAll { $0.id == attachment.id }
+                }
+            }
+
+            if loadingAttachments > 0 {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Attaching…")
+                        .font(.mayuCaption)
+                        .foregroundStyle(Color.mayuSecondary)
+                }
             }
 
             if selectedModel.provider != .api, attachments.contains(where: { $0.kind == .image }) {
@@ -164,6 +188,7 @@ struct MessageComposer: View {
             ChatInputTextView(
                 text: $message,
                 height: $inputHeight,
+                isComposing: $isComposing,
                 focusRequest: focusRequest,
                 onSubmit: sendIfPossible,
                 onKey: handleKey,
@@ -171,7 +196,7 @@ struct MessageComposer: View {
             )
             .frame(height: inputHeight, alignment: .topLeading)
 
-            if message.isEmpty {
+            if message.isEmpty, !isComposing {
                 Text(placeholder)
                     .font(.system(size: 15))
                     .foregroundStyle(Color.mayuTertiary)
@@ -299,7 +324,7 @@ struct MessageComposer: View {
     }
 
     private var isSendEnabled: Bool {
-        isGenerating || canSend
+        showsStop || canSend
     }
 
     private var placeholder: String {
@@ -533,10 +558,14 @@ struct MessageComposer: View {
             return false
         }
 
+        loadingAttachments += 1
+
         Task {
             let attachment = await Task.detached(priority: .userInitiated) {
                 AttachmentLoader.image(from: data, name: "Pasted image")
             }.value
+
+            loadingAttachments -= 1
 
             if let attachment {
                 addAttachment(attachment)
@@ -562,10 +591,14 @@ struct MessageComposer: View {
             return
         }
 
+        loadingAttachments += 1
+
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try AttachmentLoader.load(url) }
             }.value
+
+            loadingAttachments -= 1
 
             switch result {
             case .success(let attachment):

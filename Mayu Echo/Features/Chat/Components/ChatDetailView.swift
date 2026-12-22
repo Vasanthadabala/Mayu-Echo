@@ -3,6 +3,16 @@ import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Shows something that follows the message being written, without redrawing what's around it.
+struct DraftObserver<Content: View>: View {
+    @ObservedObject var draft: ComposerDraft
+    @ViewBuilder let content: (ObservedObject<ComposerDraft>.Wrapper) -> Content
+
+    var body: some View {
+        content($draft)
+    }
+}
+
 /// The chat screen: the conversation, the message box, and the project panel.
 struct ChatDetailView: View {
     @Environment(\.modelContext) private var modelContext
@@ -11,7 +21,9 @@ struct ChatDetailView: View {
     @Environment(\.showSettings) private var showSettings
     @Environment(\.isWindowCovered) private var isWindowCovered
     @ObservedObject var viewModel: ChatSessionViewModel
-    @ObservedObject var draft: ComposerDraft
+    /// Not observed: redrawing this whole screen, panels and all, for every letter typed made
+    /// typing lag. What shows the draft follows it by itself.
+    let draft: ComposerDraft
     let item: Item?
     /// Can differ from the folder's name, because projects can be renamed.
     var projectTitle: String?
@@ -199,27 +211,38 @@ struct ChatDetailView: View {
                     editQueuedPrompt: editQueuedPrompt
                 )
 
-                MessageComposer(
-                    message: $draft.text,
-                    attachments: $draft.attachments,
-                    selectedModel: Binding(get: { viewModel.selectedModel }, set: chooseModel),
-                    availableModels: viewModel.availableModels,
-                    quickModels: appSettings.quickModels(from: viewModel.availableModels.filter(\.isDownloaded)),
-                    generationOptions: Binding(get: { viewModel.generationOptions }, set: chooseOptions),
-                    agentMode: Binding(get: { viewModel.agentMode }, set: chooseMode),
-                    context: contextStatus,
-                    isGenerating: viewModel.isGenerating,
-                    sendMessage: sendMessage,
-                    stopGeneration: viewModel.cancel,
-                    openModels: openModels,
-                    projectPath: activeProjectPath,
-                    projectBookmarkData: item?.projectBookmarkData,
-                    slashCommands: viewModel.slashCommands,
-                    refreshSlashCommands: viewModel.refreshSlashCommands,
-                    focusRequest: focusRequest,
-                    showNotice: { viewModel.notice = $0 },
-                    sentMessages: sentMessages
-                )
+                // Worked out here, once for each change to the chat, not for every letter typed.
+                let breakdown = contextBreakdown
+                let quickModels = appSettings.quickModels(from: viewModel.availableModels.filter(\.isDownloaded))
+                let sentMessages = sentMessages
+
+                DraftObserver(draft: draft) { bindings in
+                    MessageComposer(
+                        message: bindings.text,
+                        attachments: bindings.attachments,
+                        loadingAttachments: bindings.loadingAttachments,
+                        selectedModel: Binding(get: { viewModel.selectedModel }, set: chooseModel),
+                        availableModels: viewModel.availableModels,
+                        quickModels: quickModels,
+                        generationOptions: Binding(get: { viewModel.generationOptions }, set: chooseOptions),
+                        agentMode: Binding(get: { viewModel.agentMode }, set: chooseMode),
+                        context: ContextStatus(
+                            breakdown: breakdown.including(draft: draft.text),
+                            autoCompacts: appSettings.autoCompact
+                        ),
+                        isGenerating: viewModel.isGenerating,
+                        sendMessage: sendMessage,
+                        stopGeneration: viewModel.cancel,
+                        openModels: openModels,
+                        projectPath: activeProjectPath,
+                        projectBookmarkData: item?.projectBookmarkData,
+                        slashCommands: viewModel.slashCommands,
+                        refreshSlashCommands: viewModel.refreshSlashCommands,
+                        focusRequest: focusRequest,
+                        showNotice: { viewModel.notice = $0 },
+                        sentMessages: sentMessages
+                    )
+                }
             }
         }
         .mayuColumn()
@@ -233,6 +256,7 @@ struct ChatDetailView: View {
             projectPath: activeProjectPath,
             hasInstructions: !appSettings.userRules.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             allowsCommands: $appSettings.allowTerminalCommands,
+            draft: draft,
             context: contextBreakdown,
             canSummarize: !viewModel.isGenerating && !viewModel.messages.isEmpty,
             outputs: ChatOutput.outputs(in: viewModel.messages),
@@ -773,12 +797,8 @@ struct ChatDetailView: View {
         focusRequest += 1
     }
 
-    private var contextStatus: ContextStatus {
-        ContextStatus(breakdown: contextBreakdown, autoCompacts: appSettings.autoCompact)
-    }
-
-    /// What fills the context window: the conversation and what's being written, plus the
-    /// instructions and tools of the last request.
+    /// What fills the context window: the conversation, plus the instructions and tools of the
+    /// last request. What's being written is added where it's shown.
     private var contextBreakdown: ContextBreakdown {
         let contextLength = viewModel.selectedModel.workingContextLength
         let inputBudget = ConversationHistory.inputBudget(
@@ -790,7 +810,7 @@ struct ChatDetailView: View {
             overhead: viewModel.requestOverhead,
             messages: ConversationHistory.estimatedTokens(
                 in: ConversationHistory.activeMessages(in: viewModel.messages)
-            ) + ConversationHistory.estimatedTokens(in: draft.text),
+            ),
             replyReserve: max(0, contextLength - inputBudget),
             contextLength: contextLength
         )

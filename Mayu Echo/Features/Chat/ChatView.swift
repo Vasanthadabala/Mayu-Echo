@@ -497,7 +497,10 @@ struct ChatView: View {
                         button: "Close"
                     ) ?? true
                 },
-                willClose: { [weak sessions] in sessions?.close() }
+                willClose: { [weak sessions, weak terminals] in
+                    sessions?.close()
+                    terminals?.endAll()
+                }
             )
         }
     }

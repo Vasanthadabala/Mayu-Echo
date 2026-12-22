@@ -612,9 +612,10 @@ actor RemoteAPIEngine: LLMEngine {
                 }
             }
 
-            for (position, toolCallDelta) in ((delta["tool_calls"] as? [[String: Any]]) ?? []).enumerated() {
-                // Some servers leave out the index when they send each call whole.
-                let index = toolCallDelta["index"] as? Int ?? (pendingToolCalls.count + position)
+            for toolCallDelta in (delta["tool_calls"] as? [[String: Any]]) ?? [] {
+                // Some servers leave out the index when they send each call whole. After the last
+                // one so far, so two calls never share an index and run together.
+                let index = toolCallDelta["index"] as? Int ?? ((pendingToolCalls.keys.max() ?? -1) + 1)
                 replyFields.add(extraContent: toolCallDelta["extra_content"], toCallAt: index)
 
                 // Changed in place. Copying the call out and back in copied all of its arguments

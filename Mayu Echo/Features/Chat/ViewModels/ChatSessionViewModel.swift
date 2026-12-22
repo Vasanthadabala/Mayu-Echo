@@ -174,9 +174,13 @@ final class ChatSessionViewModel: ObservableObject {
     @Published private(set) var backgroundCommands: [BackgroundCommand.Snapshot] = []
     /// File changes and shell commands proposed by the model that are awaiting approval.
     @Published private(set) var pendingProposals: [PendingToolProposal] = [] {
-        didSet { updateKeepAwake() }
+        didSet {
+            updateKeepAwake()
+            approvalChoices.keepOnly(Set(pendingProposals.map(\.id)))
+        }
     }
-    /// The in-progress edit_file content, updated live as it streams in.
+    /// What's been decided so far on their cards.
+    let approvalChoices = ApprovalChoices()
     /// What changes as fast as the model writes: the reply, an edit's content, a command's
     /// output. Views that show these read them from here, so each token doesn't redraw the
     /// whole chat screen.
@@ -355,6 +359,7 @@ final class ChatSessionViewModel: ObservableObject {
         persistedMessages = [:]
         activeItem = nil
         cancel()
+        stopAllBackgroundCommands()
         activeItemID = nil
         messages = []
         queuedPrompts = []
@@ -1290,6 +1295,7 @@ final class ChatSessionViewModel: ObservableObject {
         // If the other session is using the model, unloading it would cut off its reply.
         if case LLMEngineError.localModelInUse? = error as? LLMEngineError {
             // Leave it loaded.
+            usedLocalModel = nil
         } else {
             unloadModelIfNeeded()
         }
@@ -1341,21 +1347,45 @@ final class ChatSessionViewModel: ObservableObject {
         }
     }
 
-    private func unloadModelIfNeeded() {
-        guard !keepModelLoaded, selectedModel.provider != .api else {
+    /// The model on this Mac that wrote last, until it's unloaded. It isn't always the one
+    /// that's selected: that can change while a reply is being written.
+    private var usedLocalModel: LLMModel?
+    private var unloadTask: Task<Void, Never>?
+    /// How long a model stays loaded after writing something that isn't a reply, like a code
+    /// suggestion. The next one often comes soon, and would only have to load it again.
+    private static let sideRequestUnloadDelay: Duration = .seconds(30)
+
+    /// Frees the model on this Mac, if Settings says to after each reply.
+    private func unloadModelIfNeeded(after delay: Duration = .zero) {
+        guard !keepModelLoaded, let model = usedLocalModel else {
             return
         }
 
-        let model = selectedModel
+        unloadTask?.cancel()
+        unloadTask = Task { [weak self, engine] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
 
-        Task { [weak self, engine] in
-            // Another turn may have started, and would only have to load it again.
-            guard self?.isGenerating == false else {
+            // Another turn may have started, and would only have to load it again. When this
+            // chat has been closed since, nothing else would free the model.
+            guard !Task.isCancelled, self?.isGenerating != true else {
                 return
             }
 
-            try? await engine.unload(model: model)
+            self?.usedLocalModel = nil
+            await engine.unloadWhenIdle(model: model)
         }
+    }
+
+    /// Notes that a model is about to write, so it's freed afterwards.
+    private func willUse(_ model: LLMModel) {
+        guard model.provider != .api else {
+            return
+        }
+
+        unloadTask?.cancel()
+        usedLocalModel = model
     }
 
     /// Adds an empty reply and has the model respond to everything before it.
@@ -1986,6 +2016,8 @@ final class ChatSessionViewModel: ObservableObject {
             }
         }
 
+        willUse(turn.model)
+
         let stream = await engine.streamChat(
             messages: request,
             model: turn.model,
@@ -2250,7 +2282,7 @@ final class ChatSessionViewModel: ObservableObject {
 
             // Off the main actor: a project-wide search or a big file read can touch
             // thousands of files, which would freeze the UI.
-            let result = await Task.detached(priority: .userInitiated) {
+            let work = Task.detached(priority: .userInitiated) {
                 ProjectAgentTools.execute(
                     name: call.name,
                     argumentsJSON: call.argumentsJSON,
@@ -2259,7 +2291,13 @@ final class ChatSessionViewModel: ObservableObject {
                     access: access,
                     maxResultCharacters: resultLimit
                 )
-            }.value
+            }
+            // Stop ends a long search too, rather than leaving it to finish unseen.
+            let result = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
 
             guard isCurrent(turn.id) else {
                 return nil
@@ -3483,6 +3521,15 @@ final class ChatSessionViewModel: ObservableObject {
         options: LLMGenerationOptions,
         engine: LocalAIEngineRouter? = nil
     ) async throws -> String {
+        willUse(model)
+
+        defer {
+            // A summary is part of a turn, which frees the model when it ends.
+            if !isGenerating {
+                unloadModelIfNeeded(after: Self.sideRequestUnloadDelay)
+            }
+        }
+
         let stream = await (engine ?? self.engine).streamChat(
             messages: messages,
             model: model,
@@ -3545,10 +3592,17 @@ final class ChatSessionViewModel: ObservableObject {
             }
         }
 
+        let wasGenerating = isGenerating
         cleanupEmptyAssistantPlaceholder()
         resolveInterruptedToolCalls()
         isGenerating = false
         clearNextStepMarks()
+
+        // Stopping ends the turn here, so `endTurn` doesn't get to do this.
+        if wasGenerating {
+            unloadModelIfNeeded()
+        }
+
         saveContext()
     }
 
@@ -3613,7 +3667,9 @@ final class ChatSessionViewModel: ObservableObject {
 
         modelRefreshTask?.cancel()
         modelRefreshTask = Task { [weak self, engine] in
-            guard let providerModels = try? await engine.availableModels(),
+            // Asked for twice in a row as a chat opens. The first is cancelled before it starts,
+            // so the models' files are looked at once.
+            guard !Task.isCancelled, let providerModels = try? await engine.availableModels(),
                   !Task.isCancelled,
                   let self else {
                 return

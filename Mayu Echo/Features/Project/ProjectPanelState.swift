@@ -1,5 +1,5 @@
 import Combine
-import SwiftUI
+import Foundation
 
 /// What the user has half done in a project's panel: the file they're editing, the folders
 /// they opened, and the commit message they're writing. Kept apart from the panel, which goes
@@ -12,8 +12,9 @@ final class ProjectPanelState: ObservableObject {
     @Published var expandedPaths: Set<String> = []
     /// Whether the open file takes the whole panel, hiding the list.
     @Published var isEditorExpanded = false
-    /// Its cursor and undo steps last as long as the window.
-    let editor = CodeEditorController()
+    /// Its cursor and undo steps last as long as the window. Made when Files is first shown:
+    /// it holds a whole text view, and most projects' files are never opened.
+    private(set) lazy var editor = CodeEditorController()
 
     /// Has the model write the commit message.
     func writeMessage(

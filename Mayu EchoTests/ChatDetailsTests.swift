@@ -602,7 +602,11 @@ struct LargeFileReadingTests {
 
     @Test func snippetsKnowWhereTheyAre() {
         let line = String(repeating: "a", count: 3_000) + "needle" + String(repeating: "b", count: 50) + "needle"
-        let snippets = LargeFileReading.matchSnippets(in: line, query: "NEEDLE", regex: nil, limit: 10)
+        let snippets = LargeFileReading.matchSnippets(
+            in: line,
+            matcher: LineMatcher(query: "NEEDLE", regex: nil, deadline: .distantFuture),
+            limit: 10
+        )
 
         #expect(snippets.map(\.column) == [3_000, 3_056])
         #expect(snippets.first?.snippet.hasPrefix("…") == true)
@@ -719,7 +723,7 @@ struct ChatTasksTests {
         #expect(finished.last?.output == "Build complete")
 
         let tasks = ChatTasks.make(messages: messages, isWorking: false, progress: nil, todos: [], liveCommand: nil, needsApproval: false)
-        #expect(tasks.failedCount == 1)
+        #expect(tasks.finished.count { $0.status == .failed } == 1)
         #expect(tasks.running.isEmpty && !tasks.isEmpty)
     }
 }

@@ -54,10 +54,6 @@ nonisolated struct ChatTasks: Equatable, Sendable {
     /// Newest first.
     var finishedThisTurn: [Finished] = []
 
-    var failedCount: Int {
-        finished.filter { $0.status == .failed }.count
-    }
-
     var isEmpty: Bool {
         running.isEmpty && finished.isEmpty
     }
@@ -203,12 +199,17 @@ nonisolated struct ChatTasks: Equatable, Sendable {
             return step.content
         }
 
-        let prompt = messages.last { $0.role == .user }?.content
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty }
+        // Only the first line is read of what can be a long paste.
+        let prompt = (messages.last { $0.role == .user }?.content ?? "")
+            .drop(while: \.isWhitespace)
+            .prefix { !$0.isNewline }
+            .trimmingCharacters(in: .whitespaces)
 
-        return prompt.map { $0.count > 160 ? String($0.prefix(160)) + "…" : $0 } ?? "Working on your message"
+        guard !prompt.isEmpty else {
+            return "Working on your message"
+        }
+
+        return prompt.count > 160 ? String(prompt.prefix(160)) + "…" : prompt
     }
 
     static func agentDetails(
@@ -304,6 +305,7 @@ nonisolated struct ChatTasks: Equatable, Sendable {
     nonisolated(unsafe) private static let cache: NSCache<NSString, Parsed> = {
         let cache = NSCache<NSString, Parsed>()
         cache.countLimit = 2_000
+        cache.totalCostLimit = 32_000_000
         return cache
     }()
 
@@ -323,7 +325,7 @@ nonisolated struct ChatTasks: Equatable, Sendable {
         }
 
         let entries = parse(message)
-        cache.setObject(Parsed(entries), forKey: key)
+        cache.setObject(Parsed(entries), forKey: key, cost: message.content.utf8.count)
         return entries
     }
 

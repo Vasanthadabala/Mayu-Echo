@@ -1,8 +1,6 @@
 import Foundation
 
 nonisolated protocol LLMEngine: Sendable {
-    func availableModels() async throws -> [LLMModel]
-
     func load(model: LLMModel) async throws
 
     func streamChat(
@@ -64,7 +62,6 @@ enum LLMEngineError: LocalizedError, Sendable {
     case invalidModelDirectory(String)
     case modelNotLoaded
     case modelNotDownloaded(String)
-    case dependencyMissing(String)
     /// An API connection has no key saved for it.
     case missingAPIKey(String)
     case providerUnavailable(String)
@@ -96,6 +93,9 @@ enum LLMEngineError: LocalizedError, Sendable {
     case modelFileMissing(String)
     /// llama.cpp couldn't open a model's file.
     case modelFileUnreadable(String)
+    /// llama.cpp gave up on a reply. Not tried again by itself: on this Mac that means reading
+    /// the whole conversation again, most likely to run out of memory at the same place.
+    case localReplyFailed(String)
     case nothingToDescribe
     /// The context size chosen in Settings doesn't fit in memory with the model.
     case contextTooLarge(String, String)
@@ -112,8 +112,6 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "No local model is loaded."
         case .modelNotDownloaded(let model):
             return "\(model) is not downloaded yet."
-        case .dependencyMissing(let dependency):
-            return "\(dependency) is not linked yet."
         case .missingAPIKey(let connection):
             return "\(connection) has no API key. Add one in Models, with Edit… in the connection’s menu."
         case .providerUnavailable(let provider):
@@ -133,6 +131,8 @@ enum LLMEngineError: LocalizedError, Sendable {
             return "The model returned an empty response."
         case .modelFileMissing(let model):
             return "The file for \(model) was moved or deleted. Find it again in Models, or choose another model."
+        case .localReplyFailed(let model):
+            return "\(model) stopped before its reply was finished. This Mac may be short of memory: close other apps, or choose a smaller context window in Settings → Context."
         case .modelFileUnreadable(let model):
             return "\(model) couldn’t be opened. The file may be damaged, or a kind of model that llama.cpp doesn’t support yet."
         case .nothingToDescribe:

@@ -8,6 +8,9 @@ struct ApprovalList: View {
     let projectPath: String?
     let maxHeight: CGFloat
 
+    /// An edit's title and buttons.
+    private static let cardHeightAroundDiff: CGFloat = 92
+
     var body: some View {
         let editCount = viewModel.pendingProposals.count(where: \.isEdit)
         // "Edits" would undersell it when accepting them all also deletes or moves a file.
@@ -48,6 +51,9 @@ struct ApprovalList: View {
                             EditApprovalCard(
                                 proposal: edit,
                                 projectPath: projectPath,
+                                choices: viewModel.approvalChoices,
+                                // So the buttons under it are in view too.
+                                maxDiffHeight: max(maxHeight - Self.cardHeightAroundDiff, 100),
                                 isFirst: isFirst,
                                 approve: { kept, hunks in viewModel.approve(proposal, keeping: kept, of: hunks) },
                                 reject: { viewModel.reject(proposal) }
@@ -71,6 +77,7 @@ struct ApprovalList: View {
                         case .question(let question):
                             QuestionCard(
                                 proposal: question,
+                                choices: viewModel.approvalChoices,
                                 isFirst: isFirst,
                                 answer: { choices, note in viewModel.answer(proposal, choices: choices, note: note) },
                                 skip: { viewModel.reject(proposal) }
@@ -106,6 +113,58 @@ struct ApprovalList: View {
         return {
             appSettings.allowCommand(command.command)
             viewModel.approve(proposal)
+        }
+    }
+}
+
+/// What the user has decided so far on cards that are still waiting: the parts of an edit they
+/// turned off, and answers they've begun. Kept with the chat, because the cards go away while
+/// another chat is shown, and ⌘↩ would then accept the parts that had been turned off.
+@MainActor
+final class ApprovalChoices {
+    struct Answer {
+        var picked: [String]
+        var note: String
+    }
+
+    var leftOut: [UUID: Set<LineDiff.Hunk.ID>] = [:]
+    var answers: [UUID: Answer] = [:]
+
+    /// Forgets the cards that have been dealt with.
+    func keepOnly(_ ids: Set<UUID>) {
+        leftOut = leftOut.filter { ids.contains($0.key) }
+        answers = answers.filter { ids.contains($0.key) }
+    }
+}
+
+/// A diff as tall as it needs to be, up to a limit. Making every row of a long one at once held
+/// up the app for most of a second, so past a few rows only those on screen are made. By then it
+/// fills the height, which a lazy stack can't be measured for.
+private struct DiffScrollView<Rows: View>: View {
+    let rowCount: Int
+    let maxHeight: CGFloat
+    var verticalPadding: CGFloat = 0
+    @ViewBuilder let rows: Rows
+
+    /// The shortest a row can be. Enough of them are sure to fill the height.
+    private static var minimumRowHeight: CGFloat { 16 }
+
+    var body: some View {
+        if CGFloat(rowCount) * Self.minimumRowHeight > maxHeight {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    rows
+                }
+                .padding(.vertical, verticalPadding)
+            }
+            .frame(height: maxHeight)
+        } else {
+            FittingScrollView(maxHeight: maxHeight) {
+                VStack(spacing: 0) {
+                    rows
+                }
+                .padding(.vertical, verticalPadding)
+            }
         }
     }
 }
@@ -151,6 +210,8 @@ private struct ApprovalCard<Details: View, Content: View, Actions: View>: View {
 struct EditApprovalCard: View {
     let proposal: ProjectFileEditProposal
     let projectPath: String?
+    let choices: ApprovalChoices
+    let maxDiffHeight: CGFloat
     /// The first card waiting. Only it answers to ⌘↩.
     var isFirst = false
     /// Makes the parts that are kept. Keeping them all makes the whole edit.
@@ -160,7 +221,7 @@ struct EditApprovalCard: View {
     /// to accept a change they can't see.
     @State private var lines: [ProjectDiffLine]?
     /// Each place the edit touches, which can be kept or left out on its own.
-    @State private var hunks: [LineDiff.Hunk] = []
+    @State private var parts: [DiffPart] = []
     @State private var kept: Set<LineDiff.Hunk.ID> = []
     /// Of the whole change, not only the lines shown.
     @State private var counts = LineDiff.Counts()
@@ -171,7 +232,7 @@ struct EditApprovalCard: View {
 
     /// Whether the edit is shown part by part, each with its own Keep switch.
     private var isByPart: Bool {
-        hunks.count > 1
+        parts.count > 1
     }
 
     var body: some View {
@@ -199,19 +260,14 @@ struct EditApprovalCard: View {
                         .foregroundStyle(Color.mayuSecondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else if isByPart {
-                    FittingScrollView(maxHeight: 320) {
-                        VStack(spacing: 0) {
-                            ForEach(hunks) { hunk in
-                                HunkSection(hunk: hunk, isKept: isKept(hunk))
-                            }
+                    DiffScrollView(rowCount: parts.reduce(0) { $0 + $1.lines.count }, maxHeight: min(320, maxDiffHeight)) {
+                        ForEach(parts) { part in
+                            HunkSection(part: part, isKept: isKept(part))
                         }
                     }
                 } else {
-                    FittingScrollView(maxHeight: 240) {
-                        VStack(spacing: 0) {
-                            DiffRows(lines: lines)
-                        }
-                        .padding(.vertical, 4)
+                    DiffScrollView(rowCount: lines.count, maxHeight: min(240, maxDiffHeight), verticalPadding: 4) {
+                        DiffRows(lines: lines)
                     }
                 }
             } else {
@@ -230,7 +286,7 @@ struct EditApprovalCard: View {
 
             Button("Reject", action: reject)
                 .buttonStyle(.mayuSecondary)
-            Button(acceptTitle) { approve(kept, hunks) }
+            Button(acceptTitle) { approve(kept, parts.map(\.hunk)) }
                 .buttonStyle(.mayuPrimary)
                 .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
                 .help(isFirst ? "\(acceptTitle) (⌘↩)" : acceptTitle)
@@ -239,7 +295,7 @@ struct EditApprovalCard: View {
         .task(id: proposal.id) {
             let proposal = proposal
 
-            let (diff, parts, total) = await Task.detached(priority: .userInitiated) {
+            let (diff, loaded, total) = await Task.detached(priority: .userInitiated) {
                 let diff = LineDiff.lines(from: proposal.originalContent, to: proposal.proposedContent, limit: Self.lineLimit)
                 // A new file is one part.
                 let parts = proposal.originalContent == nil
@@ -247,30 +303,33 @@ struct EditApprovalCard: View {
                     : LineDiff.hunks(from: proposal.originalContent, to: proposal.proposedContent)
                 // Counted apart from the lines shown, which stop at a limit.
                 let total = LineDiff.counts(from: proposal.originalContent, to: proposal.proposedContent)
-                return (diff, parts.count <= Self.hunkLimit ? parts : [], total)
+                return (diff, parts.count <= Self.hunkLimit ? parts.map(DiffPart.init) : [], total)
             }.value
 
             counts = total
-            hunks = parts
-            kept = Set(parts.map(\.id))
+            parts = loaded
+            // Without the parts already turned off, before looking at another chat.
+            kept = Set(loaded.map(\.id)).subtracting(choices.leftOut[proposal.id] ?? [])
             lines = diff
         }
     }
 
-    private func isKept(_ hunk: LineDiff.Hunk) -> Binding<Bool> {
+    private func isKept(_ part: DiffPart) -> Binding<Bool> {
         Binding {
-            kept.contains(hunk.id)
+            kept.contains(part.id)
         } set: { isKept in
             if isKept {
-                kept.insert(hunk.id)
+                kept.insert(part.id)
             } else {
-                kept.remove(hunk.id)
+                kept.remove(part.id)
             }
+
+            choices.leftOut[proposal.id] = Set(parts.map(\.id)).subtracting(kept)
         }
     }
 
     private var acceptTitle: String {
-        isByPart && kept.count < hunks.count ? "Accept \(kept.count) of \(hunks.count)" : "Accept"
+        isByPart && kept.count < parts.count ? "Accept \(kept.count) of \(parts.count)" : "Accept"
     }
 
     private var displayPath: String {
@@ -279,47 +338,47 @@ struct EditApprovalCard: View {
     }
 }
 
-/// One part of an edit: where it is, a switch to keep it, and its lines.
+/// One part of an edit: where it is, a switch to keep it, and its lines. Not in a stack of its
+/// own, so that a lazy one around it only makes the rows on screen.
 private struct HunkSection: View {
-    let hunk: LineDiff.Hunk
+    let part: DiffPart
     @Binding var isKept: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(hunk.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.mayuSecondary)
+        HStack(spacing: 8) {
+            Text(part.hunk.title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.mayuSecondary)
 
-                Spacer()
+            Spacer()
 
-                Button {
-                    withAnimation(.mayuQuick) {
-                        isKept.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: isKept ? "checkmark.circle.fill" : "circle")
-                        Text(isKept ? "Keep" : "Skip")
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .frame(maxHeight: .infinity)
+            Button {
+                withAnimation(.mayuQuick) {
+                    isKept.toggle()
                 }
-                .buttonStyle(.mayuText)
-                .help(isKept ? "Leave this part out" : "Keep this part")
-                .accessibilityLabel("Keep \(hunk.title)")
-                .accessibilityValue(isKept ? "Kept" : "Left out")
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isKept ? "checkmark.circle.fill" : "circle")
+                    Text(isKept ? "Keep" : "Skip")
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .frame(maxHeight: .infinity)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background { Color.mayuFill }
-
-            VStack(spacing: 0) {
-                DiffRows(lines: hunk.diffLines)
-            }
-            .padding(.vertical, 4)
-            .opacity(isKept ? 1 : 0.4)
+            .buttonStyle(.mayuText)
+            .help(isKept ? "Leave this part out" : "Keep this part")
+            .accessibilityLabel("Keep \(part.hunk.title)")
+            .accessibilityValue(isKept ? "Kept" : "Left out")
         }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background { Color.mayuFill }
+
+        Color.clear.frame(height: 4)
+
+        DiffRows(lines: part.lines)
+            .opacity(isKept ? 1 : 0.4)
+
+        Color.clear.frame(height: 4)
     }
 }
 
@@ -447,6 +506,7 @@ private struct CommandApprovalCard: View {
 /// Skip.
 struct QuestionCard: View {
     let proposal: QuestionProposal
+    let choices: ApprovalChoices
     /// The first card waiting. Only it answers to ⌘↩.
     var isFirst = false
     let answer: ([String], String) -> Void
@@ -529,6 +589,19 @@ struct QuestionCard: View {
         .mayuCard(fill: .mayuRaised, stroke: .mayuOutline)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Question: \(question.text)")
+        .onAppear {
+            if let started = choices.answers[proposal.id] {
+                picked = started.picked
+                note = started.note
+            }
+        }
+        .onChange(of: picked) { keepAnswer() }
+        .onChange(of: note) { keepAnswer() }
+    }
+
+    /// So a half-written answer is still there after looking at another chat.
+    private func keepAnswer() {
+        choices.answers[proposal.id] = ApprovalChoices.Answer(picked: picked, note: note)
     }
 
     private func pick(_ option: UserQuestions.Question.Option) {
@@ -618,7 +691,7 @@ private struct ExternalToolApprovalCard: View {
     let alwaysAllow: () -> Void
 
     /// The arguments, laid out to read, or as they came if they aren't JSON.
-    private var arguments: String {
+    private static func layOut(_ proposal: ExternalToolProposal) -> String {
         guard let object = try? JSONSerialization.jsonObject(with: Data(proposal.argumentsJSON.utf8)),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
             return proposal.argumentsJSON
@@ -628,6 +701,8 @@ private struct ExternalToolApprovalCard: View {
     }
 
     var body: some View {
+        let arguments = Self.layOut(proposal)
+
         ApprovalCard(title: "Use \(proposal.tool.toolName)", systemImage: "puzzlepiece.extension") {
             Text("on \(proposal.tool.serverName)")
                 .font(.system(size: 12.5))

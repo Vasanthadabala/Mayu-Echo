@@ -297,7 +297,9 @@ nonisolated enum ImageGeneration {
                 continue
             }
 
-            return (data, response, status, String(decoding: data, as: UTF8.self))
+            // As text only when it's needed, to say what went wrong. A picture can be 30 MB.
+            let body = (200..<300).contains(status) ? "" : String(decoding: data, as: UTF8.self)
+            return (data, response, status, body)
         }
     }
 
@@ -330,6 +332,10 @@ nonisolated enum ImageGeneration {
     }
 
     /// Draws the picture. Throws `LLMEngineError.apiError` with a readable message.
+    ///
+    /// Off the main actor, whoever calls it: pictures are sent and arrive as tens of megabytes
+    /// of text, and converting that froze the app.
+    @concurrent
     static func generate(_ request: Request, with config: APIProviderConfig) async throws -> Drawing {
         let secret = APIProviderCatalog.apiKey(for: config)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
@@ -624,6 +630,7 @@ nonisolated enum ImageGeneration {
 
     /// The image models the chat's connection offers, for the chat model to choose from,
     /// newest first. Empty if it couldn't say.
+    @concurrent
     static func offeredModels(for config: APIProviderConfig) async -> [String] {
         let secret = APIProviderCatalog.apiKey(for: config)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
@@ -771,7 +778,13 @@ actor ImageModelLists {
 
         // Newest first, so it's what's tried first if the chat model's choice isn't offered.
         let sorted = ImageGeneration.newestFirst(models)
-        found[config.id] = (sorted, Date())
+
+        // Stopped, or offline: that says nothing about what the connection offers. Kept, it
+        // meant an hour without pictures.
+        if !sorted.isEmpty || (!Task.isCancelled && NetworkWatcher.shared.isOnline) {
+            found[config.id] = (sorted, Date())
+        }
+
         return sorted
     }
 }

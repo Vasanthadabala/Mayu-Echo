@@ -68,8 +68,8 @@ private struct ComposerChipStyle: ButtonStyle {
 /// keeps hold of the view behind it.
 final class MenuAnchor {
     fileprivate weak var view: NSView?
-    /// Kept until the next menu opens, in case AppKit sends the chosen item's action after
-    /// the menu has closed.
+    /// Kept for a moment after it closes, in case AppKit sends the chosen item's action late. No
+    /// longer than that: its items hold on to the chat, with every message and picture in it.
     private var menu: NSMenu?
 
     /// Opens the menu just above the view, lined up with its trailing edge.
@@ -83,6 +83,13 @@ final class MenuAnchor {
         let gap: CGFloat = 6
         let top = view.isFlipped ? view.bounds.minY - gap - size.height : view.bounds.maxY + gap + size.height
         menu.popUp(positioning: nil, at: NSPoint(x: view.bounds.maxX - size.width, y: top), in: view)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            // Unless another has been opened since.
+            if self?.menu === menu {
+                self?.menu = nil
+            }
+        }
     }
 }
 
@@ -117,9 +124,12 @@ enum ModelMenuBuilder {
         quickModels: [LLMModel],
         readyModels: [LLMModel],
         intelligence: LLMGenerationOptions.Intelligence,
-        groupName: (LLMModel) -> String = ModelMenuBuilder.groupName,
+        groupName: ((LLMModel) -> String)? = nil,
         actions: Actions
     ) -> NSMenu {
+        // Read once. Reading the saved connections again for each model added up with hundreds.
+        let connections = APIProviderCatalog.all()
+        let groupName = groupName ?? { Self.groupName(for: $0, connections: connections) }
         let menu = NSMenu(title: "Model")
         menu.autoenablesItems = false
 
@@ -204,12 +214,12 @@ enum ModelMenuBuilder {
     }
 
     /// Models on this Mac first, then each connection's models under its name.
-    static func groupName(for model: LLMModel) -> String {
+    static func groupName(for model: LLMModel, connections: [APIProviderConfig] = APIProviderCatalog.all()) -> String {
         switch model.provider {
         case .mlx, .llamaCpp:
             return "On this Mac"
         case .api:
-            let connection = APIProviderCatalog.all().first {
+            let connection = connections.first {
                 $0.id == model.apiProviderConfigID || $0.llmModelID == model.id
             }
             // A server's whole list goes under the connection's own name.

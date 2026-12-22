@@ -12,6 +12,24 @@ nonisolated struct MentionCandidate: Hashable, Sendable {
     /// Relative to the project.
     let path: String
     let kind: Kind
+    /// For ranking it against what's typed.
+    let target: FuzzyMatcher.Target
+
+    init(name: String, path: String, kind: Kind) {
+        self.name = name
+        self.path = path
+        self.kind = kind
+        target = FuzzyMatcher.Target(name: name, path: path)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path == rhs.path && lhs.kind == rhs.kind && lhs.name == rhs.name
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(path)
+        hasher.combine(kind)
+    }
 
     static let gitDiff = MentionCandidate(
         name: FileMentionParser.gitDiffKeyword,
@@ -53,14 +71,16 @@ nonisolated struct MentionCandidate: Hashable, Sendable {
     /// The best matches for what's been typed. Ties go to the shorter path, which is usually
     /// the more important file.
     static func ranked(_ candidates: [MentionCandidate], query: String, limit: Int = 8) -> [MentionCandidate] {
-        candidates
+        let query = query.lowercased()
+
+        return candidates
             .compactMap { candidate -> (candidate: MentionCandidate, score: Int)? in
-                FuzzyMatcher.score(name: candidate.name, path: candidate.path, query: query)
+                FuzzyMatcher.score(candidate.target, lowercasedQuery: query)
                     .map { (candidate, $0) }
             }
             .sorted { lhs, rhs in
-                (lhs.score, lhs.candidate.path.count, lhs.candidate.path)
-                    < (rhs.score, rhs.candidate.path.count, rhs.candidate.path)
+                (lhs.score, lhs.candidate.target.pathLength, lhs.candidate.path)
+                    < (rhs.score, rhs.candidate.target.pathLength, rhs.candidate.path)
             }
             .prefix(limit)
             .map(\.candidate)

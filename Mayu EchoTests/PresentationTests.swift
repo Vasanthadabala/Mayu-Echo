@@ -424,7 +424,7 @@ struct ConnectionDraftTests {
 struct SidePanelTests {
     @Test(arguments: stride(from: 0.0, through: 2_400, by: 37).map { $0 }, [0.0, 300, 440, 900, 5_000])
     func bothSidesStayUsableAtAnySize(available: Double, preferred: Double) {
-        let width = SidePanelMetrics.panelWidth(preferred: preferred, available: available)
+        let width = SidePanelSizing.inspector.panelWidth(preferred: preferred, available: available)
         let content = available - width
 
         #expect(width >= 0 && width <= available)

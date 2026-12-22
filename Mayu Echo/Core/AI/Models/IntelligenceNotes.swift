@@ -2,7 +2,7 @@ import Foundation
 
 /// What each Intelligence level really does for a kind of model, for the menu. The levels
 /// are the same everywhere, but models take different settings: Gemini's thinking stops at
-/// high, MLX models only think from High up, and GGUF models think as their template says.
+/// high, MLX models only think from Medium up, and GGUF models think as their template says.
 nonisolated enum IntelligenceNotes {
     enum Family: Equatable, Sendable {
         /// MLX models on this Mac.
@@ -26,8 +26,10 @@ nonisolated enum IntelligenceNotes {
     /// how long a reply can be.
     static func note(for level: LLMGenerationOptions.Intelligence, family: Family) -> String? {
         switch (family, level) {
-        case (.local, .low), (.local, .medium):
+        case (.local, .low):
             return "No thinking"
+        case (.local, .medium):
+            return "Thinks briefly"
         case (.local, .high):
             return "Thinks first"
         case (.local, .max):

@@ -123,7 +123,7 @@ struct ProjectInspector: View {
                 EditReviewPanel(
                     edit: reviewedEdit,
                     projectPath: projectPath,
-                    undoPart: { undoPart($0, $1, reviewedEdit) }
+                    undoPart: undoPart
                 ) {
                     self.reviewedEdit = nil
                 }
@@ -407,11 +407,27 @@ private struct Concealed: ViewModifier {
 private struct EditReviewPanel: View {
     let edit: LLMMessage
     let projectPath: String?
-    let undoPart: (LineDiff.Hunk, [LineDiff.Hunk]) -> Void
+    let undoPart: (LineDiff.Hunk, [LineDiff.Hunk], LLMMessage) -> Void
     let close: () -> Void
-    @State private var lines: [ProjectDiffLine]?
-    /// Each part of an edit to an existing file, which can be undone on its own.
-    @State private var hunks: [LineDiff.Hunk] = []
+    @State private var loaded: LoadedDiff?
+
+    /// An edit's diff, kept with the edit it was worked out from. Another edit can be opened
+    /// while the last one's parts are still showing, and undoing one of those has to change the
+    /// edit it belongs to.
+    private struct LoadedDiff {
+        let edit: LLMMessage
+        let lines: [ProjectDiffLine]
+        let additions: Int
+        let deletions: Int
+        /// Each part of an edit to an existing file, which can be undone on its own.
+        let parts: [DiffPart]
+    }
+
+    /// The diff to show. While this edit's own is being worked out after undoing a part, the one
+    /// from before stays, but another edit's doesn't.
+    private var diff: LoadedDiff? {
+        loaded?.edit.id == edit.id ? loaded : nil
+    }
 
     private nonisolated static let lineLimit = 4_000
 
@@ -440,11 +456,8 @@ private struct EditReviewPanel: View {
                     Tag(text: tag)
                 }
 
-                if let lines {
-                    ChangeCounts(
-                        additions: lines.count { $0.kind == .added },
-                        deletions: lines.count { $0.kind == .removed }
-                    )
+                if let diff {
+                    ChangeCounts(additions: diff.additions, deletions: diff.deletions)
                 }
             }
             .padding(.horizontal, 12)
@@ -460,20 +473,22 @@ private struct EditReviewPanel: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(14)
-            } else if hunks.count > 1 {
+            } else if let diff, diff.parts.count > 1 {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(hunks) { hunk in
-                            AppliedHunkSection(hunk: hunk) {
-                                undoPart(hunk, hunks)
+                        ForEach(diff.parts) { part in
+                            AppliedHunkSection(part: part) {
+                                undoPart(part.hunk, diff.parts.map(\.hunk), diff.edit)
                             }
+                            // Its lines have just changed, and the new ones are on their way.
+                            .disabled(diff.edit.diffProposedContent != edit.diffProposedContent)
                         }
                     }
                 }
-            } else if let lines {
+            } else if let diff {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        DiffRows(lines: lines)
+                        DiffRows(lines: diff.lines)
                     }
                     .padding(.vertical, 4)
                 }
@@ -486,24 +501,32 @@ private struct EditReviewPanel: View {
         .task(id: edit) {
             let edit = edit
 
-            let (diff, parts) = await Task.detached(priority: .userInitiated) {
+            let next = await Task.detached(priority: .userInitiated) { () -> LoadedDiff in
                 let diff = LineDiff.lines(
                     from: edit.diffOriginalContent,
                     to: edit.diffProposedContent ?? "",
                     limit: Self.lineLimit
                 )
+                var parts: [LineDiff.Hunk] = []
+
                 // Parts only for an edit to a file that was there before and is still there.
-                guard edit.diffMovedFromPath == nil, let original = edit.diffOriginalContent,
-                      let proposed = edit.diffProposedContent else {
-                    return (diff, [LineDiff.Hunk]())
+                if edit.diffMovedFromPath == nil, let original = edit.diffOriginalContent,
+                   let proposed = edit.diffProposedContent {
+                    parts = LineDiff.hunks(from: original, to: proposed)
                 }
 
-                let parts = LineDiff.hunks(from: original, to: proposed)
-                return (diff, parts.count <= 60 ? parts : [])
+                return LoadedDiff(
+                    edit: edit,
+                    lines: diff,
+                    additions: diff.count { $0.kind == .added },
+                    deletions: diff.count { $0.kind == .removed },
+                    parts: parts.count <= 60 ? parts.map(DiffPart.init) : []
+                )
             }.value
 
-            hunks = parts
-            lines = diff
+            if !Task.isCancelled {
+                loaded = next
+            }
         }
     }
 
@@ -520,35 +543,33 @@ private struct EditReviewPanel: View {
     }
 }
 
-/// One part of an edit the agent made, with a button that puts just that part back.
+/// One part of an edit the agent made, with a button that puts just that part back. Not in a
+/// stack of its own, so that the lazy one around it only makes the rows on screen.
 private struct AppliedHunkSection: View {
-    let hunk: LineDiff.Hunk
+    let part: DiffPart
     let undo: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(hunk.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.mayuSecondary)
+        HStack(spacing: 8) {
+            Text(part.hunk.title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.mayuSecondary)
 
-                Spacer()
+            Spacer()
 
-                Button("Undo", action: undo)
-                    .buttonStyle(.mayuQuiet)
-                    .controlSize(.small)
-                    .help("Put this part back as it was, and keep the rest of the edit")
-                    .accessibilityLabel("Undo \(hunk.title)")
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .frame(height: 30)
-            .background { Color.mayuFill }
-
-            VStack(spacing: 0) {
-                DiffRows(lines: hunk.diffLines)
-            }
-            .padding(.vertical, 4)
+            Button("Undo", action: undo)
+                .buttonStyle(.mayuQuiet)
+                .controlSize(.small)
+                .help("Put this part back as it was, and keep the rest of the edit")
+                .accessibilityLabel("Undo \(part.hunk.title)")
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(height: 30)
+        .background { Color.mayuFill }
+
+        Color.clear.frame(height: 4)
+        DiffRows(lines: part.lines)
+        Color.clear.frame(height: 4)
     }
 }

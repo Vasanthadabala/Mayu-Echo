@@ -1074,12 +1074,17 @@ nonisolated enum ProjectAgentTools {
             var matchCount = 0
             var filesWithMatches = 0
             let matchCap = 200
+            // A pattern like `.*name` takes time that grows with the square of a line's length,
+            // which in a minified file is hours. Files that take too long are named instead.
+            let matcher = LineMatcher(query: query, regex: regex, deadline: Date() + searchTimeLimit)
+            var tookTooLong: [String] = []
 
-            for fullPath in files {
+            /// Looks through one file. Returns an answer that ends the search, if there is one.
+            func search(_ fullPath: String) -> String? {
                 let ext = (fullPath as NSString).pathExtension.lowercased()
 
                 if let extensionFilter, !extensionFilter.isEmpty, ext != extensionFilter {
-                    continue
+                    return nil
                 }
 
                 if binaryFileExtensions.contains(ext), !isOneFile {
@@ -1087,7 +1092,7 @@ nonisolated enum ProjectAgentTools {
                         notSearched.append(relativeDisplayPath(fullPath, projectRoot: projectRoot))
                     }
 
-                    continue
+                    return nil
                 }
 
                 guard let data = ProjectFileAccess.boundedData(
@@ -1099,7 +1104,7 @@ nonisolated enum ProjectAgentTools {
                     }
 
                     notSearched.append(relativeDisplayPath(fullPath, projectRoot: projectRoot))
-                    continue
+                    return nil
                 }
 
                 // A NUL byte near the start means it's binary, even with a text-like extension.
@@ -1108,23 +1113,22 @@ nonisolated enum ProjectAgentTools {
                         return "Error: '\(relativePath)' is not a text file, or its text isn't UTF-8, so it wasn't searched."
                     }
 
-                    continue
-                }
-
-                // Most files don't match at all. Checking the whole file first skips splitting
-                // it into lines and matching each one.
-                let fileMatches: Bool
-                if let regex {
-                    fileMatches = regex.firstMatch(in: contents, range: NSRange(contents.startIndex..., in: contents)) != nil
-                } else {
-                    fileMatches = contents.range(of: query, options: .caseInsensitive) != nil
-                }
-
-                guard fileMatches else {
-                    continue
+                    return nil
                 }
 
                 let displayPath = relativeDisplayPath(fullPath, projectRoot: projectRoot)
+                matcher.startFile()
+
+                // Most files don't match at all. Checking the whole file first skips splitting
+                // it into lines and matching each one.
+                guard matcher.matches(contents) else {
+                    if matcher.ranOutOfTime {
+                        tookTooLong.append(displayPath)
+                    }
+
+                    return nil
+                }
+
                 var fileHadMatch = false
 
                 // Where each line starts in the file, in characters, as read_file's char_offset
@@ -1135,15 +1139,12 @@ nonisolated enum ProjectAgentTools {
                     let lineStart = nextLineStart
                     nextLineStart += line.count + (line.last == "\r" ? 0 : 1)
 
-                    let matched: Bool
-                    if let regex {
-                        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-                        matched = regex.firstMatch(in: line, range: range) != nil
-                    } else {
-                        matched = line.range(of: query, options: .caseInsensitive) != nil
-                    }
+                    guard matcher.matches(line) else {
+                        if matcher.ranOutOfTime {
+                            tookTooLong.append(displayPath)
+                            break
+                        }
 
-                    guard matched else {
                         continue
                     }
 
@@ -1151,8 +1152,7 @@ nonisolated enum ProjectAgentTools {
                     if line.count > LargeFileReading.longLineLength {
                         let snippets = LargeFileReading.matchSnippets(
                             in: line,
-                            query: query,
-                            regex: regex,
+                            matcher: matcher,
                             limit: matchCap - matchCount
                         )
 
@@ -1185,11 +1185,35 @@ nonisolated enum ProjectAgentTools {
                     filesWithMatches += 1
                 }
 
+                return nil
+            }
+
+            for fullPath in files {
+                // The user pressed Stop, so nobody is waiting for the answer.
+                if Task.isCancelled {
+                    return "Stopped."
+                }
+
+                // Each file is let go of before the next is read. Otherwise all of them stayed in
+                // memory until the search was over.
+                if let answer = autoreleasepool(invoking: { search(fullPath) }) {
+                    return answer
+                }
+
                 if matchCount >= matchCap {
                     resultLines.append("… stopped at \(matchCap) matches. Narrow the search (add a path or file_extension) for more.")
                     break
                 }
+
+                if matcher.isPastDeadline {
+                    resultLines.append("… stopped after \(Int(searchTimeLimit)) seconds, before every file was searched. Use a simpler pattern, or narrow the search (add a path or file_extension).")
+                    break
+                }
             }
+
+            let slow = tookTooLong.isEmpty
+                ? ""
+                : "\n(The pattern took too long in \(tookTooLong.prefix(5).joined(separator: ", "))\(tookTooLong.count > 5 ? " and \(tookTooLong.count - 5) more" : ""), so matches there may be missing. A pattern without a leading .* is much quicker.)"
 
             guard !resultLines.isEmpty else {
                 let shown = notSearched.sorted().prefix(5).joined(separator: ", ")
@@ -1197,13 +1221,16 @@ nonisolated enum ProjectAgentTools {
                 let skipped = notSearched.isEmpty
                     ? ""
                     : "\n(Not searched, being lock files or very large: \(shown)\(more). Give one as `path` to look inside it.)"
-                return "No matches for '\(query)'." + stoppedEarly + skipped
+                return "No matches for '\(query)'." + stoppedEarly + skipped + slow
             }
 
             let header = "\(matchCount) match\(matchCount == 1 ? "" : "es") in \(filesWithMatches) file\(filesWithMatches == 1 ? "" : "s"):\n"
-            return header + resultLines.joined(separator: "\n") + stoppedEarly
+            return header + resultLines.joined(separator: "\n") + stoppedEarly + slow
         }
     }
+
+    /// How long one search may take in all.
+    private static let searchTimeLimit: TimeInterval = 30
 
     /// Added to a result when the walk stopped at the limit, so "no matches" isn't taken to
     /// mean the whole project.

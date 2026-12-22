@@ -17,6 +17,13 @@ struct SelectableText: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> FittingTextView {
+        let textView = Self.makeTextView()
+        context.coordinator.show(text, in: textView)
+        context.coordinator.highlight(findHighlight, in: textView, textChanged: true)
+        return textView
+    }
+
+    static func makeTextView() -> FittingTextView {
         let textView = FittingTextView(usingTextLayoutManager: false)
         textView.isEditable = false
         textView.isSelectable = true
@@ -32,19 +39,11 @@ struct SelectableText: NSViewRepresentable {
             .cursor: NSCursor.pointingHand
         ]
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textView.textStorage?.setAttributedString(text)
-        context.coordinator.highlight(findHighlight, in: textView, textChanged: true)
         return textView
     }
 
     func updateNSView(_ textView: FittingTextView, context: Context) {
-        // Only when it's really different, so a selection isn't cleared for nothing.
-        let textChanged = textView.textStorage?.isEqual(to: text) != true
-
-        if textChanged {
-            textView.textStorage?.setAttributedString(text)
-        }
-
+        let textChanged = context.coordinator.show(text, in: textView)
         context.coordinator.highlight(findHighlight, in: textView, textChanged: textChanged)
     }
 
@@ -59,6 +58,25 @@ struct SelectableText: NSViewRepresentable {
     final class Coordinator {
         private var last: (text: NSAttributedString, width: CGFloat, size: CGSize)?
         private var highlighted = ""
+        /// The text as it was given to the view. The view's own copy can't be compared with:
+        /// AppKit changes the font of emoji and other scripts in it, so it never matched, and
+        /// text with any was laid out again, and lost its selection, on every update.
+        private var shown = NSAttributedString()
+
+        /// Puts the text in the view, if it's really different.
+        ///
+        /// - Returns: Whether it was.
+        @discardableResult
+        func show(_ text: NSAttributedString, in textView: FittingTextView) -> Bool {
+            guard !shown.isEqual(to: text) else {
+                return false
+            }
+
+            let unchanged = textView.textStorage?.update(from: shown, to: text) ?? 0
+            shown = text
+            textView.redraw(fromCharacter: unchanged)
+            return true
+        }
 
         /// Marks every place the text being looked for appears. The marks are drawn over the
         /// text without changing it, so its size and any selection stay as they are.
@@ -114,16 +132,115 @@ struct SelectableText: NSViewRepresentable {
 
     /// The size the text takes when it wraps at `width`.
     static func size(of text: NSAttributedString, width: CGFloat) -> CGSize {
-        let storage = NSTextStorage(attributedString: text)
-        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        TextMeasurer.shared.size(of: text, width: width)
+    }
+}
+
+/// Lays text out to find its size, away from any view.
+///
+/// It keeps the last text it measured. While a reply streams that's the same text a little
+/// shorter, so only what was added is laid out. Laying out all of a long reply on every update
+/// took most of the main thread's time.
+final class TextMeasurer {
+    static let shared = TextMeasurer()
+
+    private let storage = NSTextStorage()
+    private let layoutManager = NSLayoutManager()
+    private let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+    private var measured = NSAttributedString()
+
+    init() {
         container.lineFragmentPadding = 0
-        let layoutManager = NSLayoutManager()
         layoutManager.addTextContainer(container)
         storage.addLayoutManager(layoutManager)
+    }
+
+    func size(of text: NSAttributedString, width: CGFloat) -> CGSize {
+        if container.size.width != width {
+            container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
+        }
+
+        storage.update(from: measured, to: text)
+        measured = text
         layoutManager.ensureLayout(for: container)
 
         let used = layoutManager.usedRect(for: container)
         return CGSize(width: ceil(used.width), height: ceil(used.height))
+    }
+}
+
+extension NSTextStorage {
+    /// Changes the text from `old`, which is what was last put in, to `new`. What the two start
+    /// with in common is left alone, so it keeps its layout and any selection.
+    ///
+    /// - Returns: How much was left alone, in UTF-16 units.
+    @discardableResult
+    func update(from old: NSAttributedString, to new: NSAttributedString) -> Int {
+        // Not what was last put in after all, so nothing is known to be in common.
+        let shared = length == old.length ? old.sharedPrefixLength(with: new) : 0
+
+        guard shared < length || shared < new.length else {
+            return shared
+        }
+
+        beginEditing()
+        replaceCharacters(
+            in: NSRange(location: shared, length: length - shared),
+            with: new.attributedSubstring(from: NSRange(location: shared, length: new.length - shared))
+        )
+        endEditing()
+        return shared
+    }
+}
+
+extension NSAttributedString {
+    /// How much this and `other` start with that's the same, in both text and style, in UTF-16
+    /// units. Never ends inside a character, like an emoji still being written.
+    func sharedPrefixLength(with other: NSAttributedString) -> Int {
+        let first = string as NSString
+        let second = other.string as NSString
+        let limit = min(first.length, second.length)
+        var shared = 0
+        let chunk = 1_024
+        var firstUnits = [unichar](repeating: 0, count: chunk)
+        var secondUnits = [unichar](repeating: 0, count: chunk)
+
+        while shared < limit {
+            let count = min(chunk, limit - shared)
+            first.getCharacters(&firstUnits, range: NSRange(location: shared, length: count))
+            second.getCharacters(&secondUnits, range: NSRange(location: shared, length: count))
+
+            if let difference = (0..<count).first(where: { firstUnits[$0] != secondUnits[$0] }) {
+                shared += difference
+                break
+            }
+
+            shared += count
+        }
+
+        // Run by run. Through Core Foundation, because making Swift dictionaries of every run's
+        // attributes takes longer than the rest of this together.
+        var position = 0
+
+        while position < shared {
+            var firstRun = CFRange()
+            var secondRun = CFRange()
+            let firstStyle = CFAttributedStringGetAttributes(self, position, &firstRun)
+            let secondStyle = CFAttributedStringGetAttributes(other, position, &secondRun)
+
+            guard CFEqual(firstStyle, secondStyle) else {
+                shared = position
+                break
+            }
+
+            position = min(firstRun.location + firstRun.length, secondRun.location + secondRun.length)
+        }
+
+        for text in [first, second] where shared > 0 && shared < text.length {
+            shared = min(shared, text.rangeOfComposedCharacterSequence(at: shared).location)
+        }
+
+        return shared
     }
 }
 
@@ -132,12 +249,35 @@ final class FittingTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         // A little extra, so rounding never pushes a word onto the next line.
-        textContainer?.containerSize = NSSize(width: newSize.width + 0.5, height: .greatestFiniteMagnitude)
+        let size = NSSize(width: newSize.width + 0.5, height: .greatestFiniteMagnitude)
+
+        // Only for another width. Setting it lays all the text out again, and the view grows with
+        // nearly every line while a reply streams.
+        if let textContainer, textContainer.containerSize != size {
+            textContainer.containerSize = size
+        }
     }
+
+    /// How far a decoration can reach outside the lines of its text, with room to spare.
+    private static let decorationReach: CGFloat = 40
 
     /// Scrolling over the text scrolls the conversation, not this view.
     override func scrollWheel(with event: NSEvent) {
         nextResponder?.scrollWheel(with: event)
+    }
+
+    /// Draws again from the line that `location` is on to the end. The decorations around text
+    /// that changed aren't part of the text, so AppKit doesn't know to draw them again.
+    func redraw(fromCharacter location: Int) {
+        guard location > 0, let layoutManager, let length = textStorage?.length, length > 0 else {
+            needsDisplay = true
+            return
+        }
+
+        let glyph = layoutManager.glyphIndexForCharacter(at: min(location, length) - 1)
+        let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let top = max(0, line.minY + textContainerOrigin.y - Self.decorationReach)
+        setNeedsDisplay(NSRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0)))
     }
 
     /// Draws what attributes can't: rounded backgrounds behind `code`, a rule under large
@@ -145,12 +285,11 @@ final class FittingTextView: NSTextView {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
 
-        guard let layoutManager, let textContainer, let storage = textStorage, storage.length > 0 else {
+        guard let layoutManager, let storage = textStorage, storage.length > 0 else {
             return
         }
 
         let origin = textContainerOrigin
-
         let whole = NSRange(location: 0, length: storage.length)
 
         // Separate attributes, so `code` in a heading or a quote keeps its own background.
@@ -163,6 +302,15 @@ final class FittingTextView: NSTextView {
                 let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
 
                 guard glyphs.length > 0 else {
+                    return
+                }
+
+                // Only what's in the part being drawn. While a reply streams that's its end.
+                let top = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil).minY
+                let bottom = layoutManager.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil).maxY
+
+                guard bottom + origin.y + Self.decorationReach >= rect.minY,
+                      top + origin.y - Self.decorationReach <= rect.maxY else {
                     return
                 }
 

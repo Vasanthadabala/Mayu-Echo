@@ -82,8 +82,12 @@ struct FileEditor: View {
         }
         .task(id: isEnabled) {
             // Picks up the agent's edits, and anyone else's, while the file is on screen.
+            // Not while another app is in front: coming back, it catches up within a moment.
             while isEnabled, !Task.isCancelled {
-                await editor.checkDisk()
+                if NSApp.isActive {
+                    await editor.checkDisk()
+                }
+
                 try? await Task.sleep(for: .seconds(1.5))
             }
         }

@@ -37,6 +37,12 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         self.command = command
     }
 
+    /// It can go away before the command has ended, when its chat is closed just after stopping
+    /// it. `finish` doesn't run then, and the access to the folder was never given back.
+    deinit {
+        accessedDirectory?.stopAccessingSecurityScopedResource()
+    }
+
     var isRunning: Bool {
         lock.withLock { process != nil && exitCode == nil }
     }
@@ -158,7 +164,7 @@ nonisolated final class BackgroundCommand: @unchecked Sendable, Identifiable {
         lock.withLock {
             let total = dropped + bufferCount
             let from = onlyNew ? max(readUpTo, dropped) : dropped
-            let available = String(buffer.suffix(total - from))
+            let available = String(buffer.suffix(max(0, total - from)))
             readUpTo = total
 
             let shown = available.count > limit

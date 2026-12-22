@@ -161,7 +161,7 @@ nonisolated final class HuggingFaceModelDownloader {
             await progress(downloadProgress(completedBytes: completedDownloadSize, totalBytes: totalDownloadSize))
         }
 
-        try writeManifest(info: info, model: model, files: files.map(\.filename), directory: directory)
+        try writeManifest(info: info, model: model, files: files.map(\.filename))
         await progress(DownloadProgress(fraction: 1, completedBytes: totalDownloadSize, totalBytes: totalDownloadSize))
         return directory
     }
@@ -439,8 +439,7 @@ nonisolated final class HuggingFaceModelDownloader {
     private func writeManifest(
         info: HuggingFaceModelInfo,
         model: LLMModel,
-        files: [String],
-        directory: URL
+        files: [String]
     ) throws {
         let manifest = HuggingFaceModelManifest(
             repository: model.repository,
