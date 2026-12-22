@@ -3,8 +3,8 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// What's being written but hasn't been sent. Kept for the whole window, so it's still there
-/// after visiting another screen.
+/// What's being written but hasn't been sent. Kept with the chat's session, so it's still
+/// there after visiting another screen, and the same in every window the chat is open in.
 final class ComposerDraft: ObservableObject {
     @Published var text = ""
     @Published var attachments: [MessageAttachment] = []
@@ -52,6 +52,8 @@ struct MessageComposer: View {
     @State private var dismissedText: String?
     @State private var isDropTargeted = false
     @Environment(\.showSettings) private var showSettings
+    /// Whether this is the window in use. The chat may be open in others too.
+    @Environment(\.appearsActive) private var isWindowInUse
 
     private static let maximumAttachments = 8
 
@@ -317,9 +319,10 @@ struct MessageComposer: View {
     // MARK: - Suggestions
 
     /// What to suggest for the text being typed. Empty when there's nothing to suggest, which
-    /// also hides the list.
+    /// also hides the list. Only in the window it's typed in: others with the chat show the
+    /// same text.
     private var currentSuggestions: [ComposerSuggestion] {
-        guard message != dismissedText else {
+        guard isWindowInUse, message != dismissedText else {
             return []
         }
 

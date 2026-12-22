@@ -90,6 +90,8 @@ Models run on your Mac (MLX or llama.cpp), on a local server such as Ollama, or 
 - **Sent messages.** In an empty message box, ↑ brings back the last message you sent in the chat,
   and ↑ again the one before. ↓ comes back, ending with the empty box. Once you change the text,
   the arrows move the cursor as usual.
+- **Windows.** A chat can be open in several windows (⇧⌘N opens another), which share its
+  conversation, its agent and what you're writing. Closing one leaves the agent working in the others.
 - **Settings** (⌘, or Settings at the bottom of the sidebar) opens over the window: sections on the
   left with a search field, and each setting with what it does on the right.
 
@@ -187,9 +189,9 @@ menu):
 - **Background commands.** Long-running commands, like a dev server or a watcher, can run in the
   background (`run_in_background`). The agent gets an ID at once, reads the output when it wants
   (`read_background_output`), and stops the command when it's done (`stop_background_command`).
-  They show in Background tasks with a stop button, and stop when the chat is cleared, its window
-  closes or the app quits. Closing a window or quitting asks first while anything is still running
-  or a message is waiting to be sent.
+  They show in Background tasks with a stop button, and stop when the chat is cleared, the last
+  window with the chat closes or the app quits. Closing that window or quitting asks first while
+  anything is still running or a message is waiting to be sent.
 - **Searching by meaning.** Besides searching for exact text, the agent can search the project by
   meaning (`semantic_search`), for questions like "where are API keys stored?". Mayu Echo builds the
   index on your Mac when a project opens, with Apple's on-device sentence embeddings mixed with

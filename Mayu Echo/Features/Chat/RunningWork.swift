@@ -79,24 +79,29 @@ extension RunningWork {
     }
 }
 
-/// Asks before the window it's in closes. Add it to the background of the window's content.
+/// Asks before the window it's in closes, and says when it does. Add it to the background of
+/// the window's content.
 struct WindowCloseConfirmation: NSViewRepresentable {
     /// Whether the window may close. Asked each time it's about to.
     let shouldClose: () -> Bool
+    /// Called as the window closes.
+    let willClose: () -> Void
 
     func makeNSView(context: Context) -> NSView {
-        GuardView(shouldClose: shouldClose)
+        GuardView(shouldClose: shouldClose, willClose: willClose)
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {}
 
     private final class GuardView: NSView {
         private let shouldClose: () -> Bool
+        private let willClose: () -> Void
         /// A window doesn't keep its delegate, so this does.
         private var delegate: WindowCloseDelegate?
 
-        init(shouldClose: @escaping () -> Bool) {
+        init(shouldClose: @escaping () -> Bool, willClose: @escaping () -> Void) {
             self.shouldClose = shouldClose
+            self.willClose = willClose
             super.init(frame: .zero)
         }
 
@@ -114,7 +119,9 @@ struct WindowCloseConfirmation: NSViewRepresentable {
                     return
                 }
 
-                let delegate = WindowCloseDelegate(original: window.delegate, shouldClose: self.shouldClose)
+                let delegate = WindowCloseDelegate(
+                    original: window.delegate, shouldClose: self.shouldClose, willClose: self.willClose
+                )
                 self.delegate = delegate
                 window.delegate = delegate
             }
@@ -122,15 +129,21 @@ struct WindowCloseConfirmation: NSViewRepresentable {
     }
 }
 
-/// Answers whether the window should close, and passes everything else on to the delegate
-/// SwiftUI gave the window, which still runs it.
+/// Answers whether the window should close, notices when it does, and passes everything else
+/// on to the delegate SwiftUI gave the window, which still runs it.
 final class WindowCloseDelegate: NSObject, NSWindowDelegate {
     private weak var original: (any NSWindowDelegate)?
     private let shouldClose: () -> Bool
+    private let willClose: () -> Void
 
-    init(original: (any NSWindowDelegate)?, shouldClose: @escaping () -> Bool) {
+    init(
+        original: (any NSWindowDelegate)?,
+        shouldClose: @escaping () -> Bool,
+        willClose: @escaping () -> Void
+    ) {
         self.original = original
         self.shouldClose = shouldClose
+        self.willClose = willClose
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -140,6 +153,11 @@ final class WindowCloseDelegate: NSObject, NSWindowDelegate {
         }
 
         return shouldClose()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        willClose()
+        original?.windowWillClose?(notification)
     }
 
     override func responds(to selector: Selector!) -> Bool {

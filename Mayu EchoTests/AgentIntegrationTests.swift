@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PDFKit
 import SwiftData
@@ -2027,6 +2028,7 @@ struct AgentTests {
         try context.save()
 
         let sessions = WindowSessions()
+        defer { sessions.close() }
         let busySession = sessions.session(for: busy, in: .code)
         busySession.viewModel.configure(item: busy, modelContext: context)
         busySession.viewModel.selectedModel = first.config.asLLMModel
@@ -2058,6 +2060,7 @@ struct AgentTests {
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         let sessions = WindowSessions()
+        defer { sessions.close() }
         let blank = sessions.session(for: nil, in: .chat)
         let chat = Item(timestamp: Date(), title: "New chat 1")
         container.mainContext.insert(chat)
@@ -2065,6 +2068,222 @@ struct AgentTests {
 
         #expect(sessions.session(for: chat, in: .chat) === blank)
         #expect(sessions.session(for: nil, in: .chat) !== blank)
+    }
+
+    // MARK: The same chat in two windows
+
+    /// What's sent in one window shows in the other, and joins the agent that's already
+    /// working instead of starting a second one.
+    @Test func aChatInTwoWindowsHasOneAgent() async throws {
+        let first = try Session(script: [.hang, .hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+
+        let session = window.session(for: chat, in: .code)
+        session.viewModel.configure(item: chat, modelContext: context)
+        session.viewModel.selectedModel = first.config.asLLMModel
+        session.viewModel.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+
+        // As the other window does when the chat is opened in it.
+        let otherSession = other.session(for: chat, in: .code)
+        otherSession.viewModel.configure(item: chat, modelContext: context)
+        #expect(otherSession === session, "The other window made a copy of the chat")
+        #expect(otherSession.viewModel.isGenerating, "Opening it in another window hid or stopped the reply")
+        #expect(other.status(for: .code).activity(for: chat) == .working)
+
+        otherSession.viewModel.send("/plan")
+        #expect(session.viewModel.queuedPrompts.map(\.text) == ["/plan"])
+        #expect(ScriptedProvider.requests.count == 1, "A second agent started in the same chat")
+
+        session.viewModel.cancel()
+        #expect(!otherSession.viewModel.isGenerating)
+    }
+
+    /// Each window drops what it's done with, but never for the others.
+    @Test func droppingAnIdleChatLeavesItInTheOtherWindow() async throws {
+        let first = try Session(script: [])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        weak var session: AgentSession?
+
+        do {
+            let shared = window.session(for: chat, in: .code)
+            #expect(other.session(for: chat, in: .code) === shared)
+            session = shared
+        }
+
+        // Another chat is opened in the first window, long enough ago for idle ones to go.
+        _ = window.session(for: nil, in: .code)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session != nil, "One window dropped a chat the other still shows")
+        #expect(other.session(for: chat, in: .code) === session)
+        #expect(window.session(for: chat, in: .code) === session, "Coming back made a copy")
+
+        // Once neither shows it, it goes.
+        _ = window.session(for: nil, in: .code)
+        _ = other.session(for: nil, in: .code)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(session == nil)
+    }
+
+    /// Closing one of two windows leaves the work going in the other, without asking. Closing
+    /// the last one asks, then stops it.
+    @Test func onlyClosingTheLastWindowStopsAChat() async throws {
+        let first = try Session(script: [.hang, .hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let alone = Item(timestamp: Date(), title: "Alone", parentProjectPath: chat.parentProjectPath)
+        context.insert(alone)
+        try context.save()
+
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        let shared = window.session(for: chat, in: .code).viewModel
+        _ = other.session(for: chat, in: .code)
+        let single = window.session(for: alone, in: .code).viewModel
+
+        for (viewModel, item) in [(shared, chat), (single, alone)] {
+            viewModel.configure(item: item, modelContext: context)
+            viewModel.selectedModel = first.config.asLLMModel
+            viewModel.send("Wait")
+        }
+
+        shared.send("/plan")
+        try await first.wait("both requests") { ScriptedProvider.requests.count == 2 }
+
+        #expect(window.runningWork == RunningWork(busyChats: 1), "It should only count the chat nobody else has")
+        #expect(other.runningWork == RunningWork())
+
+        // Both are still around, as they are when every window is closed at once.
+        window.close()
+        #expect(!single.isGenerating, "Closing the only window with a chat left its agent working")
+        #expect(shared.isGenerating, "Closing one window stopped the other's agent")
+        #expect(shared.queuedPrompts.count == 1)
+        #expect(other.status(for: .code).activity(for: chat) == .working)
+        #expect(other.runningWork == RunningWork(busyChats: 1, queuedMessages: 1))
+
+        other.close()
+        #expect(!shared.isGenerating, "Closing the last window left the agent working")
+    }
+
+    /// Work left going in the background of a window counts as that window's too.
+    @Test func aChatWorkingInTheBackgroundKeepsGoingWhenTheWindowShowingItCloses() async throws {
+        let first = try Session(script: [.hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        let session = window.session(for: chat, in: .code).viewModel
+        session.configure(item: chat, modelContext: context)
+        session.selectedModel = first.config.asLLMModel
+        session.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+
+        _ = window.session(for: nil, in: .code)
+        _ = other.session(for: chat, in: .code)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(other.runningWork == RunningWork())
+
+        other.close()
+        #expect(session.isGenerating)
+        #expect(window.status(for: .code).activity(for: chat) == .working)
+    }
+
+    @Test func deletingAChatEndsItInEveryWindow() async throws {
+        let first = try Session(script: [.hang])
+        let context = first.container.mainContext
+        let chat = try #require(try context.fetch(FetchDescriptor<Item>()).first)
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        let session = window.session(for: chat, in: .code)
+        let viewModel = session.viewModel
+        viewModel.configure(item: chat, modelContext: context)
+        viewModel.selectedModel = first.config.asLLMModel
+        viewModel.send("Wait")
+        try await first.wait("the request") { ScriptedProvider.requests.count == 1 }
+        // Text that hasn't been sent would keep a session that was only idle.
+        session.draft.text = "Not sent"
+        #expect(other.session(for: chat, in: .code) === session)
+
+        window.end(chats: [chat.persistentModelID], modelContext: context)
+        #expect(!viewModel.isGenerating)
+        #expect(viewModel.messages.isEmpty)
+        #expect(other.status(for: .code).busyChats.isEmpty)
+        #expect(other.shownChatID(in: .code) == nil)
+        #expect(other.session(for: chat, in: .code) !== session, "The other window kept a deleted chat")
+    }
+
+    /// Two windows can each be starting a different chat, in the same project too.
+    @Test func blankPagesAreNotShared() throws {
+        let container = try ModelContainer(
+            for: Item.self, ChatMessageRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let context = container.mainContext
+        let project = Item(timestamp: Date(), title: "app", isProject: true, projectPath: "/a/app")
+        let second = Item(timestamp: Date(), title: "web", isProject: true, projectPath: "/a/web")
+        context.insert(project)
+        context.insert(second)
+        try context.save()
+
+        let (window, other) = (WindowSessions(), WindowSessions())
+        defer { [window, other].forEach { $0.close() } }
+        #expect(window.session(for: nil, in: .chat) !== other.session(for: nil, in: .chat))
+
+        let page = window.session(for: project, in: .code)
+        let otherPage = other.session(for: project, in: .code)
+        page.viewModel.configure(item: project, modelContext: context)
+        #expect(page !== otherPage)
+
+        // What's written moves between projects in its own window only.
+        page.draft.text = "Fix the login"
+        otherPage.draft.text = "Something else"
+        window.moveDraft(from: project, to: second)
+        #expect(window.session(for: second, in: .code).draft.text == "Fix the login")
+        #expect(other.session(for: second, in: .code).draft.isEmpty)
+        #expect(otherPage.draft.text == "Something else")
+
+        // Once its first message makes a chat, that chat is shared like any other. Also before
+        // the window that started it is drawn again.
+        let chat = Item(timestamp: Date(), title: "New chat 1", parentProjectPath: "/a/app")
+        context.insert(chat)
+        try context.save()
+        page.viewModel.configure(item: chat, modelContext: context)
+        #expect(other.session(for: chat, in: .code) === page)
+        #expect(window.session(for: chat, in: .code) === page)
+        #expect(window.session(for: project, in: .code) !== page)
+        #expect(other.session(for: project, in: .code) === otherPage)
+        #expect(otherPage.draft.text == "Something else")
+    }
+
+    @Test func aClosingWindowSaysSo() {
+        final class Original: NSObject, NSWindowDelegate {
+            var closed = false
+            func windowWillClose(_ notification: Notification) { closed = true }
+        }
+
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let original = Original()
+        var mayClose = false
+        var closed = false
+        let delegate = WindowCloseDelegate(
+            original: original, shouldClose: { mayClose }, willClose: { closed = true }
+        )
+        window.delegate = delegate
+
+        window.performClose(nil)
+        #expect(!closed && !original.closed)
+
+        mayClose = true
+        window.performClose(nil)
+        #expect(closed)
+        #expect(original.closed, "SwiftUI has to hear about it too")
     }
 
     @Test func onlyOneSessionUsesALocalModelAtATime() async throws {

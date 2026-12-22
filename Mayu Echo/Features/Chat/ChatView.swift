@@ -10,7 +10,7 @@ import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// One chat, its agent, and any unsent text.
+/// One chat, its agent, and any unsent text. Every window the chat is open in shows this one.
 final class AgentSession {
     /// Has its own API connection, so it can't cut off another session's reply.
     let viewModel: ChatSessionViewModel
@@ -32,9 +32,9 @@ final class AgentSession {
             || viewModel.backgroundCommands.contains(where: \.isRunning)
     }
 
-    /// When it's dropped or its window closes. A running turn holds the view model, so without
-    /// this it would keep streaming, editing files and running commands with nothing to show
-    /// or stop it. Only idle sessions are dropped while the window is open.
+    /// When the last window that has it drops it or closes. A running turn holds the view
+    /// model, so without this it would keep streaming, editing files and running commands with
+    /// nothing to show or stop it. Open windows only drop idle sessions.
     isolated deinit {
         viewModel.cancel()
         viewModel.stopAllBackgroundCommands()
@@ -43,7 +43,11 @@ final class AgentSession {
 
 /// A window's agents. Each chat that's open, or still has work, has its own session, so a
 /// reply keeps going while another chat, screen, or side of the sidebar is shown. A reply
-/// ends only when the user stops it, deletes its chat, or closes the window.
+/// ends only when the user stops it, deletes its chat, or closes the last window that has it.
+///
+/// Windows with the same chat share its session, so they show the same conversation and only
+/// one agent works in it. The session ends when none of them has it any more. Blank pages
+/// aren't shared, since each window can be starting a different chat.
 ///
 /// It publishes nothing itself, so streaming a reply doesn't redraw the window.
 final class WindowSessions: ObservableObject {
@@ -60,6 +64,12 @@ final class WindowSessions: ObservableObject {
     /// comes back to the same session.
     private var shown: [SidebarMode: Key] = [:]
     private var isRemovalScheduled = false
+    /// The sessions of every open window, to find the ones they share.
+    private static let openWindows = NSHashTable<WindowSessions>.weakObjects()
+
+    init() {
+        Self.openWindows.add(self)
+    }
 
     func status(for mode: SidebarMode) -> AgentStatus {
         switch mode {
@@ -68,7 +78,7 @@ final class WindowSessions: ObservableObject {
         }
     }
 
-    /// The session for `item`, made if there isn't one: a chat, a project's blank page, or
+    /// The session for `item`, made if no window has one: a chat, a project's blank page, or
     /// nil for a blank page in Chat.
     ///
     /// Called while the window is drawn, so it never stops or drops a session right away
@@ -86,10 +96,27 @@ final class WindowSessions: ObservableObject {
             return session
         }
 
-        let session = AgentSession(models: sessions.values.first?.viewModel.availableModels)
+        let session = item.flatMap(sessionInAnotherWindow)
+            ?? AgentSession(models: sessions.values.first?.viewModel.availableModels)
         sessions[key] = session
         status(for: mode).follow(session.viewModel)
         return session
+    }
+
+    /// The session another window has for a chat. Nil for a project, because its blank page
+    /// isn't shared.
+    private func sessionInAnotherWindow(for chat: Item) -> AgentSession? {
+        guard !chat.isProject else {
+            return nil
+        }
+
+        let id = chat.persistentModelID
+
+        // A chat just started on a blank page is still kept as that page's until its window is
+        // drawn again, so this also looks at which chat each session is in.
+        return Self.openWindows.allObjects.lazy.flatMap(\.sessions).first { key, session in
+            key.itemID == id || session.viewModel.activeChatID == id
+        }?.value
     }
 
     /// The chat that the session last shown on `mode`'s side is in, if any.
@@ -97,36 +124,56 @@ final class WindowSessions: ObservableObject {
         shown[mode].flatMap { sessions[$0] }?.viewModel.activeChatID
     }
 
-    /// Stops and drops the sessions of chats being deleted, so an agent can't keep writing
-    /// to them.
+    /// Stops and drops the sessions of chats being deleted, in every window, so an agent
+    /// can't keep writing to them.
     func end(chats ids: Set<PersistentIdentifier>, modelContext: ModelContext) {
-        for (key, session) in sessions {
+        for (key, session) in Self.openWindows.allObjects.flatMap(\.sessions) {
             let isDeleted = [key.itemID, session.viewModel.activeChatID]
                 .contains { $0.map(ids.contains) == true }
 
             if isDeleted {
                 session.viewModel.configure(item: nil, modelContext: modelContext)
-                remove(key)
+                Self.removeFromEveryWindow(session)
             }
         }
     }
 
-    /// Stops and drops the sessions of chats deleted somewhere else, such as in another
-    /// window. Their agents would otherwise keep working with nothing to show or stop them.
+    /// Stops and drops the sessions of chats that were deleted without `end`. Their agents
+    /// would otherwise keep working with nothing to show or stop them.
     func endDeletedChats() {
-        for (key, session) in sessions where session.viewModel.isChatDeleted {
+        for session in sessions.values where session.viewModel.isChatDeleted {
             session.viewModel.detachFromDeletedChat()
-            remove(key)
+            Self.removeFromEveryWindow(session)
         }
     }
 
-    /// What closing the window would stop.
+    private static func removeFromEveryWindow(_ session: AgentSession) {
+        for window in openWindows.allObjects {
+            for (key, other) in window.sessions where other === session {
+                window.remove(key)
+            }
+        }
+    }
+
+    /// What closing the window would stop: work in chats that no other window has.
     var runningWork: RunningWork {
-        RunningWork(in: sessions.values.map(\.viewModel))
+        let elsewhere = Self.openWindows.allObjects.filter { $0 !== self }.flatMap(\.sessions.values)
+        let onlyHere = sessions.values.filter { session in !elsewhere.contains { $0 === session } }
+        return RunningWork(in: onlyHere.map(\.viewModel))
+    }
+
+    /// Lets go of every session as the window closes. Those another window has carry on there,
+    /// and the rest stop.
+    ///
+    /// SwiftUI can take a while to let go of a closed window. Closing them all at once would
+    /// otherwise count the first as still showing its chats, and stop them without asking.
+    func close() {
+        Self.openWindows.remove(self)
+        sessions.keys.forEach(remove)
     }
 
     /// Takes an unsent message along to another project's blank page, unless one is already
-    /// being written there.
+    /// being written there. Only this window's pages.
     func moveDraft(from project: Item, to other: Item) {
         let from = session(for: project, in: .code).draft
         let to = session(for: other, in: .code).draft
@@ -184,8 +231,9 @@ final class WindowSessions: ObservableObject {
         }
     }
 
-    /// Drops sessions nobody is looking at that have nothing left to do. A finished reply's
-    /// session goes the next time another chat is opened.
+    /// Drops sessions that aren't on screen here and have nothing left to do. A finished
+    /// reply's session goes the next time another chat is opened. One that another window has
+    /// stays there.
     private func removeIdleSessions() {
         let kept = Set(shown.values)
 
@@ -441,13 +489,16 @@ struct ChatView: View {
         ZStack {
             WindowCommandRegistrar(center: windowCommands)
 
-            WindowCloseConfirmation { [weak sessions] in
-                sessions?.runningWork.confirmStopping(
-                    title: { "Close this window while \($0)?" },
-                    action: "Closing it",
-                    button: "Close"
-                ) ?? true
-            }
+            WindowCloseConfirmation(
+                shouldClose: { [weak sessions] in
+                    sessions?.runningWork.confirmStopping(
+                        title: { "Close this window while \($0)?" },
+                        action: "Closing it",
+                        button: "Close"
+                    ) ?? true
+                },
+                willClose: { [weak sessions] in sessions?.close() }
+            )
         }
     }
 
