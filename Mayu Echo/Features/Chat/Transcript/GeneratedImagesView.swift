@@ -66,11 +66,7 @@ private struct PictureAbout: View {
             } label: {
                 HStack(spacing: 5) {
                     Text("About this picture")
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .accessibilityHidden(true)
+                    DisclosureChevron(isExpanded: isExpanded)
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(isHovered || isExpanded ? Color.mayuSecondary : Color.mayuTertiary)

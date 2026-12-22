@@ -69,6 +69,8 @@ struct ProjectInspector: View {
     /// The window keeps each project's terminal, so its shell carries on while this panel
     /// is hidden. The shell only starts once the terminal is shown, which needs a project.
     @EnvironmentObject private var terminals: TerminalSessions
+    /// Likewise the commit message, the open file and the open folders.
+    @EnvironmentObject private var panelStates: ProjectPanelStates
 
     init(
         panel: Binding<ProjectPanel?>,
@@ -136,6 +138,33 @@ struct ProjectInspector: View {
             if panel == .terminal {
                 hasShownTerminal = true
             }
+
+            releaseHiddenFocus()
+        }
+        .onChange(of: reviewedEdit?.id) { releaseHiddenFocus() }
+    }
+
+    /// Takes the keyboard away from an editor or terminal that was just hidden. Hiding a view
+    /// doesn't, so what the user typed next went into a file, or a shell, they couldn't see.
+    private func releaseHiddenFocus() {
+        guard let window = NSApp.keyWindow,
+              let view = window.firstResponder as? NSView else {
+            return
+        }
+
+        let isTabHidden: Bool
+
+        if view is ShellTerminalView {
+            isTabHidden = panel != .terminal
+        } else if view.enclosingScrollView?.documentView is CodeTextView {
+            // The file's text, or its Find bar.
+            isTabHidden = panel != .files
+        } else {
+            return
+        }
+
+        if isTabHidden || reviewedEdit != nil {
+            window.makeFirstResponder(nil)
         }
     }
 
@@ -165,7 +194,9 @@ struct ProjectInspector: View {
                 }
 
                 if let projectPath {
-                    ChangesPanel(changes: changes, generateCommitMessage: generateCommitMessage)
+                    let state = panelStates.state(projectPath: projectPath)
+
+                    ChangesPanel(changes: changes, state: state, generateCommitMessage: generateCommitMessage)
                         .modifier(Concealed(isConcealed: panel != .changes))
 
                     if hasShownFiles {
@@ -173,7 +204,9 @@ struct ProjectInspector: View {
                             projectPath: projectPath,
                             bookmarkData: bookmarkData,
                             changedPaths: changes.snapshot.files.map(\.path),
-                            codeAssistant: codeAssistant
+                            codeAssistant: codeAssistant,
+                            state: state,
+                            editor: state.editor
                         )
                             .modifier(Concealed(isConcealed: panel != .files))
                     }
@@ -191,37 +224,48 @@ struct ProjectInspector: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
+    private static let newTabTitle = "New tab"
+
     /// The open tabs, then a new tab when it's shown, then the panel's own buttons.
     private var tabBar: some View {
-        HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(shownTabs) { item in
-                        PanelTab(
-                            title: item.rawValue,
-                            systemImage: item.systemImage,
-                            help: item.help,
-                            isSelected: item == panel,
-                            select: { panel = item },
-                            close: { closeTab(item) }
-                        )
-                    }
+        HStack(spacing: 4) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(shownTabs) { item in
+                            PanelTab(
+                                title: item.rawValue,
+                                systemImage: item.systemImage,
+                                help: item.help,
+                                isSelected: item == panel,
+                                select: { panel = item },
+                                close: { closeTab(item) }
+                            )
+                            .id(item.rawValue)
+                        }
 
-                    if panel == nil {
-                        PanelTab(
-                            title: "New tab",
-                            systemImage: "plus",
-                            help: "Open \(ListFormatter.localizedString(byJoining: availablePanels.map(\.rawValue)))",
-                            isSelected: true,
-                            select: {},
-                            close: closeNewTab
-                        )
+                        if panel == nil {
+                            PanelTab(
+                                title: Self.newTabTitle,
+                                systemImage: "plus",
+                                help: "Open \(ListFormatter.localizedString(byJoining: availablePanels.map(\.rawValue)))",
+                                isSelected: true,
+                                select: {},
+                                close: closeNewTab
+                            )
+                            .id(Self.newTabTitle)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                // With more tabs than fit, the open one stays in view.
+                .onChange(of: panel, initial: true) {
+                    withAnimation(.mayuSmooth) {
+                        proxy.scrollTo(panel?.rawValue ?? Self.newTabTitle)
                     }
                 }
-                .padding(.vertical, 1)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .scrollClipDisabled()
 
             if panel != nil {
                 IconButton("New tab", systemImage: "plus", size: 26) {
@@ -299,9 +343,9 @@ private struct PanelTab: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button(action: select) {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     Image(systemName: systemImage)
                         .font(.system(size: 12, weight: .medium))
                     Text(title)
@@ -328,8 +372,9 @@ private struct PanelTab: View {
             .help("Close \(title)")
             .accessibilityLabel("Close \(title)")
         }
-        .padding(.leading, 11)
-        .padding(.trailing, 6)
+        // Snug, so Changes, Files and Terminal fit beside the buttons at the panel's usual width.
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
         .frame(height: 30)
         .background {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -340,8 +385,8 @@ private struct PanelTab: View {
     }
 }
 
-/// Hides a view without removing it, so it keeps its state: not drawn, clickable, focusable,
-/// or read by VoiceOver.
+/// Hides a view without removing it, so it keeps its state: not drawn, clickable, or read by
+/// VoiceOver. An AppKit view that has the keyboard keeps it (see `releaseHiddenFocus`).
 ///
 /// A hidden view is also put below the others. Its AppKit views, like a scroll view, still
 /// catch clicks while they're on top, even when SwiftUI is told to let them through.
@@ -498,7 +543,7 @@ private struct AppliedHunkSection: View {
             .padding(.leading, 12)
             .padding(.trailing, 4)
             .frame(height: 30)
-            .background(Color.mayuFill)
+            .background { Color.mayuFill }
 
             VStack(spacing: 0) {
                 DiffRows(lines: hunk.diffLines)

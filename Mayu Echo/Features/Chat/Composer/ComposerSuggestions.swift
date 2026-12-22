@@ -27,8 +27,8 @@ nonisolated struct MentionCandidate: Hashable, Sendable {
 
     /// Everything that can be mentioned in a project. Folders come from the files' paths, so
     /// this only has to read the project once.
-    static func all(projectPath: String, bookmarkData: Data?) -> [MentionCandidate] {
-        let files = ProjectFileAccess.allFiles(under: projectPath, bookmarkData: bookmarkData)
+    static func all(projectPath: String, bookmarkData: Data?, limit: Int = 3_000) -> [MentionCandidate] {
+        let files = ProjectFileAccess.allFiles(under: projectPath, bookmarkData: bookmarkData, limit: limit)
             .map { ProjectFileAccess.relativePath($0.path, projectRoot: projectPath) }
         var folders = Set<String>()
 

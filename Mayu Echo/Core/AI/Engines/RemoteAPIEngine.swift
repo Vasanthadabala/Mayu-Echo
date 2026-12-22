@@ -90,8 +90,8 @@ actor RemoteAPIEngine: LLMEngine {
             let secret = APIProviderCatalog.apiKey(for: config)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-            // Ollama, LM Studio, and similar servers on this Mac don't use keys.
-            guard !secret.isEmpty || config.isLocalServer else {
+            // Ollama, LM Studio, and other servers people run themselves often don't use keys.
+            guard !secret.isEmpty || !config.requiresKey else {
                 throw LLMEngineError.missingAPIKey(config.name)
             }
 
@@ -205,6 +205,11 @@ actor RemoteAPIEngine: LLMEngine {
                 continue
             }
 
+            // Nothing was sent to sign in with, so that's what to fix.
+            if http.statusCode == 401, request.apiKey.isEmpty {
+                throw LLMEngineError.missingAPIKey(request.config.name)
+            }
+
             if Self.isContextOverflow(message, statusCode: http.statusCode) {
                 throw LLMEngineError.contextOverflow(message)
             }
@@ -228,7 +233,8 @@ actor RemoteAPIEngine: LLMEngine {
         return [
             "prompt is too long", "context length", "context window", "context_length_exceeded",
             "too many tokens", "input is too long", "maximum context", "exceeds the maximum number of tokens",
-            "input token count"
+            // llama.cpp's server, and LM Studio's.
+            "input token count", "context size", "context the overflows", "exceed_context_size"
         ].contains { text.contains($0) }
     }
 
@@ -386,18 +392,100 @@ actor RemoteAPIEngine: LLMEngine {
     /// Whether an error sent partway through a reply is the server's own trouble (overloaded,
     /// or a fault upstream), so the same request is worth sending again.
     static func isServerFault(_ json: [String: Any]) -> Bool {
-        guard let error = json["error"] as? [String: Any] else {
-            return false
-        }
+        // The Responses API puts the kind in `code`, and an error event has it at the top.
+        let error = json["error"] as? [String: Any] ?? json
+        let kinds = [error["type"], error["code"]].compactMap { $0 as? String }
 
-        if let type = error["type"] as? String,
-           ["overloaded_error", "api_error", "server_error", "service_unavailable", "internal_server_error",
-            "rate_limit_error", "rate_limit_exceeded", "timeout_error"].contains(type) {
+        if kinds.contains(where: [
+            "overloaded_error", "api_error", "server_error", "service_unavailable", "internal_server_error",
+            "rate_limit_error", "rate_limit_exceeded", "timeout_error"
+        ].contains) {
             return true
         }
 
         let code = (error["code"] as? Int) ?? (error["code"] as? String).flatMap(Int.init)
         return code.map(mayPass(statusCode:)) ?? false
+    }
+
+    /// What to throw for an error sent partway through a reply.
+    static func streamError(in json: [String: Any], fallback: String) -> LLMEngineError {
+        let message = errorMessage(in: json) ?? fallback
+
+        // The server's own trouble is worth another try; a request it can't accept isn't.
+        if isServerFault(json) {
+            return .serverBusy(message)
+        }
+
+        // Some servers only count the tokens once the reply has started.
+        return isContextOverflow(message, statusCode: 400) ? .contextOverflow(message) : .apiError(message)
+    }
+
+    /// Why a reply ended, when it wasn't because it was done.
+    enum StopReason: Equatable {
+        case reachedLimit
+        case filtered
+        case refused
+        /// The model wrote a tool call the server couldn't read, or the server gave up.
+        case broken
+
+        /// Reads the reason in either format. Nil for an ordinary ending. Gemini adds its own
+        /// reason after the usual one, as in "content_filter: RECITATION".
+        init?(_ reason: Any?) {
+            guard let reason = (reason as? String)?.lowercased() else {
+                return nil
+            }
+
+            if ["length", "max_tokens", "model_context_window_exceeded"].contains(reason) {
+                self = .reachedLimit
+            } else if reason.contains("malformed_function_call") || reason == "error" {
+                self = .broken
+            } else if reason.hasPrefix("content_filter") {
+                self = .filtered
+            } else if reason == "refusal" {
+                self = .refused
+            } else {
+                return nil
+            }
+        }
+
+        var error: LLMEngineError {
+            switch self {
+            case .reachedLimit, .broken:
+                return .replyCutOff("The provider stopped responding partway through.")
+            case .filtered:
+                return .apiError("The provider’s content filter stopped this reply.")
+            case .refused:
+                return .apiError("The model declined to answer this. Try rephrasing it, or choose another model.")
+            }
+        }
+    }
+
+    /// What a server sent instead of a stream of events, kept short.
+    private struct UnexpectedReply {
+        private(set) var hasEvents = false
+        private var text = ""
+
+        mutating func add(_ line: String) {
+            if line.hasPrefix("data:") {
+                hasEvents = true
+                text = ""
+            } else if !hasEvents, text.utf8.count < 8_000,
+                      !line.hasPrefix(":"), !line.hasPrefix("event:"), !line.hasPrefix("id:"), !line.hasPrefix("retry:") {
+                text += line + "\n"
+            }
+        }
+
+        /// Throws if the server answered, but not with a reply. A wrong address does that: a
+        /// web page, or an error sent as if it had worked.
+        func check() throws {
+            guard !hasEvents else {
+                return
+            }
+
+            let hint = "Check the connection’s base URL in Models. Most end in /v1."
+            let reason = RemoteAPIEngine.explanation(in: text).map { "The server said: \(NetworkRetry.brief($0))" }
+            throw LLMEngineError.apiError("\(reason ?? "The server answered, but not with a reply.") \(hint)")
+        }
     }
 
     static func errorMessage(in json: [String: Any]) -> String? {
@@ -461,9 +549,12 @@ actor RemoteAPIEngine: LLMEngine {
         var replyFields = OpenAIReplyFields()
         var filter = ToolAwareStreamFilter()
         var hasThought = false
+        var unexpected = UnexpectedReply()
+        var stopReason: StopReason?
 
         for try await line in bytes.eventStreamLines {
             try Task.checkCancellation()
+            unexpected.add(line)
 
             guard let json = Self.eventJSON(from: line) else {
                 if line.hasPrefix("data:"), line.hasSuffix("[DONE]") {
@@ -474,7 +565,7 @@ actor RemoteAPIEngine: LLMEngine {
 
             // Servers can fail partway through, after the response already started as a 200.
             if json["error"] != nil, let message = Self.errorMessage(in: json) {
-                throw Self.isServerFault(json) ? LLMEngineError.serverBusy(message) : LLMEngineError.apiError(message)
+                throw Self.streamError(in: json, fallback: message)
             }
 
             // Usage usually comes in its own event with no choices.
@@ -489,8 +580,12 @@ actor RemoteAPIEngine: LLMEngine {
                 continue
             }
 
-            if choice["finish_reason"] as? String == "length" {
-                continuation.yield(.reachedTokenLimit)
+            if let reason = StopReason(choice["finish_reason"]) {
+                stopReason = reason
+
+                if reason == .reachedLimit {
+                    continuation.yield(.reachedTokenLimit)
+                }
             }
 
             guard let delta = choice["delta"] as? [String: Any] else {
@@ -533,8 +628,15 @@ actor RemoteAPIEngine: LLMEngine {
             }
         }
 
+        try unexpected.check()
+
         if usesPromptedTools {
             continuation.finishToolAwareStream(&filter)
+        }
+
+        // Thrown only now, because the token counts come after the reason.
+        if let stopReason, stopReason != .reachedLimit {
+            throw stopReason.error
         }
 
         var toolCalls: [ToolCallRequest] = []
@@ -573,9 +675,11 @@ actor RemoteAPIEngine: LLMEngine {
     ) async throws {
         var stream = ResponsesStream()
         var filter = ToolAwareStreamFilter()
+        var unexpected = UnexpectedReply()
 
         for try await line in bytes.eventStreamLines {
             try Task.checkCancellation()
+            unexpected.add(line)
 
             guard let json = Self.eventJSON(from: line) else {
                 continue
@@ -599,6 +703,7 @@ actor RemoteAPIEngine: LLMEngine {
             }
         }
 
+        try unexpected.check()
         let calls = try stream.finish()
 
         if usesPromptedTools {
@@ -639,6 +744,8 @@ actor RemoteAPIEngine: LLMEngine {
     ) async throws {
         var blocks: [Int: AnthropicBlock] = [:]
         var progress = ToolCallProgressThrottle()
+        var unexpected = UnexpectedReply()
+        var stopReason: StopReason?
 
         func reportProgress(ofBlockAt index: Int, isFinal: Bool) {
             guard let block = blocks[index], let name = block.name else {
@@ -662,6 +769,7 @@ actor RemoteAPIEngine: LLMEngine {
 
         stream: for try await line in bytes.eventStreamLines {
             try Task.checkCancellation()
+            unexpected.add(line)
 
             guard let json = Self.eventJSON(from: line),
                   let type = json["type"] as? String else {
@@ -728,13 +836,16 @@ actor RemoteAPIEngine: LLMEngine {
             case "message_delta":
                 reportUsage(json["usage"])
 
-                if (json["delta"] as? [String: Any])?["stop_reason"] as? String == "max_tokens" {
-                    continuation.yield(.reachedTokenLimit)
+                if let reason = StopReason((json["delta"] as? [String: Any])?["stop_reason"]) {
+                    stopReason = reason
+
+                    if reason == .reachedLimit {
+                        continuation.yield(.reachedTokenLimit)
+                    }
                 }
 
             case "error":
-                let message = Self.errorMessage(in: json) ?? "The provider stopped responding partway through."
-                throw Self.isServerFault(json) ? LLMEngineError.serverBusy(message) : LLMEngineError.apiError(message)
+                throw Self.streamError(in: json, fallback: "The provider stopped responding partway through.")
 
             case "message_stop":
                 break stream
@@ -742,6 +853,12 @@ actor RemoteAPIEngine: LLMEngine {
             default:
                 continue
             }
+        }
+
+        try unexpected.check()
+
+        if let stopReason, stopReason != .reachedLimit {
+            throw stopReason.error
         }
 
         let orderedBlocks = blocks.sorted { $0.key < $1.key }.map(\.value)

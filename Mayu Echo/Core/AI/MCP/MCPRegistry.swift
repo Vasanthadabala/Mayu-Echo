@@ -127,6 +127,12 @@ actor MCPRegistry {
 
     /// Runs a tool. Failures come back as text for the model, starting with "Error:".
     func call(_ spec: ExternalToolSpec, argumentsJSON: String) async -> String {
+        // As for the app's own tools: a call cut off partway must not run with nothing in it.
+        guard argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) is [String: Any] else {
+            return "Error: the arguments for '\(spec.toolName)' weren’t valid JSON, probably because the reply was cut off by its length limit. Nothing was done. Send a shorter call, or do it in several smaller ones."
+        }
+
         let servers = MCPServerStore.all()
 
         guard let server = servers.first(where: { $0.id == spec.serverID }), server.isEnabled else {

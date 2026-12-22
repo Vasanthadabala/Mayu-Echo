@@ -532,18 +532,22 @@ struct AgentTests {
 
     @Test func stopEndsAnApprovedCommand() async throws {
         let session = try Session(script: [
-            .tools([("run_terminal_command", ["command": "sleep 2; touch finished.txt"])])
+            .tools([("run_terminal_command", ["command": "echo started; sleep 2; touch finished.txt"])])
         ])
         session.viewModel.send("Run it")
         try await session.wait("the command") { session.viewModel.pendingProposals.count == 1 }
         session.viewModel.approve(session.viewModel.pendingProposals[0])
-        try await session.wait("the command to start") { session.viewModel.liveCommand != nil }
+        try await session.wait("the command to start") { session.viewModel.live.commandOutput.contains("started") }
         session.viewModel.cancel()
 
         #expect(session.viewModel.liveCommand == nil)
         try await Task.sleep(for: .seconds(3))
         #expect(!session.project.exists("finished.txt"))
-        #expect(session.viewModel.messages.last?.content == ToolOutcome.cancelledMessage)
+        // It did run, and what it printed is kept.
+        let result = try #require(session.viewModel.messages.last?.content)
+        #expect(result.hasPrefix("Terminal command was stopped by the user") && result.contains("started"))
+        #expect(session.viewModel.messages.count { $0.role == .tool } == 1)
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
         #expect(!session.viewModel.isGenerating)
     }
 
@@ -818,12 +822,15 @@ struct AgentTests {
 
     /// A wrong key won't fix itself, so it's reported at once.
     @Test func aRefusedKeyIsReportedAtOnce() async throws {
-        let session = try Session(script: [.error(401, "Invalid API key"), .text("unused")])
-        session.viewModel.send("Hi")
-        try await session.finish()
+        // The connection here has no key, so a 401 says that's what is missing.
+        for (status, error) in [(403, "Invalid API key"), (401, "Scripted has no API key")] {
+            let session = try Session(script: [.error(status, "Invalid API key"), .text("unused")])
+            session.viewModel.send("Hi")
+            try await session.finish()
 
-        #expect(session.viewModel.turnError == "Invalid API key")
-        #expect(ScriptedProvider.requests.count == 1)
+            #expect(session.viewModel.turnError?.hasPrefix(error) == true)
+            #expect(ScriptedProvider.requests.count == 1)
+        }
     }
 
     /// A helper that's stopped keeps what it read. Run again with the same title, it carries
@@ -1840,9 +1847,8 @@ struct AgentTests {
     @Test func responsesErrorsPartwayThroughKeepTheText() async throws {
         let half: [String: Any] = ["type": "response.output_text.delta", "output_index": 0, "delta": "Half an answer"]
         let endings: [(event: [String: Any]?, error: String)] = [
-            (["type": "error", "code": "server_error", "message": "It broke", "param": NSNull()], "It broke"),
-            (["type": "response.failed", "response": ["error": ["code": "server_error", "message": "It failed"]]], "It failed"),
-            (nil, "The provider stopped responding partway through.")
+            (["type": "error", "code": "ERR_SOMETHING", "message": "It broke", "param": NSNull()], "It broke"),
+            (["type": "response.failed", "response": ["error": ["code": "invalid_prompt", "message": "It failed"]]], "It failed")
         ]
 
         for (event, error) in endings {
@@ -1854,6 +1860,94 @@ struct AgentTests {
             #expect(session.viewModel.turnError == error)
             #expect(session.lastReply == "Half an answer")
         }
+    }
+
+    /// The server's own faults, and replies that just stop, used to end the turn here.
+    @Test func responsesRepliesTheServerDropsAreAskedForAgain() async throws {
+        let half: [String: Any] = ["type": "response.output_text.delta", "output_index": 0, "delta": "Half an answer"]
+        let session = try Session(format: .openAIResponses, script: [
+            Self.responsesEvents([half, ["type": "response.failed", "response": ["error": ["code": "server_error", "message": "It failed"]]]]),
+            Self.responsesEvents([half]),
+            Self.responsesText("A whole answer.")
+        ])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.lastReply == "A whole answer." && session.viewModel.turnError == nil)
+        #expect(ScriptedProvider.requests.count == 3)
+    }
+
+    @Test func aReplyTheFilterStoppedSaysSo() async throws {
+        for (reason, error) in [("content_filter", "content filter"), ("refusal", "declined to answer")] {
+            let session = try Session(script: [.events([
+                ScriptedProvider.delta(["content": "Half"]),
+                ScriptedProvider.json(["choices": [["delta": [:] as [String: Any], "finish_reason": reason]]]),
+                // Counts come after the reason, and still arrive.
+                ScriptedProvider.json(["choices": [], "usage": ["prompt_tokens": 7, "completion_tokens": 1]])
+            ])])
+            session.viewModel.send("Hello")
+            try await session.finish()
+            #expect(session.viewModel.turnError?.contains(error) == true)
+            #expect(session.lastReply == "Half")
+        }
+    }
+
+    @Test func anAnswerThatIsntAReplyPointsAtTheAddress() async throws {
+        // How LM Studio answers an address with no /v1.
+        let session = try Session(script: [.error(200, "Unexpected endpoint or method")])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        let error = try #require(session.viewModel.turnError)
+        #expect(error.contains("Unexpected endpoint or method") && error.contains("base URL"))
+    }
+
+    @Test func aCommandThatCantRunChangesNothing() async throws {
+        let session = try Session(script: [.text("Hi."), .text("Again.")])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        let before = session.viewModel.messages
+
+        #expect(session.viewModel.refusal(of: "/terminal") != nil)
+        #expect(session.viewModel.refusal(of: "/terminal ls") == nil && session.viewModel.refusal(of: "Hello") == nil)
+
+        let settings = AppSettings(defaults: try #require(UserDefaults(suiteName: "refused-\(UUID().uuidString)")))
+        settings.allowTerminalCommands = false
+        session.viewModel.applyPermissions(from: settings)
+        #expect(session.viewModel.refusal(of: "$ ls") != nil)
+        #expect(!session.viewModel.updateUserMessageAndRegenerate(id: before[0].id, content: "$ ls"))
+        #expect(session.viewModel.messages == before)
+        #expect(session.viewModel.notice?.contains("turned off") == true)
+    }
+
+    /// The reply used to answer only the message the summary was made for.
+    @Test func messagesSentWhileSummarizingAreAnsweredToo() async throws {
+        let session = try Session(["a.txt": "SECRET"], script: [
+            .text("First answer"), .text("SUMMARY OF EARLIER"), .text("Second answer")
+        ])
+        var small = session.config.asLLMModel
+        small.contextLength = 4_096
+        session.viewModel.selectedModel = small
+        session.viewModel.send("Remember this: " + String(repeating: "filler ", count: 1_500))
+        try await session.finish()
+
+        session.viewModel.send("What does @a.txt say?")
+        #expect(session.viewModel.isCompacting)
+        session.viewModel.send("And be brief")
+        try await session.wait("the reply") { !session.viewModel.isGenerating && session.viewModel.queuedPrompts.isEmpty }
+
+        #expect(session.viewModel.messages.map(\.role) == [.user, .assistant, .system, .user, .user, .assistant])
+        #expect(ScriptedProvider.requests.count == 3)
+        let sent = ScriptedProvider.json(ScriptedProvider.messages(inRequest: 2))
+        #expect(sent.contains("What does @a.txt say?") && sent.contains("And be brief") && sent.contains("SECRET"))
+        #expect(try session.reloadedMessages() == session.viewModel.messages)
+    }
+
+    @Test func clearingForgetsHowFullTheChatWas() async throws {
+        let session = try Session(script: [.text("Hi.")])
+        session.viewModel.send("Hello")
+        try await session.finish()
+        #expect(session.viewModel.requestOverhead != nil)
+        session.viewModel.clearMessages()
+        #expect(session.viewModel.requestOverhead == nil && session.viewModel.backgroundCommands.isEmpty)
     }
 
     @Test func responsesRepliesThatReachTheLimitSaySo() async throws {

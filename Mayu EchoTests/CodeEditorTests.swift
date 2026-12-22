@@ -201,6 +201,97 @@ struct CodeEditorControllerTests {
         #expect(!editor.changedOnDisk)
     }
 
+    /// Coming back to a file with unsaved changes used to hide that the agent had edited it, and
+    /// saving then replaced the agent's edit.
+    @Test func reopeningADraftNoticesTheAgentsEdit() async throws {
+        let first = try file("a.swift", "one\n")
+        let second = try file("b.swift", "two\n")
+        let editor = await opened(first)
+        type("mine ", in: editor)
+        await editor.open(path: second, projectPath: folder.path, bookmarkData: nil)
+
+        try Data("agent\n".utf8).write(to: URL(fileURLWithPath: first))
+        #expect(EditorDrafts.shared.conflicts().changed == [first])
+        await editor.open(path: first, projectPath: folder.path, bookmarkData: nil)
+        #expect(editor.text == "mine one\n" && editor.changedOnDisk)
+
+        editor.save()
+        #expect(editor.isConfirmingOverwrite)
+        #expect(try String(contentsOfFile: first, encoding: .utf8) == "agent\n")
+    }
+
+    @Test func revertingCanBeUndone() async throws {
+        let editor = await opened(try file("a.swift", "one\ntwo\n"))
+        // In the app each event is its own step. Tests have no events, so these are marked here.
+        let undo = try #require(editor.textView.undoManager)
+        undo.groupsByEvent = false
+        undo.beginUndoGrouping()
+        type("mine ", in: editor)
+        undo.endUndoGrouping()
+        undo.beginUndoGrouping()
+        editor.revert()
+        undo.endUndoGrouping()
+        #expect(editor.text == "one\ntwo\n" && !editor.isDirty)
+
+        undo.undo()
+        #expect(editor.text == "mine one\ntwo\n")
+        #expect(editor.isDirty)
+        // Not the whole file, which the next key typed would replace.
+        #expect(editor.textView.selectedRange().length <= 9)
+    }
+
+    @Test(arguments: [
+        ("a\nb\nc\n", "a\nB\nc\n", 2, 2, "B\n"),
+        ("a\nb\n", "a\nb\nc", 4, 0, "c"),
+        ("a\nc\n", "a\nb\nc\n", 2, 0, "b\n"),
+        ("a\nb\nc\n", "a\nc\n", 2, 2, ""),
+        ("x\nx\n", "x\n", 2, 2, ""),
+        ("a", "", 0, 1, ""),
+        ("", "a", 0, 0, "a"),
+        // The two emoji share their first half.
+        ("a\n😀 b\nc", "a\n😁 b\nc", 2, 5, "😁 b\n"),
+        ("a\r\nb\r\n", "a\r\nc\r\n", 3, 3, "c\r\n")
+    ])
+    func onlyTheLinesThatDifferAreReplaced(old: String, new: String, location: Int, length: Int, replacement: String) throws {
+        let change = try #require(CodeEditorController.changedLines(from: old as NSString, to: new as NSString))
+        #expect(change.range == NSRange(location: location, length: length) && change.replacement == replacement)
+        #expect((old as NSString).replacingCharacters(in: change.range, with: change.replacement) == new)
+        #expect(CodeEditorController.changedLines(from: new as NSString, to: new as NSString) == nil)
+    }
+
+    @Test func aDeletedFileCanBePutBackOrLetGo() async throws {
+        let path = try file("a.swift", "one\n")
+        let editor = await opened(path)
+        type("mine ", in: editor)
+        try FileManager.default.removeItem(atPath: path)
+        await editor.checkDisk()
+        #expect(editor.isMissing && editor.text == "mine one\n")
+
+        editor.save()
+        #expect(!editor.isMissing)
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == "mine one\n")
+
+        type("more ", in: editor)
+        try FileManager.default.removeItem(atPath: path)
+        await editor.checkDisk()
+        editor.discardAndClose()
+        #expect(editor.content == .none && EditorDrafts.shared.drafts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    /// Dictation, the emoji palette and a menu's Paste come without a key or a click.
+    @Test func aSuggestionNeverEndsUpInTheFile() async throws {
+        let editor = await opened(try file("a.swift", "print(\n"))
+        editor.textView.setSelectedRange(NSRange(location: 6, length: 0))
+        editor.showSuggestion("\"hi\")", at: 6)
+        type("x", in: editor)
+        #expect(editor.text == "print(x\n" && editor.textView.string == "print(x\n")
+
+        editor.showSuggestion("yz)", at: 7)
+        NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: nil)
+        #expect(editor.textView.string == "print(x\n")
+    }
+
     @Test func suggestionsAreGrayUntilAccepted() async throws {
         let path = try file("a.swift", "print(\n")
         let editor = await opened(path)

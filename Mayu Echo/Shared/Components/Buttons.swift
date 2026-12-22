@@ -109,6 +109,35 @@ extension ButtonStyle where Self == MayuChipStyle {
     static var mayuChip: MayuChipStyle { MayuChipStyle() }
 }
 
+/// Words that act as a button, like "Show more" or a heading that opens. It has no background,
+/// and only its text gets stronger under the pointer. The label sets its own font.
+struct MayuTextButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StyledText(configuration: configuration)
+    }
+
+    private struct StyledText: View {
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: Configuration
+        @State private var isHovered = false
+
+        var body: some View {
+            let isHighlighted = isEnabled && (isHovered || configuration.isPressed)
+
+            configuration.label
+                .foregroundStyle(isHighlighted ? Color.primary : Color.mayuSecondary)
+                .opacity(isEnabled ? 1 : 0.4)
+                .contentShape(.rect)
+                .onHover { isHovered = $0 }
+                .animation(.mayuQuick, value: isHovered)
+        }
+    }
+}
+
+extension ButtonStyle where Self == MayuTextButtonStyle {
+    static var mayuText: MayuTextButtonStyle { MayuTextButtonStyle() }
+}
+
 extension ButtonStyle where Self == MayuButtonStyle {
     static var mayuPrimary: MayuButtonStyle { MayuButtonStyle(kind: .primary) }
     static var mayuSecondary: MayuButtonStyle { MayuButtonStyle(kind: .secondary) }

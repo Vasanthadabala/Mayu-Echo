@@ -23,10 +23,12 @@ final class AgentSession {
     }
 
     /// Whether dropping it would lose something: a reply being written, messages waiting to
-    /// be sent, text the user hasn't sent, or a command the agent left running in the
-    /// background, like a dev server, which would stop with it.
+    /// be sent, text the user hasn't sent, an error with a way to carry on from it, or a
+    /// command the agent left running in the background, like a dev server, which would stop
+    /// with it.
     var hasWork: Bool {
         viewModel.isGenerating || !viewModel.queuedPrompts.isEmpty || !draft.isEmpty
+            || viewModel.turnError != nil
             || viewModel.backgroundCommands.contains(where: \.isRunning)
     }
 
@@ -118,6 +120,27 @@ final class WindowSessions: ObservableObject {
         }
     }
 
+    /// What closing the window would stop.
+    var runningWork: RunningWork {
+        RunningWork(in: sessions.values.map(\.viewModel))
+    }
+
+    /// Takes an unsent message along to another project's blank page, unless one is already
+    /// being written there.
+    func moveDraft(from project: Item, to other: Item) {
+        let from = session(for: project, in: .code).draft
+        let to = session(for: other, in: .code).draft
+
+        guard from !== to, !from.isEmpty, to.isEmpty else {
+            return
+        }
+
+        to.text = from.text
+        to.attachments = from.attachments
+        from.text = ""
+        from.attachments = []
+    }
+
     /// Passes on the settings that say what agents may do to every session, not only the
     /// one on screen.
     func applyPermissions(from settings: AppSettings) {
@@ -202,6 +225,22 @@ private struct PermissionSettingsObserver: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Settings, search or a picture is open over the window.
+    @Entry var isWindowCovered = false
+}
+
+extension View {
+    /// Fades a toolbar button while something covers the window. The dimming behind Settings
+    /// and search is drawn under the toolbar, so without this its buttons stay bright, and
+    /// clickable. Their glass is hidden by the toolbar item they're in.
+    func coveredToolbarItem() -> some View {
+        opacity(0.35)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 /// A window: the sidebar, and whatever is selected in it.
 struct ChatView: View {
     @Environment(\.modelContext) private var modelContext
@@ -209,6 +248,8 @@ struct ChatView: View {
     @StateObject private var sessions = WindowSessions()
     /// The window's terminals, which keep running while their panel is hidden.
     @StateObject private var terminals = TerminalSessions()
+    /// What's half done in each project's panel, kept while the panel is hidden.
+    @StateObject private var panelStates = ProjectPanelStates()
     @Query(sort: \Item.timestamp, order: .reverse) private var items: [Item]
     @Query private var folders: [ChatFolder]
     @State private var navigation = SidebarNavigation()
@@ -294,6 +335,7 @@ struct ChatView: View {
                 }
         }
         .frame(minWidth: 860, minHeight: 560)
+        .environment(\.isWindowCovered, isSearchPresented || isSettingsPresented || viewedImage != nil)
         .overlay {
             if isSearchPresented {
                 SearchPaletteOverlay(
@@ -335,7 +377,7 @@ struct ChatView: View {
             isSettingsPresented = true
         })
         .environmentObject(windowCommands)
-        .background { WindowCommandRegistrar(center: windowCommands) }
+        .background { windowConnections }
         .onReceive(windowCommands.commands, perform: handle)
         .onAppear {
             if savedMode != mode {
@@ -347,6 +389,7 @@ struct ChatView: View {
         .onChange(of: items.count) { sessions.endDeletedChats() }
         .background { PermissionSettingsObserver(sessions: sessions) }
         .environmentObject(terminals)
+        .environmentObject(panelStates)
         .onChange(of: currentProject?.projectPath) { _, path in
             if mode == .code, let path {
                 lastProjectPath = path
@@ -389,6 +432,22 @@ struct ChatView: View {
             Button("Cancel", role: .cancel) {}
         } message: { folder in
             Text(deletionMessage(for: folder))
+        }
+    }
+
+    /// What connects the window itself to its content: the menu bar's commands, and the
+    /// question asked before closing it.
+    private var windowConnections: some View {
+        ZStack {
+            WindowCommandRegistrar(center: windowCommands)
+
+            WindowCloseConfirmation { [weak sessions] in
+                sessions?.runningWork.confirmStopping(
+                    title: { "Close this window while \($0)?" },
+                    action: "Closing it",
+                    button: "Close"
+                ) ?? true
+            }
         }
     }
 
@@ -629,6 +688,11 @@ struct ChatView: View {
                 currentID: currentProject.persistentModelID,
                 select: { id in
                     if let project = projects.first(where: { $0.persistentModelID == id }) {
+                        // Only the blank page has this menu, so what's written goes along.
+                        if selectedItem?.isProject == true {
+                            sessions.moveDraft(from: currentProject, to: project)
+                        }
+
                         startNewChat(in: project)
                     }
                 },
@@ -709,12 +773,6 @@ struct ChatView: View {
             return
         }
 
-        // Opening a folder that's already a project just shows it.
-        if let existing = projects.first(where: { $0.projectPath == url.path }) {
-            open(existing)
-            return
-        }
-
         let isAccessing = url.startAccessingSecurityScopedResource()
 
         defer {
@@ -723,16 +781,30 @@ struct ChatView: View {
             }
         }
 
+        let bookmark = try? url.bookmarkData(
+            options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+
+        // Opening a folder that's already a project just shows it. Its saved permission is
+        // renewed, in case that one no longer works, which also checks the folder again.
+        if let existing = projects.first(where: { $0.projectPath == url.path }) {
+            if let bookmark {
+                Item.setBookmark(bookmark, forProjectAt: url.path, in: items)
+                saveContext()
+            }
+
+            open(existing)
+            return
+        }
+
         let project = Item(
             timestamp: Date(),
             title: url.lastPathComponent,
             isProject: true,
             projectPath: url.path,
-            projectBookmarkData: try? url.bookmarkData(
-                options: .withSecurityScope,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
+            projectBookmarkData: bookmark
         )
 
         modelContext.insert(project)
@@ -914,6 +986,7 @@ struct ChatView: View {
 
         if item.isProject, let path = item.projectPath {
             terminals.end(projectPath: path)
+            panelStates.end(projectPath: path)
         }
 
         if navigation.current.selection != .models,

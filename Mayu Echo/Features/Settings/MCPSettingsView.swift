@@ -23,6 +23,7 @@ struct MCPSettings: View {
                     MCPServerRow(
                         server: server,
                         toggle: { setEnabled(server, $0) },
+                        askAgain: { askAgain(server) },
                         edit: { editing = MCPServerDraft(server) },
                         remove: { MCPServerStore.remove(server) }
                     )
@@ -67,12 +68,20 @@ struct MCPSettings: View {
         changed.isEnabled = isEnabled
         MCPServerStore.upsert(changed, secrets: nil)
     }
+
+    /// Takes back every Always Allow given to the server's tools.
+    private func askAgain(_ server: MCPServerConfig) {
+        var changed = server
+        changed.alwaysAllowedTools = []
+        MCPServerStore.upsert(changed, secrets: nil)
+    }
 }
 
 /// One server: its name, what it runs or where it is, whether it's working, and a switch.
 private struct MCPServerRow: View {
     let server: MCPServerConfig
     let toggle: (Bool) -> Void
+    let askAgain: () -> Void
     let edit: () -> Void
     let remove: () -> Void
     @State private var status: MCPServerStatus = .connecting
@@ -131,6 +140,20 @@ private struct MCPServerRow: View {
                     .labelsHidden()
             }
 
+            if !server.alwaysAllowedTools.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Always allowed: \(server.alwaysAllowedTools.joined(separator: ", "))")
+                        .font(.mayuCaption)
+                        .foregroundStyle(Color.mayuSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button("Ask Again", action: askAgain)
+                        .font(.mayuCaption)
+                        .buttonStyle(.mayuText)
+                        .help("Ask before these tools run")
+                }
+            }
+
             if showsTools, !toolNames.isEmpty {
                 Text(toolNames.joined(separator: ", "))
                     .font(.mayuCodeSmall)
@@ -170,14 +193,16 @@ private struct MCPServerRow: View {
                         .fill(Color.mayuAdded)
                         .frame(width: 6, height: 6)
                     Text(count == 1 ? "Connected · 1 tool" : "Connected · \(count) tools")
-                    DisclosureChevron(isExpanded: showsTools)
+
+                    if count > 0 {
+                        DisclosureChevron(isExpanded: showsTools)
+                    }
                 }
                 .font(.mayuCaption)
-                .foregroundStyle(Color.mayuSecondary)
-                .contentShape(.rect)
             }
-            .buttonStyle(.plain)
-            .disabled(count == 0)
+            .buttonStyle(.mayuText)
+            // Nothing to open without tools, but it's still connected, so it isn't faded.
+            .allowsHitTesting(count > 0)
         case .failed(let reason):
             Label(reason, systemImage: "exclamationmark.triangle.fill")
                 .font(.mayuCaption)
@@ -282,8 +307,8 @@ private struct MCPServerEditor: View {
                 .font(.system(size: 15, weight: .semibold))
 
             field("Name") {
-                TextField("Name", text: $draft.name, prompt: Text("GitHub"))
-                    .textFieldStyle(.roundedBorder)
+                line(TextField("Name", text: $draft.name, prompt: Text("GitHub")))
+                    .font(.mayuLabel)
             }
 
             Picker("Type", selection: $draft.transport) {
@@ -296,8 +321,7 @@ private struct MCPServerEditor: View {
             switch draft.transport {
             case .stdio:
                 field("Command", note: "Runs in a login shell, so npx, uvx and docker are found as in Terminal.") {
-                    TextField("Command", text: $draft.command, prompt: Text("npx"))
-                        .textFieldStyle(.roundedBorder)
+                    line(TextField("Command", text: $draft.command, prompt: Text("npx")))
                         .font(.mayuCodeText)
                 }
 
@@ -310,8 +334,8 @@ private struct MCPServerEditor: View {
                 }
             case .http:
                 field("URL") {
-                    TextField("URL", text: $draft.url, prompt: Text("https://example.com/mcp"))
-                        .textFieldStyle(.roundedBorder)
+                    // Verbatim, because an address in ordinary text turns into a blue link.
+                    line(TextField("URL", text: $draft.url, prompt: Text(verbatim: "https://example.com/mcp")))
                         .font(.mayuCodeText)
                 }
 
@@ -351,18 +375,28 @@ private struct MCPServerEditor: View {
         }
     }
 
+    /// A field for one line, in the same box as the editors below it.
+    private func line(_ field: TextField<Text>) -> some View {
+        field
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .mayuField()
+    }
+
     private func editor(_ text: Binding<String>, prompt: String) -> some View {
         TextEditor(text: text)
             .font(.mayuCodeText)
             .scrollContentBackground(.hidden)
             .padding(6)
             .frame(height: 64)
-            .background(Color.mayuFill, in: .rect(cornerRadius: MayuMetrics.smallRadius))
+            .mayuField()
             .overlay(alignment: .topLeading) {
                 if text.wrappedValue.isEmpty {
                     Text(prompt)
                         .font(.mayuCodeText)
-                        .foregroundStyle(Color.mayuTertiary)
+                        // As faint as a field's own example, so it doesn't look filled in.
+                        .foregroundStyle(Color(nsColor: .placeholderTextColor))
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
                         .allowsHitTesting(false)
@@ -398,7 +432,7 @@ private struct MCPImportSheet: View {
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .frame(height: 220)
-                .background(Color.mayuFill, in: .rect(cornerRadius: MayuMetrics.smallRadius))
+                .mayuField()
 
             switch parsed {
             case .success(let servers):

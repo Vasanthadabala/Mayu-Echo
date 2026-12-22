@@ -63,6 +63,10 @@ nonisolated enum GitClient {
             // Status checks run every few seconds. Without this they can briefly lock the
             // index and make the user's own git commands fail.
             environment["GIT_OPTIONAL_LOCKS"] = "0"
+            // An app opened from the Finder has only the system's folders on its path, so a
+            // commit hook that runs node or swiftlint couldn't find them.
+            environment["PATH"] = (DeveloperToolPaths.directories + [environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"])
+                .joined(separator: ":")
             process.environment = environment
 
             let exited = DispatchSemaphore(value: 0)
@@ -147,6 +151,34 @@ nonisolated enum GitClient {
     static func isRepository(_ projectPath: String, bookmarkData: Data?) -> Bool {
         output(["rev-parse", "--is-inside-work-tree"], in: projectPath, bookmarkData: bookmarkData)?
             .trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+    }
+
+    /// Whether Git knows who a commit here would be by. In the app's sandbox it can't read
+    /// `~/.gitconfig`, and rather than fail it makes up an address from the Mac's name. This
+    /// asks without letting it.
+    static func hasIdentity(_ projectPath: String, bookmarkData: Data?) -> Bool {
+        run(["-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT"], in: projectPath, bookmarkData: bookmarkData).succeeded
+    }
+
+    /// What's half finished here, like a merge, in words, or nil. Throwing changes away in the
+    /// middle of one loses the other side's work: finishing it then records them as merged.
+    static func operationInProgress(_ projectPath: String, bookmarkData: Data?) -> (name: String, abort: String)? {
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            let operations = [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")]
+
+            for (head, name) in operations
+            where run(["rev-parse", "--quiet", "--verify", head], in: projectPath, bookmarkData: nil).succeeded {
+                return (name, "git \(name) --abort")
+            }
+
+            let folders = output(["rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"], in: projectPath, bookmarkData: nil) ?? ""
+            let isRebasing = folders.split(separator: "\n").contains {
+                // Relative to the project, unless the repository is elsewhere.
+                FileManager.default.fileExists(atPath: URL(filePath: String($0), relativeTo: URL(filePath: projectPath, directoryHint: .isDirectory)).path)
+            }
+
+            return isRebasing ? ("rebase", "git rebase --abort") : nil
+        }
     }
 
     static func hasCommits(_ projectPath: String, bookmarkData: Data?) -> Bool {

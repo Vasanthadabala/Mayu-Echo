@@ -103,9 +103,12 @@ final class TerminalSession: NSObject, ObservableObject, @preconcurrency LocalPr
     func applyColors(to view: LocalProcessTerminalView? = nil) {
         let view = view ?? self.view
         let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let text = NSColor(white: isDark ? 0.92 : 0.12, alpha: 1)
         view.nativeBackgroundColor = NSColor(white: isDark ? 0.112 : 0.965, alpha: 1)
-        view.nativeForegroundColor = NSColor(white: isDark ? 0.92 : 0.12, alpha: 1)
-        view.caretColor = NSColor.labelColor
+        view.nativeForegroundColor = text
+        // Not `labelColor`: the terminal reads it once, in the Mac's appearance rather than
+        // the app's. With the app set to light on a dark Mac, that's white on near-white.
+        view.caretColor = text
         view.selectedTextBackgroundColor = NSColor.selectedTextBackgroundColor
     }
 
@@ -258,6 +261,10 @@ nonisolated enum TerminalShell {
     setopt SHARE_HISTORY HIST_IGNORE_DUPS INTERACTIVE_COMMENTS
     autoload -Uz compinit && compinit -d "$ZDOTDIR/.zcompdump" 2>/dev/null
     PROMPT='%F{8}%1~%f %# '
+    # Before each prompt, zsh prints a "%" and wipes it if the last output ended its line. The
+    # panel is still being sized for the first prompt, so there the "%" would stay behind.
+    unsetopt PROMPT_SP
+    precmd() { setopt PROMPT_SP; unfunction precmd }
     """
 
     /// Writes the settings to the app's own folder, and returns it. Nil if it can't.

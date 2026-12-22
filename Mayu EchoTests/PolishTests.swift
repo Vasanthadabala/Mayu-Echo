@@ -14,6 +14,18 @@ struct PolishTests {
         #expect(ChatSessionViewModel.isPlaceholderTitle(title))
     }
 
+    @Test func longTitlesEndOnAWholeWord() {
+        #expect(ChatSessionViewModel.titlePreview(from: "What is 17 times 23? Answer in one short sentence please")
+            == "What is 17 times 23? Answer in one short…")
+        #expect(ChatSessionViewModel.titlePreview(from: "Fix the login screen, the sign-up form and the menu, then test")
+            == "Fix the login screen, the sign-up form and the…")
+        // Short ones are kept as they are, and so is what they start with.
+        #expect(ChatSessionViewModel.titlePreview(from: "@README.md, explain\n") == "@README.md, explain")
+        // One long word has no better place to end.
+        #expect(ChatSessionViewModel.titlePreview(from: String(repeating: "a", count: 80))
+            == String(repeating: "a", count: 48) + "…")
+    }
+
     @Test(arguments: ["New chat ideas", "New chat 2 notes", "Renamed", "new chat 3"])
     func namesTheUserChoseAreKept(title: String) {
         #expect(!ChatSessionViewModel.isPlaceholderTitle(title))
@@ -387,5 +399,28 @@ struct SeparateThinkingTests {
         let text = await written { $0.write("Just an answer.") }
 
         #expect(text == "Just an answer.")
+    }
+}
+
+/// Small numbers and lines the whole app shares.
+struct SharedStyleTests {
+    @Test(arguments: [
+        (0, "0%"), (0.0001, "0%"), (0.006, "0.6%"), (0.0099, "1%"), (0.03, "3%"), (1, "100%")
+    ])
+    func percentagesNeverShowAnEmptyDecimal(fraction: Double, expected: String) {
+        #expect(ContextStatus.percent(fraction) == expected)
+    }
+
+    @Test(arguments: [(10, "10.0 tok/s"), (240, "240 tok/s")])
+    func fastSpeedsHaveNoDecimal(tokens: Int, expected: String) {
+        let stats = GenerationStats(
+            outputTokens: tokens,
+            isEstimated: false,
+            inputTokens: nil,
+            timeToFirstToken: 1,
+            totalDuration: 2
+        )
+
+        #expect(stats.summary.hasPrefix(expected))
     }
 }

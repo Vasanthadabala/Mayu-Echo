@@ -595,9 +595,16 @@ nonisolated enum MCPProcesses {
         let running = lock.withLock { identifiers }
 
         for identifier in running {
-            // Its whole group when it leads one, so a server started by a script, or one with
-            // a reloader, doesn't outlive the app and keep its port.
-            kill(getpgid(identifier) == identifier ? -identifier : identifier, SIGTERM)
+            // A server started by a script, or one with a reloader, would otherwise outlive
+            // the app and keep its port.
+            kill(target(for: identifier), SIGTERM)
         }
+    }
+
+    /// What to signal to reach a process and everything it started: its group, when it leads
+    /// one. The group can outlive its leader, as when a shell starts a server with `&`.
+    static func target(for identifier: pid_t) -> pid_t {
+        let group = getpgid(identifier)
+        return group == identifier || (group == -1 && kill(-identifier, 0) == 0) ? -identifier : identifier
     }
 }

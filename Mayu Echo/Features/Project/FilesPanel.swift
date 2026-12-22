@@ -10,15 +10,15 @@ struct FilesPanel: View {
     var changedPaths: [String] = []
     /// Writes code in the editor with the chat's model. Nil without one.
     var codeAssistant: CodeAssistant?
-    @StateObject private var editor = CodeEditorController()
+    /// Holds the open file and folders, so they're still there after the panel was hidden.
+    @ObservedObject var state: ProjectPanelState
+    @ObservedObject var editor: CodeEditorController
     @ObservedObject private var drafts = EditorDrafts.shared
-    /// Whether the open file takes the whole panel, hiding the list.
-    @State private var isEditorExpanded = false
     @Environment(\.isEnabled) private var isEnabled
     @State private var filter = ""
     @State private var allFiles: [MentionCandidate] = []
-    @State private var expandedPaths: Set<String> = []
-    @State private var selectedPath: String?
+    /// Goes up when `allFiles` changes. Its count wouldn't notice a renamed file.
+    @State private var filesVersion = 0
     /// The contents of the root and each open folder, listed off the main thread. The tree is
     /// drawn from this, so opening a folder doesn't list every open folder again on the main
     /// thread.
@@ -29,6 +29,14 @@ struct FilesPanel: View {
     /// when the text or the files change, not in `body`: the editor redraws this panel on every
     /// keystroke, and ranking thousands of files each time made typing lag.
     @State private var matches: [MentionCandidate]?
+
+    private var selectedPath: String? {
+        state.selectedPath
+    }
+
+    private var isEditorExpanded: Bool {
+        state.isEditorExpanded
+    }
 
     private var query: String {
         filter.trimmingCharacters(in: .whitespaces)
@@ -63,10 +71,10 @@ struct FilesPanel: View {
                         projectPath: projectPath,
                         bookmarkData: bookmarkData,
                         assistant: codeAssistant,
-                        isExpanded: $isEditorExpanded,
+                        isExpanded: $state.isEditorExpanded,
                         close: {
                             editor.close()
-                            self.selectedPath = nil
+                            state.selectedPath = nil
                         }
                     )
                     .frame(height: isEditorExpanded ? nil : proxy.size.height * 0.62)
@@ -78,7 +86,7 @@ struct FilesPanel: View {
         .onChange(of: projectPath) {
             if let selectedPath, !selectedPath.hasPrefix(projectPath + "/") {
                 editor.close()
-                self.selectedPath = nil
+                state.selectedPath = nil
             }
         }
         .task(id: projectPath) {
@@ -110,10 +118,21 @@ struct FilesPanel: View {
 
                 if !Task.isCancelled, NSApp.isActive {
                     reloadTree()
+
+                    // The whole project, so only while something is being looked for.
+                    if !query.isEmpty {
+                        await reloadFilesToFind()
+                    }
                 }
             }
         }
-        .task(id: FindKey(query: query, files: allFiles.count)) {
+        // Starting to look for a file, the list may be from a while ago.
+        .task(id: query.isEmpty) {
+            if !query.isEmpty {
+                await reloadFilesToFind()
+            }
+        }
+        .task(id: FindKey(query: query, files: filesVersion)) {
             let query = query
 
             guard !query.isEmpty else {
@@ -131,7 +150,7 @@ struct FilesPanel: View {
             }
         }
         // Opening a folder lists it fresh, along with the others that are open.
-        .onChange(of: expandedPaths) {
+        .onChange(of: state.expandedPaths) {
             reloadTree()
         }
     }
@@ -154,24 +173,28 @@ struct FilesPanel: View {
         .frame(height: 38)
     }
 
+    /// Files are found by name in projects up to this size.
+    private nonisolated static let findLimit = 30_000
+
     /// Every file in the project, for "Find a file".
     private func reloadFilesToFind() async {
         let path = projectPath
         let bookmark = bookmarkData
 
         let files = await Task.detached(priority: .utility) {
-            MentionCandidate.all(projectPath: path, bookmarkData: bookmark)
+            MentionCandidate.all(projectPath: path, bookmarkData: bookmark, limit: Self.findLimit)
         }.value
 
-        if !Task.isCancelled, path == projectPath {
+        if !Task.isCancelled, path == projectPath, files != allFiles {
             allFiles = files
+            filesVersion += 1
         }
     }
 
     /// Lists the root and every open folder of this project off the main thread.
     private func reloadTree() {
         let bookmark = bookmarkData
-        let paths = [projectPath] + expandedPaths.filter { $0.hasPrefix(projectPath) }
+        let paths = [projectPath] + state.expandedPaths.filter { $0.hasPrefix(projectPath) }
 
         // A newer listing replaces an older one that's still running.
         listingTask?.cancel()
@@ -211,7 +234,7 @@ struct FilesPanel: View {
                                 detail: (match.path as NSString).deletingLastPathComponent,
                                 isEdited: drafts.editedPaths.contains(path),
                                 isSelected: path == selectedPath,
-                                select: { selectedPath = path }
+                                select: { state.selectedPath = path }
                             )
                         }
                     }
@@ -238,8 +261,8 @@ struct FilesPanel: View {
                         depth: 0,
                         childrenByPath: childrenByPath,
                         editedPaths: drafts.editedPaths,
-                        expandedPaths: $expandedPaths,
-                        selectedPath: $selectedPath
+                        expandedPaths: $state.expandedPaths,
+                        selectedPath: $state.selectedPath
                     )
                 }
                 .padding(6)
@@ -248,7 +271,7 @@ struct FilesPanel: View {
     }
 }
 
-/// What "Find a file" is looking for, and in how many files.
+/// What "Find a file" is looking for, and in which version of the project's files.
 private struct FindKey: Equatable {
     let query: String
     let files: Int

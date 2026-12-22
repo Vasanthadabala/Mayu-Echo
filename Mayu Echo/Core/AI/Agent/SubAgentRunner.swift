@@ -132,7 +132,7 @@ nonisolated struct SubAgentRunner: Sendable {
                         }
 
                         // Still nothing: it stops here and keeps what it read.
-                        if let failure = NetworkRetry.failure(for: error, stalledFor: stalled, isOnline: NetworkWatcher.shared.isOnline) {
+                        if let failure = NetworkRetry.failure(for: error, stalledFor: stalled, isOnline: NetworkWatcher.shared.isOnline, attempts: retries) {
                             throw failure
                         }
 

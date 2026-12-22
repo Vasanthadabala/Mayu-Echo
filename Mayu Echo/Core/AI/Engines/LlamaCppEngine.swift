@@ -140,7 +140,9 @@ actor LlamaCppEngine: LLMEngine {
             guard let localPath = resolved.localPath ?? model.localPath,
                   FileManager.default.fileExists(atPath: localPath),
                   localPath.lowercased().hasSuffix(".gguf") else {
-                throw LLMEngineError.modelNotDownloaded("\(model.displayName) GGUF")
+                throw model.bookmarkData == nil
+                    ? LLMEngineError.modelNotDownloaded("\(model.displayName) GGUF")
+                    : LLMEngineError.modelFileMissing(model.displayName)
             }
 
             // Free the old model first, so two are never in memory at once.
@@ -158,7 +160,7 @@ actor LlamaCppEngine: LLMEngine {
                     throw LLMEngineError.contextTooLarge(model.displayName, LocalContextSize.label(contextLength))
                 }
 
-                throw LLMEngineError.invalidModelDirectory(localPath)
+                throw LLMEngineError.modelFileUnreadable(model.displayName)
             }
 
             return instance

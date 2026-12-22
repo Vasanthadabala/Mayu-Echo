@@ -12,7 +12,7 @@ struct AttachmentStrip: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(attachments) { attachment in
-                    AttachmentChip(attachment: attachment)
+                    AttachmentChip(attachment: attachment, isRemovable: remove != nil)
                         .contentShape(.rect)
                         .onTapGesture {
                             if attachment.kind == .image {
@@ -51,6 +51,8 @@ struct AttachmentStrip: View {
 
 private struct AttachmentChip: View {
     let attachment: MessageAttachment
+    /// Leaves room for the remove button in the corner.
+    let isRemovable: Bool
 
     /// Small copies for the 56-point chip. Drawing the stored image (up to 1568 pixels, about
     /// 10 MB once decoded) for each chip, on every redraw, cost memory and time.
@@ -109,8 +111,8 @@ private struct AttachmentChip: View {
                         .lineLimit(2)
                         .truncationMode(.middle)
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 22)
+                .padding(.leading, 12)
+                .padding(.trailing, isRemovable ? 24 : 12)
                 .frame(height: 56)
                 .frame(maxWidth: 190)
             }

@@ -37,11 +37,24 @@ nonisolated enum NetworkRetry {
     /// on from there when the user says to.
     static let patience: TimeInterval = 300
 
+    /// How many times a reply that ends unfinished is asked for before that's reported.
+    static let maximumCutOffAttempts = 3
+
     /// What to report instead of trying again, or nil to keep trying.
     ///
     /// - Parameter stalledFor: How long nothing has got through: failed attempts and the
     ///   waits between them. Time a reply spent arriving before it dropped doesn't count.
-    static func failure(for error: Error, stalledFor: TimeInterval, isOnline: Bool) -> LLMEngineError? {
+    /// - Parameter attempts: How many times it has been tried.
+    static func failure(
+        for error: Error,
+        stalledFor: TimeInterval,
+        isOnline: Bool,
+        attempts: Int = 1
+    ) -> LLMEngineError? {
+        if case LLMEngineError.replyCutOff(let message) = error, attempts >= maximumCutOffAttempts {
+            return .apiError(message)
+        }
+
         guard stalledFor >= patience else {
             return nil
         }
@@ -87,12 +100,17 @@ nonisolated enum NetworkRetry {
             return "The server said: \(brief(message))"
         }
 
+        if case LLMEngineError.replyCutOff = error {
+            return "The reply stopped partway through."
+        }
+
         return isUnreachableServer(error) ? "Couldn’t reach the server." : "The connection dropped."
     }
 
     static func isTransient(_ error: Error) -> Bool {
-        if case LLMEngineError.serverBusy = error {
-            return true
+        switch error {
+        case LLMEngineError.serverBusy, LLMEngineError.replyCutOff: return true
+        default: break
         }
 
         guard let code = (error as? URLError)?.code else {

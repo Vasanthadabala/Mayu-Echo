@@ -321,14 +321,9 @@ final class ChatSessionViewModel: ObservableObject {
     /// Every session that's open, in every window, so quitting can say what it would stop.
     private static let liveSessions = NSHashTable<ChatSessionViewModel>.weakObjects()
 
-    /// What quitting now would stop: chats with an agent at work, and commands running in
-    /// the background, like a dev server.
-    static var runningWork: (busyChats: Int, backgroundCommands: Int) {
-        let sessions = liveSessions.allObjects
-        return (
-            sessions.count(where: \.isGenerating),
-            sessions.reduce(0) { $0 + $1.backgroundCommands.count(where: \.isRunning) }
-        )
+    /// What quitting now would stop, in every window.
+    static var runningWork: RunningWork {
+        RunningWork(in: liveSessions.allObjects)
     }
 
     /// Stops every agent and command as the app quits. Stopping saves what a reply has written
@@ -473,6 +468,30 @@ final class ChatSessionViewModel: ObservableObject {
         case .terminal, .prompt:
             return true
         }
+    }
+
+    /// Why a command the user typed can't run, or nil if it can, and for ordinary messages.
+    /// Asked before anything changes, so what they typed isn't lost.
+    func refusal(of text: String) -> String? {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let command: String
+
+        if prompt.hasPrefix("$ ") {
+            command = String(prompt.dropFirst(2))
+        } else if let invocation = SlashCommandCatalog.invocation(for: prompt, commands: slashCommands),
+                  case .terminal = invocation.command.behavior {
+            command = invocation.arguments
+        } else {
+            return nil
+        }
+
+        guard allowTerminalCommands else {
+            return "Terminal commands are turned off in Settings → Agent."
+        }
+
+        return command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Add a command to run, like /terminal git status."
+            : nil
     }
 
     func removeQueuedPrompt(_ prompt: QueuedPrompt) {
@@ -773,7 +792,24 @@ final class ChatSessionViewModel: ObservableObject {
             }
 
             self.isCompacting = false
+            self.addMessagesSentWhileSummarizing()
             self.streamAssistantResponse()
+        }
+    }
+
+    /// Messages sent while the earlier ones were being summarized. The reply hasn't started, so
+    /// it answers them along with the one it's for.
+    private func addMessagesSentWhileSummarizing() {
+        let ready = queuedPrompts.filter { $0.sendsAtNextStep && canJoinTurn($0) }
+        let readyIDs = Set(ready.map(\.id))
+        queuedPrompts.removeAll { readyIDs.contains($0.id) }
+
+        for prompt in ready {
+            appendMessage(LLMMessage(
+                role: .user,
+                content: prompt.text,
+                attachments: prompt.attachments.isEmpty ? nil : prompt.attachments
+            ))
         }
     }
 
@@ -835,13 +871,9 @@ final class ChatSessionViewModel: ObservableObject {
     private func startTerminalCommand(_ rawCommand: String, userPrompt: String) {
         let command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard allowTerminalCommands else {
-            notice = "Terminal commands are turned off in Settings → Agent."
-            return
-        }
-
-        guard !command.isEmpty else {
-            notice = "Add a command to run, like /terminal git status."
+        // Also for one that waited in the queue while the setting changed.
+        if let refusal = refusal(of: userPrompt) {
+            notice = refusal
             return
         }
 
@@ -870,16 +902,18 @@ final class ChatSessionViewModel: ObservableObject {
                 bookmarkData: bookmarkData
             )
 
-            guard self.isCurrent(turnID) else {
-                return
-            }
-
             // Clipped like the model's own commands: this is sent with every later request,
             // and a long build log would otherwise overflow the model's context.
             let limit = min(
                 ProjectAgentTools.maxToolResultCharacters,
                 max(2_000, self.selectedModel.workingContextLength)
             )
+
+            guard self.isCurrent(turnID) else {
+                self.keepOutput(of: result, limit: limit) { $0.id == toolMessage.id }
+                return
+            }
+
             self.updateMessage(toolMessage.id) {
                 $0.content = self.terminalResultContent(result, outputLimit: limit)
             }
@@ -932,6 +966,22 @@ final class ChatSessionViewModel: ObservableObject {
             timeout: timeout,
             onOutput: { tail.append($0) }
         )
+    }
+
+    /// A command that was stopped keeps what it printed. Until now the chat only says it was
+    /// cancelled and may not have run, which isn't so, and the agent would believe it.
+    private func keepOutput(
+        of result: TerminalCommandResult,
+        limit: Int,
+        in isResult: (LLMMessage) -> Bool
+    ) {
+        // Gone if the chat was cleared or another one is shown.
+        guard let stopped = messages.first(where: { isResult($0) && $0.content == ToolOutcome.cancelledMessage }) else {
+            return
+        }
+
+        updateMessage(stopped.id) { $0.content = self.terminalResultContent(result, outputLimit: limit) }
+        saveContext()
     }
 
     private func terminalResultContent(_ result: TerminalCommandResult, outputLimit: Int = .max) -> String {
@@ -1051,6 +1101,11 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         stopAllBackgroundCommands()
+        runningInBackground = [:]
+        backgroundCommands = []
+        // How full the context was, and what helpers had read, were the old conversation's.
+        requestOverhead = nil
+        HelperCheckpoints.clear(chat: activeItemID)
 
         removeMessages(from: 0)
 
@@ -1068,6 +1123,12 @@ final class ChatSessionViewModel: ObservableObject {
     func updateUserMessageAndRegenerate(id: LLMMessage.ID, content: String) -> Bool {
         let editedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !editedContent.isEmpty else {
+            return false
+        }
+
+        // Before anything is stopped or removed.
+        if let refusal = refusal(of: editedContent) {
+            notice = refusal
             return false
         }
 
@@ -1443,15 +1504,19 @@ final class ChatSessionViewModel: ObservableObject {
         projectTokenLimit: Int,
         includeGit: Bool
     ) async -> [LLMMessage] {
+        // Every message since the last reply: ones sent before it started are answered together.
+        let unanswered = chatMessages.reversed().prefix { $0.role == .user }.reversed()
+        let asked = unanswered.isEmpty ? chatMessages.last { $0.role == .user }.map { [$0] } ?? [] : Array(unanswered)
+
         // Custom commands can contain @ mentions too.
-        let mentionText = chatMessages.last { $0.role == .user }.map { message in
+        let mentionText = asked.map { message in
             let commands = (message.attachments ?? [])
                 .filter { $0.kind == .command }
                 .compactMap(\.textContent)
 
             // A command's instructions already include the text typed after it.
             return commands.isEmpty ? message.content : commands.joined(separator: "\n")
-        } ?? ""
+        }.joined(separator: "\n")
 
         // Characters, so this is about a quarter of the context window.
         let attachedContext = await MentionResolver.attachedContext(
@@ -1744,7 +1809,7 @@ final class ChatSessionViewModel: ObservableObject {
 
                 // Still nothing after minutes of trying: stop here. Continue carries on from
                 // this step, with everything before it kept.
-                if let failure = NetworkRetry.failure(for: error, stalledFor: stalled, isOnline: NetworkWatcher.shared.isOnline) {
+                if let failure = NetworkRetry.failure(for: error, stalledFor: stalled, isOnline: NetworkWatcher.shared.isOnline, attempts: retries) {
                     if Self.isRetryNotice(notice) {
                         notice = nil
                     }
@@ -1761,7 +1826,11 @@ final class ChatSessionViewModel: ObservableObject {
                 // Only when the Mac really is offline. A server that isn't running also fails
                 // to connect, and calling that "No internet" hid the real cause.
                 let offline = !NetworkWatcher.shared.isOnline
-                let isBusy = if case LLMEngineError.serverBusy = error { true } else { false }
+                // The server's doing, not the size of the request.
+                let isBusy = switch error {
+                case LLMEngineError.serverBusy, LLMEngineError.replyCutOff: true
+                default: false
+                }
 
                 NetworkLog.dropped(
                     error,
@@ -2249,6 +2318,7 @@ final class ChatSessionViewModel: ObservableObject {
                 )
 
                 guard isCurrent(turn.id) else {
+                    keepOutput(of: commandResult, limit: resultLimit) { $0.toolCallID == call.id }
                     return nil
                 }
 
@@ -2319,8 +2389,7 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         if call.name == BackgroundCommandTools.stopToolName {
-            command.stop()
-            return "Stopping \(id)."
+            return command.stop() ? "Stopping \(id)." : "\(id) had already ended."
         }
 
         return command.read(onlyNew: !BackgroundCommandTools.readsAll(call.argumentsJSON), limit: limit)
@@ -2854,11 +2923,8 @@ final class ChatSessionViewModel: ObservableObject {
         activeItem?.projectBookmarkData = bookmark
 
         if let modelContext {
-            let descriptor = FetchDescriptor<Item>()
-            if let items = try? modelContext.fetch(descriptor) {
-                for item in items where item.projectPath == projectPath || item.parentProjectPath == projectPath {
-                    item.projectBookmarkData = bookmark
-                }
+            if let items = try? modelContext.fetch(FetchDescriptor<Item>()) {
+                Item.setBookmark(bookmark, forProjectAt: projectPath, in: items)
             }
         }
 
@@ -3022,15 +3088,17 @@ final class ChatSessionViewModel: ObservableObject {
                     bookmarkData: paused.turn.projectContext?.bookmarkData
                 )
 
-                // Stopped or switched chats while the command was running.
-                guard isCurrent(turnID) else {
-                    return
-                }
-
                 let limit = min(
                     ProjectAgentTools.maxToolResultCharacters,
                     max(2_000, paused.turn.model.workingContextLength)
                 )
+
+                // Stopped or switched chats while the command was running.
+                guard isCurrent(turnID) else {
+                    keepOutput(of: result, limit: limit) { $0.toolCallID == command.toolCallID }
+                    return
+                }
+
                 addToolResult(
                     terminalResultContent(result, outputLimit: limit),
                     callID: command.toolCallID,
@@ -3156,6 +3224,8 @@ final class ChatSessionViewModel: ObservableObject {
 
         let removedMessage = messages[index]
         removeMessages(from: index)
+        // A helper that carried on would work from what's just been undone.
+        HelperCheckpoints.clear(chat: activeItemID)
         turnError = nil
         activeItem?.timestamp = Date()
         saveContext()
@@ -3618,9 +3688,7 @@ final class ChatSessionViewModel: ObservableObject {
 
     /// The model this chat, or this project's blank page, was set to, if it's still available.
     private var chatModel: LLMModel? {
-        activeItem?.modelID.flatMap { id in
-            availableModels.first { $0.id == id }
-        }
+        activeItem?.modelID.flatMap { availableModels.model(savedAs: $0) }
     }
 
     // MARK: - Transcript
@@ -3843,7 +3911,7 @@ final class ChatSessionViewModel: ObservableObject {
         // Only the name a new chat starts with ("New chat 3"), never one the user chose,
         // like "New chat ideas".
         if Self.isPlaceholderTitle(activeItem.title) {
-            activeItem.title = titlePreview(from: prompt)
+            activeItem.title = Self.titlePreview(from: prompt)
         }
     }
 
@@ -3851,7 +3919,8 @@ final class ChatSessionViewModel: ObservableObject {
         title.wholeMatch(of: /New chat( \d+)?/) != nil
     }
 
-    private func titlePreview(from prompt: String) -> String {
+    /// The start of a message, as its chat's name.
+    nonisolated static func titlePreview(from prompt: String) -> String {
         let singleLinePrompt = prompt
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3861,7 +3930,20 @@ final class ChatSessionViewModel: ObservableObject {
         }
 
         let endIndex = singleLinePrompt.index(singleLinePrompt.startIndex, offsetBy: 48)
-        return String(singleLinePrompt[..<endIndex]).trimmingCharacters(in: .whitespaces) + "…"
+        var preview = singleLinePrompt[..<endIndex]
+
+        // Ends on a whole word, unless the last one is so long that little would be left.
+        if singleLinePrompt[endIndex] != " ",
+           let lastSpace = preview.lastIndex(of: " "),
+           preview.distance(from: preview.startIndex, to: lastSpace) >= 24 {
+            preview = preview[..<lastSpace]
+        }
+
+        while let last = preview.last, last == " " || ",.;:–—-".contains(last) {
+            preview.removeLast()
+        }
+
+        return preview + "…"
     }
 
     private var activeProjectPath: String? {

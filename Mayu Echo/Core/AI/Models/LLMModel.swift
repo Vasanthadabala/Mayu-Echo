@@ -89,6 +89,23 @@ nonisolated extension LLMModel {
         }
     }
 
+    /// Where a model file the user added from elsewhere is now. Its bookmark follows it when
+    /// it's moved or renamed, which the saved path doesn't.
+    var importedFileURL: URL? {
+        var isStale = false
+
+        if let bookmarkData, let url = try? URL(
+            resolvingBookmarkData: bookmarkData,
+            options: .withSecurityScope,
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) {
+            return url
+        }
+
+        return localPath.map { URL(fileURLWithPath: $0) }
+    }
+
     /// Runs `body` with access to a model file the user added from elsewhere on disk, which the
     /// sandbox blocks after a relaunch. Other models need no access, so it just runs `body`.
     func withLocalFileAccess<T>(_ body: () throws -> T) rethrows -> T {

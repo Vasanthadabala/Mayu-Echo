@@ -88,11 +88,9 @@ struct ActivityGroupView: View, Equatable {
 
                         DisclosureChevron(isExpanded: isExpanded)
                     }
-                    .foregroundStyle(Color.mayuSecondary)
                     .frame(height: 26)
-                    .contentShape(.rect)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.mayuText)
                 .accessibilityHint(isExpanded ? "Hides the steps" : "Shows every step")
             }
 
@@ -189,7 +187,6 @@ struct LiveStatusRow: View {
     var body: some View {
         HStack(spacing: 7) {
             InlineSpinner()
-                .frame(width: 16)
 
             Text(title)
                 .font(.mayuLabel)
@@ -387,6 +384,10 @@ struct ActivityRow: View {
         case AgentTodoList.toolName: return "checklist"
         case UserQuestions.toolName: return "questionmark.bubble"
         case DocumentTools.toolName: return "doc.richtext"
+        case WebAccess.searchToolName, WebAccess.fetchToolName: return "globe"
+        case SubAgents.toolName: return "person.2"
+        case ImageGeneration.toolName: return "photo"
+        case BackgroundCommandTools.readToolName, BackgroundCommandTools.stopToolName: return "terminal"
         default:
             return ExternalToolSpec.isExternal(step.call.name) ? "puzzlepiece.extension" : "wrench.and.screwdriver"
         }

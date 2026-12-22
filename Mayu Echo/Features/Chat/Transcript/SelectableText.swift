@@ -310,7 +310,7 @@ enum MarkdownText {
                 style.tabStops = [NSTextTab(textAlignment: .left, location: textStart)]
 
                 paragraph.append(NSAttributedString(string: markerText(marker, depth: depth) + "\t", attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: bodySize, weight: .regular),
+                    .font: markerFont(marker),
                     .foregroundColor: NSColor.mayuTertiary
                 ]))
                 paragraph.append(inline(text, font: .systemFont(ofSize: bodySize), color: .labelColor))
@@ -358,6 +358,16 @@ enum MarkdownText {
         case .task(let isDone): return isDone ? "☑" : "☐"
         case .continued: return ""
         }
+    }
+
+    /// The system font only has the ticked box, so an empty one came from another font, at
+    /// another size. Apple Symbols has both.
+    private static func markerFont(_ marker: MarkdownBlock.ListMarker) -> NSFont {
+        if case .task = marker, let symbols = NSFont(name: "AppleSymbols", size: bodySize + 3) {
+            return symbols
+        }
+
+        return .monospacedDigitSystemFont(ofSize: bodySize, weight: .regular)
     }
 
     private static func headingFont(_ level: Int) -> NSFont {

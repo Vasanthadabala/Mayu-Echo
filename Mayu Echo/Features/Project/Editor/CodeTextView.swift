@@ -49,6 +49,24 @@ final class CodeTextView: NSTextView {
         super.mouseDown(with: event)
     }
 
+    // Text can also arrive without a key or a click: from dictation, the emoji palette, an
+    // input method, or a drag.
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        controller?.dismissSuggestion()
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        controller?.dismissSuggestion()
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        controller?.dismissSuggestion()
+        return super.draggingEntered(sender)
+    }
+
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
 

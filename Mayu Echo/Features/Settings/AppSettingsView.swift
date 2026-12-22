@@ -343,6 +343,7 @@ struct SettingsSection<Content: View>: View {
 
 /// A setting's title and what it does on the left, and its control on the right.
 struct SettingsRow<Control: View>: View {
+    @Environment(\.isEnabled) private var isEnabled
     let title: String
     var detail: String?
     var tag: String?
@@ -374,6 +375,8 @@ struct SettingsRow<Control: View>: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            // The control fades by itself when the row is off. The words fade with it.
+            .opacity(isEnabled ? 1 : 0.45)
 
             Spacer(minLength: 12)
 
@@ -415,12 +418,12 @@ struct SettingsValue: View {
     }
 }
 
-/// A pop-up menu of the same width in every row.
+/// A pop-up menu that ends where every other row's control does.
 private extension View {
     func settingsMenu() -> some View {
         pickerStyle(.menu)
             .labelsHidden()
-            .frame(width: 230)
+            .frame(width: 230, alignment: .trailing)
     }
 }
 
@@ -998,10 +1001,13 @@ private struct CommandAllowlistSection: View {
 
             HStack(spacing: 8) {
                 TextField("New command", text: $draft, prompt: Text("npm test"))
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .labelsHidden()
                     .font(.mayuCodeText)
                     .onSubmit(add)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .mayuField()
 
                 Button("Add", action: add)
                     .buttonStyle(.mayuSecondary)
@@ -1129,7 +1135,7 @@ private struct InstructionSettings: View {
                     .scrollContentBackground(.hidden)
                     .padding(8)
                     .frame(height: 150)
-                    .background(Color.mayuFill, in: .rect(cornerRadius: MayuMetrics.smallRadius, style: .continuous))
+                    .mayuField()
                     .accessibilityLabel("Personal instructions")
                     .task(id: draft) {
                         guard let draft, draft != appSettings.userRules else {
@@ -1229,8 +1235,21 @@ private struct ShortcutSettings: View {
     }
 
     private func shortcut(_ title: String, _ keys: String) -> some View {
-        SettingsRow(title) {
-            KeyHint(keys)
+        // Two shortcuts, like "⌘[ or ⌘]", each get their own key.
+        let choices = keys.components(separatedBy: " or ")
+
+        return SettingsRow(title) {
+            HStack(spacing: 5) {
+                ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
+                    if index > 0 {
+                        Text("or")
+                            .font(.mayuCaption)
+                            .foregroundStyle(Color.mayuTertiary)
+                    }
+
+                    KeyHint(choice)
+                }
+            }
         }
         .padding(.vertical, -4)
     }

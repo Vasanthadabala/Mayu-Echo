@@ -67,6 +67,25 @@ final class EditorDrafts: ObservableObject {
         return failed
     }
 
+    /// The files with unsaved changes that also changed on disk since they were opened, or
+    /// aren't there any more, so saving them doesn't quietly undo someone else's work.
+    func conflicts() -> (changed: [String], missing: [String]) {
+        var changed: [String] = []
+        var missing: [String] = []
+
+        for (path, draft) in drafts {
+            if let disk = CodeEditorController.read(path: path, bookmarkData: draft.bookmarkData) {
+                if disk.text != draft.base, disk.text != draft.text {
+                    changed.append(path)
+                }
+            } else if CodeEditorController.isMissing(path, bookmarkData: draft.bookmarkData) {
+                missing.append(path)
+            }
+        }
+
+        return (changed.sorted(), missing.sorted())
+    }
+
     func discardAll() {
         drafts = [:]
     }
@@ -97,6 +116,8 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     @Published private(set) var isReadOnly = false
     /// The file changed on disk while it had unsaved changes here.
     @Published private(set) var changedOnDisk = false
+    /// The file was deleted or moved while it was open.
+    @Published private(set) var isMissing = false
     @Published private(set) var inlineEdit: InlineEdit = .idle
     /// What the user wants done to the marked lines (⌘K).
     @Published var instruction = ""
@@ -212,6 +233,18 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.documentView = textView
+
+        // The gray suggestion is in the text itself, so it has to go before anything else
+        // changes the text. Keys and clicks do that on their way in. A menu's Paste or Undo
+        // comes from neither.
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(textWillChange), name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(textWillChange), name: .NSUndoManagerWillUndoChange, object: undoSteps)
+        center.addObserver(self, selector: #selector(textWillChange), name: .NSUndoManagerWillRedoChange, object: undoSteps)
+    }
+
+    @objc private func textWillChange() {
+        dismissSuggestion()
     }
 
     private static let baseAttributes: [NSAttributedString.Key: Any] = {
@@ -258,6 +291,23 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         }
 
         guard let loaded else {
+            isMissing = Self.isMissing(path, bookmarkData: bookmarkData)
+
+            // Unsaved changes to a file that's gone are still there to save or throw away.
+            if isMissing, let draft = EditorDrafts.shared.draft(for: path) {
+                savedText = draft.base
+                savedVersion += 1
+                savedModificationDate = nil
+                lineEnding = draft.base.contains("\r\n") ? "\r\n" : "\n"
+                indentUnit = CodeAssist.indentUnit(in: draft.base)
+                setText(draft.text)
+                textView.isEditable = true
+                updateDirty()
+                updateCursor()
+                content = .editing
+                return
+            }
+
             setText("")
             content = .unavailable
             updateDirty()
@@ -273,8 +323,11 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
 
         if isReadOnly {
             setText(Self.clippingLongLines(loaded.text))
-        } else if let draft = EditorDrafts.shared.draft(for: path) {
+        } else if let draft = EditorDrafts.shared.draft(for: path), draft.text != loaded.text {
             setText(draft.text)
+            // What the changes were made to, not what's there now. Otherwise saving wouldn't
+            // notice that the file changed meanwhile, and would replace the agent's edit.
+            savedText = draft.base
             changedOnDisk = draft.base != loaded.text
         } else {
             setText(loaded.text)
@@ -325,12 +378,12 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
 
         let disk = Self.read(path: path, bookmarkData: bookmarkData)
 
-        if !overwriting, let disk, disk.text != savedText {
+        let text = text
+
+        if !overwriting, let disk, disk.text != savedText, disk.text != text {
             isConfirmingOverwrite = true
             return
         }
-
-        let text = text
 
         if let error = Self.write(text, toPath: path, bookmarkData: bookmarkData) {
             saveError = error
@@ -341,29 +394,38 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         savedVersion += 1
         savedModificationDate = Self.modificationDate(of: path, bookmarkData: bookmarkData)
         changedOnDisk = false
+        isMissing = false
         updateDirty()
         EditorDrafts.shared.set(nil, for: path)
     }
 
-    /// Throws away the unsaved changes and shows what's on disk.
+    /// Shows what's on disk instead of the unsaved changes. Undo brings them back.
     func revert() {
-        guard let path else {
+        guard let path, let disk = Self.read(path: path, bookmarkData: bookmarkData) else {
             return
         }
 
         resetEditing()
-
-        guard let disk = Self.read(path: path, bookmarkData: bookmarkData) else {
-            return
-        }
-
-        replaceText(with: disk.text, keepingPosition: true)
+        replaceTextUndoably(with: disk.text)
         savedText = disk.text
         savedVersion += 1
         savedModificationDate = disk.modified
         changedOnDisk = false
         EditorDrafts.shared.set(nil, for: path)
         updateDirty()
+    }
+
+    /// Throws away the unsaved changes to a file that's gone, and closes it.
+    func discardAndClose() {
+        guard let path else {
+            return
+        }
+
+        resetEditing()
+        // Before `close`, which would keep them.
+        content = .none
+        EditorDrafts.shared.set(nil, for: path)
+        close()
     }
 
     /// Looks for a change on disk, such as the agent editing the file. Without unsaved changes
@@ -376,11 +438,20 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         let bookmark = bookmarkData
         // Saving while this reads makes what it read older than what's saved.
         let version = savedVersion
-        let modified = await Task.detached(priority: .utility) {
-            Self.modificationDate(of: path, bookmarkData: bookmark)
+        let (modified, isMissing) = await Task.detached(priority: .utility) {
+            let modified = Self.modificationDate(of: path, bookmarkData: bookmark)
+            return (modified, modified == nil && Self.isMissing(path, bookmarkData: bookmark))
         }.value
 
-        guard self.path == path, savedVersion == version, modified != savedModificationDate else {
+        guard self.path == path, savedVersion == version else {
+            return
+        }
+
+        if self.isMissing != isMissing {
+            self.isMissing = isMissing
+        }
+
+        guard !isMissing, modified != savedModificationDate else {
             return
         }
 
@@ -440,6 +511,7 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         inlineEditError = nil
         instruction = ""
         changedOnDisk = false
+        isMissing = false
         isConfirmingOverwrite = false
         saveError = nil
         isReadOnly = false
@@ -452,6 +524,75 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         undoSteps.removeAllActions()
         editVersion += 1
         highlight(force: true)
+    }
+
+    /// Puts in new text as one step that can be undone. Only the lines that differ are
+    /// replaced: undoing selects what it puts back, and with the whole file selected, the next
+    /// key typed would replace all of it.
+    private func replaceTextUndoably(with text: String) {
+        guard let (changed, replacement) = Self.changedLines(from: shownText, to: text as NSString) else {
+            return
+        }
+
+        // Otherwise, undoing it can take the typing before it along.
+        textView.breakUndoCoalescing()
+
+        guard textView.shouldChangeText(in: changed, replacementString: replacement) else {
+            return
+        }
+
+        let selection = textView.selectedRange()
+        let visible = scrollView.contentView.bounds.origin
+
+        // The user didn't type this, so it isn't a moment for a suggestion.
+        isAdjusting = true
+        textView.textStorage?.replaceCharacters(
+            in: changed, with: NSAttributedString(string: replacement, attributes: Self.baseAttributes)
+        )
+        textView.didChangeText()
+        textView.setSelectedRange(NSRange(location: min(selection.location, (text as NSString).length), length: 0))
+        isAdjusting = false
+
+        undoSteps.setActionName("Revert")
+        editVersion += 1
+        highlight(force: true)
+        updateCursor()
+        scrollView.contentView.scroll(to: visible)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    /// The lines to replace in `old`, and what with, to make it `new`. Nil if they're the same.
+    static func changedLines(from old: NSString, to new: NSString) -> (range: NSRange, replacement: String)? {
+        let shortest = min(old.length, new.length)
+        var start = 0
+
+        while start < shortest, old.character(at: start) == new.character(at: start) {
+            start += 1
+        }
+
+        guard start < max(old.length, new.length) else {
+            return nil
+        }
+
+        // Whole lines, so a character made of several parts is never cut in two.
+        start = old.lineRange(for: NSRange(location: start, length: 0)).location
+        var same = 0
+
+        while same < shortest - start, old.character(at: old.length - same - 1) == new.character(at: new.length - same - 1) {
+            same += 1
+        }
+
+        let end = old.length - same
+        let line = old.lineRange(for: NSRange(location: end, length: 0))
+
+        if line.location != end {
+            same -= NSMaxRange(line) - end
+        }
+
+        return (
+            NSRange(location: start, length: old.length - same - start),
+            new.substring(with: NSRange(location: start, length: new.length - same - start))
+        )
     }
 
     /// Puts in new text, keeping the cursor on about the same line and the view where it was.
@@ -511,6 +652,25 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
     nonisolated static func modificationDate(of path: String, bookmarkData: Data?) -> Date? {
         ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
             (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        }
+    }
+
+    /// Whether the file is gone, rather than one that can't be read. Without access to its
+    /// project, everything looks gone, so that doesn't count.
+    nonisolated static func isMissing(_ path: String, bookmarkData: Data?) -> Bool {
+        ProjectFileAccess.withSecurityScope(bookmarkData: bookmarkData) {
+            guard !FileManager.default.fileExists(atPath: path) else {
+                return false
+            }
+
+            // The nearest folder that's still there, since the file's own may have gone too.
+            var folder = (path as NSString).deletingLastPathComponent
+
+            while folder.count > 1, !FileManager.default.fileExists(atPath: folder) {
+                folder = (folder as NSString).deletingLastPathComponent
+            }
+
+            return FileManager.default.isReadableFile(atPath: folder)
         }
     }
 
@@ -669,6 +829,8 @@ final class CodeEditorController: NSObject, ObservableObject, NSTextViewDelegate
         guard !isReadOnly, review == nil, inlineEdit == .idle else {
             return
         }
+
+        dismissSuggestion()
 
         let text = textView.string as NSString
         var selection = textView.selectedRange()

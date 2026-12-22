@@ -196,6 +196,9 @@ private struct QueueRow: View {
                     // The heading already says so when they all join.
                     showsStepLabel: !allJoin,
                     sendNowTitle: sendNowTitle,
+                    // One that already goes at the next step can only go sooner by cutting
+                    // the reply short.
+                    canSendNow: !prompt.sendsAtNextStep || canInterrupt,
                     sendNow: { sendNow(prompt) },
                     edit: { edit(prompt) },
                     remove: { remove(prompt) }
@@ -235,6 +238,7 @@ private struct QueuedPromptRow: View {
     let prompt: QueuedPrompt
     let showsStepLabel: Bool
     let sendNowTitle: String
+    let canSendNow: Bool
     let sendNow: () -> Void
     let edit: () -> Void
     let remove: () -> Void
@@ -277,7 +281,7 @@ private struct QueuedPromptRow: View {
             }
 
             HStack(spacing: 2) {
-                if !prompt.sendsAtNextStep {
+                if canSendNow {
                     IconButton(sendNowTitle, systemImage: "arrow.up", size: 24, action: sendNow)
                 }
 

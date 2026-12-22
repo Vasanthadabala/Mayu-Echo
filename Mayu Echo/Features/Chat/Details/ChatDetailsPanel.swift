@@ -306,7 +306,7 @@ struct ChatDetailsPanel: View {
     }
 
     private func percent(_ fraction: Double) -> String {
-        fraction.formatted(.percent.precision(.fractionLength(fraction > 0 && fraction < 0.01 ? 1 : 0)))
+        ContextStatus.percent(fraction)
     }
 
     // MARK: - Outputs
@@ -357,9 +357,8 @@ struct ChatDetailsPanel: View {
                             showsAllOutputs.toggle()
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.mayuText)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(Color.mayuSecondary)
                     .padding(.leading, 28)
                     .frame(height: 26)
                 }
@@ -427,16 +426,14 @@ private struct DetailsDisclosure<Summary: View>: View {
         } label: {
             HStack(spacing: 6) {
                 Text(title)
-                    .foregroundStyle(Color.mayuSecondary)
                 DisclosureChevron(isExpanded: isExpanded)
                 Spacer(minLength: 8)
                 summary
             }
             .font(.system(size: 13, weight: .medium))
             .frame(height: 26)
-            .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.mayuText)
         .accessibilityLabel(title)
         .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
         .accessibilityAddTraits(.isHeader)

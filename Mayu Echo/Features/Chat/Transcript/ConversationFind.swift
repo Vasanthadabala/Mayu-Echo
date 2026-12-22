@@ -62,12 +62,16 @@ nonisolated struct ConversationFind: Equatable, Sendable {
 
     /// What the conversation shows of a message as text, or nil if it shows none.
     static func text(of message: LLMMessage) -> String? {
-        switch message.role {
+        text(message.content, by: message.role)
+    }
+
+    static func text(_ content: String, by role: LLMMessage.Role) -> String? {
+        switch role {
         case .user:
-            return message.content
+            return content
         case .assistant:
             // The model's thinking is never shown.
-            return ReasoningText.split(message.content).answer
+            return ReasoningText.split(content).answer
         case .system, .tool:
             // Summaries are closed until opened, and tool results are shown as steps.
             return nil

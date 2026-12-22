@@ -21,12 +21,23 @@ struct FileEditor: View {
             header
             Hairline()
 
-            if editor.changedOnDisk {
+            if editor.isMissing, editor.content == .editing {
+                notice(
+                    editor.isDirty
+                        ? "This file was deleted or moved. Saving puts it back here."
+                        : "This file was deleted or moved.",
+                    action: editor.isDirty ? "Discard and Close" : "Close File"
+                ) {
+                    editor.discardAndClose()
+                    close()
+                }
+            } else if editor.changedOnDisk {
                 notice(
                     "This file changed on disk. Your unsaved changes are kept.",
-                    action: "Show Disk Version",
+                    action: "Use Disk Version",
                     perform: editor.revert
                 )
+                .help("Undo (⌘Z) brings your changes back")
             }
 
             if let error = editor.saveError {
@@ -47,7 +58,7 @@ struct FileEditor: View {
                     ContentUnavailableView(
                         "Can’t open this file",
                         systemImage: "eye.slash",
-                        description: Text("It’s too large or isn’t text.")
+                        description: Text(editor.isMissing ? "It was deleted or moved." : "It’s too large or isn’t text.")
                     )
                 case .editing:
                     if editor.inlineEdit != .idle {
@@ -58,7 +69,7 @@ struct FileEditor: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(.snappy(duration: 0.2), value: editor.inlineEdit == .idle)
+            .animation(.mayuSmooth, value: editor.inlineEdit == .idle)
 
             if editor.content == .editing {
                 Hairline()
@@ -84,10 +95,10 @@ struct FileEditor: View {
             isPresented: $editor.isConfirmingOverwrite
         ) {
             Button("Save Anyway") { editor.save(overwriting: true) }
-            Button("Show Disk Version", role: .destructive) { editor.revert() }
+            Button("Use Disk Version", role: .destructive) { editor.revert() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Saving replaces those changes with yours. Showing the disk version throws yours away.")
+            Text("Saving replaces those changes with yours. Using the disk version replaces yours, and Undo (⌘Z) brings them back.")
         }
     }
 
@@ -120,9 +131,12 @@ struct FileEditor: View {
             Spacer(minLength: 8)
 
             if editor.isDirty {
-                Button("Revert") { editor.revert() }
-                    .buttonStyle(.mayuQuiet)
-                    .help("Throw away unsaved changes")
+                if !editor.isMissing {
+                    Button("Revert") { editor.revert() }
+                        .buttonStyle(.mayuQuiet)
+                        .help("Go back to the saved file. Undo (⌘Z) brings your changes back.")
+                }
+
                 Button("Save") { editor.save() }
                     .buttonStyle(.mayuSecondary)
                     .help("Save (⌘S)")
@@ -137,7 +151,7 @@ struct FileEditor: View {
                 systemImage: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                 size: 24
             ) {
-                withAnimation(.snappy(duration: 0.2)) { isExpanded.toggle() }
+                withAnimation(.mayuSmooth) { isExpanded.toggle() }
             }
 
             IconButton("Open in its default app", systemImage: "arrow.up.forward.app", size: 24) {
@@ -194,7 +208,7 @@ struct FileEditor: View {
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .padding(.vertical, 4)
-        .background(Color.mayuFill)
+        .background { Color.mayuFill }
     }
 }
 

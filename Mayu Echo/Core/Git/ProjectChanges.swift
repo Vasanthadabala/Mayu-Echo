@@ -7,6 +7,8 @@ nonisolated struct ProjectChangesSnapshot: Equatable, Sendable {
     var files: [ProjectChangedFile] = []
     var branch: String?
     var errorMessage: String?
+    /// What to do about it, or what would show here.
+    var errorDetail = "Changes appear here for projects that use Git."
 
     static let empty = ProjectChangesSnapshot()
 
@@ -121,6 +123,8 @@ final class ProjectChangesViewModel: ObservableObject {
     /// screen every few seconds.
     private var isLoading = false
     @Published private(set) var isCommitting = false
+    /// Git doesn't know who the commit is by, so the panel asks.
+    @Published var needsIdentity = false
     /// The result of the last git action, shown in the panel.
     @Published var actionMessage: String?
     /// False from when a project is chosen until Git has answered once, so the panel doesn't
@@ -145,9 +149,14 @@ final class ProjectChangesViewModel: ObservableObject {
     }
 
     func configure(projectPath: String?, bookmarkData: Data?) {
+        let hasNewPermission = self.bookmarkData != bookmarkData
         self.bookmarkData = bookmarkData
 
         guard self.projectPath != projectPath else {
+            if hasNewPermission {
+                refresh()
+            }
+
             return
         }
 
@@ -308,6 +317,10 @@ final class ProjectChangesViewModel: ObservableObject {
                 return unstaged.succeeded ? nil : unstaged.failureMessage
             }
 
+            if let operation = GitClient.operationInProgress(projectPath, bookmarkData: nil) {
+                return "A \(operation.name) is in progress, so nothing was discarded. Finish it, or run “\(operation.abort)” in the terminal to go back to before it."
+            }
+
             // Without rename detection, a renamed file's old path counts as deleted too.
             let deleted = git([
                 "diff", "--cached", "--name-only", "--diff-filter=D", "--no-renames", "-z", "--relative", "--", "."
@@ -395,8 +408,9 @@ final class ProjectChangesViewModel: ObservableObject {
     /// Commits the staged changes. If nothing is staged, stages everything first; the commit
     /// button says so.
     ///
+    /// - Parameter author: Who to commit as from now on, when Git didn't know.
     /// - Returns: Whether the commit succeeded, so the caller knows to clear the message.
-    func commit(message: String) async -> Bool {
+    func commit(message: String, author: (name: String, email: String)? = nil) async -> Bool {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard let projectPath, !trimmed.isEmpty, !isCommitting else {
@@ -404,10 +418,33 @@ final class ProjectChangesViewModel: ObservableObject {
         }
 
         let stagesEverything = snapshot.stagedCount == 0
-        let commands = (stagesEverything ? [["add", "-A", "--", "."]] : []) + [["commit", "-m", trimmed]]
+        let bookmark = bookmarkData
+        let identity = author.map { author in
+            // For every project: the app's own settings, which its terminal and the agent use too.
+            [
+                ["config", "--global", "user.name", author.name.trimmingCharacters(in: .whitespaces)],
+                ["config", "--global", "user.email", author.email.trimmingCharacters(in: .whitespaces)]
+            ]
+        } ?? []
+        let commands = identity
+            + (stagesEverything ? [["add", "-A", "--", "."]] : [])
+            + [["-c", "user.useConfigOnly=true", "commit", "-m", trimmed]]
 
         isCommitting = true
-        let failure = await Self.run(commands, in: projectPath, bookmarkData: bookmarkData)
+
+        if author == nil {
+            let hasIdentity = await BlockingWork.run {
+                GitClient.hasIdentity(projectPath, bookmarkData: bookmark)
+            }
+
+            guard hasIdentity else {
+                isCommitting = false
+                needsIdentity = self.projectPath == projectPath
+                return false
+            }
+        }
+
+        let failure = await Self.run(commands, in: projectPath, bookmarkData: bookmark)
         isCommitting = false
 
         // The user may have switched projects while a slow commit hook was running.
@@ -683,14 +720,16 @@ nonisolated enum ProjectGitChangeLoader {
         guard ProjectFileAccess.kind(atPath: projectPath, bookmarkData: nil) == .directory else {
             return ProjectChangesSnapshot(
                 projectPath: projectPath,
-                errorMessage: "Project folder not found"
+                errorMessage: "Project folder not found",
+                errorDetail: "It may have been moved, renamed or deleted. If it’s back, choose it with Open project."
             )
         }
 
         guard DeveloperToolPaths.gitExecutable != nil else {
             return ProjectChangesSnapshot(
                 projectPath: projectPath,
-                errorMessage: "Git isn't installed"
+                errorMessage: "Git isn’t installed",
+                errorDetail: "Install Xcode or its Command Line Tools to see changes here."
             )
         }
 
@@ -701,7 +740,7 @@ nonisolated enum ProjectGitChangeLoader {
         guard GitClient.isRepository(projectPath, bookmarkData: nil) else {
             return ProjectChangesSnapshot(
                 projectPath: projectPath,
-                errorMessage: "No git repository found"
+                errorMessage: "No Git repository found"
             )
         }
 

@@ -29,7 +29,7 @@ struct APIProviderDraft: Identifiable {
         return APIProviderConfig(
             id: id,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            baseURL: service == nil ? ServerAddress.baseURL(from: baseURL) : baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             format: format,
             modelID: modelID.trimmingCharacters(in: .whitespacesAndNewlines),
             contextLength: TokenCount.parse(contextLength),
@@ -230,11 +230,12 @@ struct APIProviderEditorSheet: View {
 
     var body: some View {
         let config = draft.config
+        // Also the connection's name when none is given.
+        let host = URL(string: config.baseURL)?.host()
 
         SetupSheet(
             title: draft.isNew ? "Add API Connection" : "Edit API Connection",
-            isValid: !config.name.isEmpty && !config.modelID.isEmpty
-                && URL(string: config.baseURL)?.host != nil
+            isValid: !config.modelID.isEmpty && host != nil
                 && draft.hasValidContextLength,
             height: provider == nil ? 580 : 660,
             confirm: {
@@ -243,14 +244,20 @@ struct APIProviderEditorSheet: View {
                     ServerModelCache.store(models, for: draft.id)
                 }
 
-                onSave(draft)
+                var saved = draft
+
+                if config.name.isEmpty, let host {
+                    saved.name = host
+                }
+
+                onSave(saved)
                 dismiss()
             }
         ) {
             ProviderPickerSection(provider: provider)
 
             Section {
-                TextField("Name", text: $draft.name, prompt: Text("My provider"))
+                TextField("Name", text: $draft.name, prompt: Text(host ?? "My provider"))
 
                 Picker("Format", selection: $draft.format) {
                     ForEach(APIProviderFormat.allCases) { format in
@@ -264,9 +271,9 @@ struct APIProviderEditorSheet: View {
             }
 
             Section {
-                APIKeyField(key: $draft.apiKey, prompt: config.isLocalServer ? "Optional" : "Required")
+                APIKeyField(key: $draft.apiKey, prompt: config.requiresKey ? "Required" : "If the server needs one")
             } footer: {
-                Text("Saved in your Mac’s keychain. Servers on this Mac usually don’t need one.")
+                Text("Saved in your Mac’s keychain. Servers on this Mac or your network usually don’t need one.")
             }
 
             Section {
@@ -394,10 +401,33 @@ struct APIProviderEditorSheet: View {
         status = .loading
 
         do {
-            let found = try await ServerModels.fetch(config: config, apiKey: key)
+            var found: [APIModelOption] = []
+            var failure: Error?
+
+            do {
+                found = try await ServerModels.fetch(config: config, apiKey: key)
+            } catch {
+                failure = error
+            }
+
+            // An address without the /v1 most servers have it under. The field is changed so
+            // it's clear what's used, which reads the list again from there.
+            if found.isEmpty, !Task.isCancelled, let versioned = ServerAddress.versionedURL(for: config.baseURL) {
+                var candidate = config
+                candidate.baseURL = versioned
+
+                if let models = try? await ServerModels.fetch(config: candidate, apiKey: key), !models.isEmpty, !Task.isCancelled {
+                    draft.baseURL = versioned
+                    return
+                }
+            }
 
             guard !Task.isCancelled else {
                 return
+            }
+
+            if let failure {
+                throw failure
             }
 
             models = found
@@ -429,7 +459,7 @@ struct APIProviderEditorSheet: View {
             }
 
             models = []
-            status = .failed(key.isEmpty && !config.isLocalServer
+            status = .failed(key.isEmpty && config.requiresKey
                 ? "Add the API key to see the server’s models, or enter the model ID."
                 : "Couldn’t list the server’s models: \(Self.sentence(error.localizedDescription)) Enter the model ID instead.")
         }

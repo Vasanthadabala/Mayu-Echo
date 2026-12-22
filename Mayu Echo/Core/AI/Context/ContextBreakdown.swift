@@ -5,7 +5,7 @@ import Foundation
 nonisolated struct ContextBreakdown: Equatable, Sendable {
     enum Part: String, CaseIterable, Identifiable, Sendable {
         case messages = "Messages"
-        case instructions = "Instructions and project"
+        case instructions = "Instructions & project"
         case tools = "Tools"
         case reply = "Kept for the reply"
         case free = "Free space"

@@ -154,6 +154,12 @@ struct MayuCommands: Commands {
                 Self.focusedEditor?.save()
             }
             .keyboardShortcut("s")
+
+            // Replacing this group takes away the Close that comes with it.
+            Button("Close") {
+                NSApp.keyWindow?.performClose(nil)
+            }
+            .keyboardShortcut("w")
         }
 
         CommandGroup(before: .sidebar) {

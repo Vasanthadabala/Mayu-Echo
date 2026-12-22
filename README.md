@@ -99,7 +99,8 @@ Models run on your Mac (MLX or llama.cpp), on a local server such as Ollama, or 
 and unload them on the Models screen. A download shows how much has arrived ("1.25 GB of 15.4 GB"),
 and the × beside it stops it. What arrived is kept: the row says how much ("3.66 GB of 16.5 GB
 downloaded"), Resume carries on from there, and its … menu deletes the downloaded part to free the
-space. These are built in, or add any MLX repository or `.gguf` file:
+space. If the connection drops, the download tries again by itself. A `.gguf` file you added can be
+moved or renamed; if it can't be found, Locate… points to where it is now. These are built in, or add any MLX repository or `.gguf` file:
 
 | Model | Engine | Download | For Macs with |
 | --- | --- | --- | --- |
@@ -150,7 +151,7 @@ key can use:
   the key. With a service account, Mayu Echo signs in and renews the hour-long access token itself.
 - **OpenAI** and **Anthropic:** a key from their consoles.
 - **Other:** any service that speaks the OpenAI Chat Completions, OpenAI Responses or Anthropic
-  Messages format.
+  Messages format. `localhost:1234` is enough for its address: `http://` and `/v1` are filled in.
 
 Downloaded models (MLX and GGUF) work without the internet. When it's there, they can search
 DuckDuckGo and open pages from your Mac, but never use your API connections. Offline, no chat draws
@@ -186,8 +187,9 @@ menu):
 - **Background commands.** Long-running commands, like a dev server or a watcher, can run in the
   background (`run_in_background`). The agent gets an ID at once, reads the output when it wants
   (`read_background_output`), and stops the command when it's done (`stop_background_command`).
-  They show in Background tasks with a stop button, and stop when the chat is cleared or the app
-  quits.
+  They show in Background tasks with a stop button, and stop when the chat is cleared, its window
+  closes or the app quits. Closing a window or quitting asks first while anything is still running
+  or a message is waiting to be sent.
 - **Searching by meaning.** Besides searching for exact text, the agent can search the project by
   meaning (`semantic_search`), for questions like "where are API keys stored?". Mayu Echo builds the
   index on your Mac when a project opens, with Apple's on-device sentence embeddings mixed with
@@ -253,7 +255,7 @@ A file opened in Browse Files is an editor, with the same code styling as the ch
 file fills the panel. Unsaved changes are kept when you open another file, close it or switch
 chats, marked with a dot in the list; quitting asks about them. If the file changes on disk, say
 because the agent edited it, the editor shows the new version, or keeps your unsaved changes and
-says so. The editor writes code with the chat's model, as Cursor does:
+says so. If it's deleted, you can save it again or let it go. Revert can be undone. The editor writes code with the chat's model, as Cursor does:
 
 - **Suggestions.** Pause while typing at the end of a line and what might come next appears in
   gray. Tab accepts it, Escape hides it, and typing what it says keeps the rest. Turn this off in
@@ -277,6 +279,8 @@ Mac writes one reply at a time, so suggestions pause while the chat is writing o
 - **Panels.** The panel button next to it opens Changes, Files and Terminal as tabs, each with a
   close button, and + opens another. Review Changes (⇧⌘G) shows the project's uncommitted changes.
   From there you can stage, discard and commit them, and have the model write the commit message.
+  If Git doesn't know who you are, the first commit asks for a name and email. The message and the
+  open file are still there after hiding the panel or visiting another project.
   To discard one file's changes, right-click it: a file Git tracks goes back to the last commit,
   and a new file moves to the Trash. Browse Files (⇧⌘E) shows the project's files.
 - **Terminal.** The terminal (⌘J) is a real one, like Terminal's: zsh runs in the project folder,
@@ -410,6 +414,7 @@ flowchart LR
 | Shortcut | Action |
 | --- | --- |
 | ⌘N / ⇧⌘N | New chat / new window |
+| ⌘W | Close the window |
 | ⌘K | Search chats |
 | ⌘F | Find in the chat |
 | ⇧⌘C | Copy the last reply |

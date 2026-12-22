@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 /// Adds, downloads, and chooses models.
 struct AIModelsView: View {
+    @Environment(\.isWindowCovered) private var isWindowCovered
     @EnvironmentObject private var appSettings: AppSettings
     @ObservedObject private var viewModel = AIModelsViewModel.shared
     @State private var connections = APIProviderCatalog.all()
@@ -138,32 +139,43 @@ struct AIModelsView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            Picker("Show", selection: $filter) {
-                ForEach(ModelFilter.allCases) { filter in
-                    Text(filter.title).tag(filter)
-                }
-            }
-            .pickerStyle(.segmented)
+        // Items of its own for a covered window, like the chat's toolbar.
+        if isWindowCovered {
+            ToolbarItem(placement: .principal) { filterPicker.coveredToolbarItem() }
+                .sharedBackgroundVisibility(.hidden)
+            ToolbarItem(placement: .primaryAction) { addMenu.coveredToolbarItem() }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .principal) { filterPicker }
+            ToolbarItem(placement: .primaryAction) { addMenu }
         }
+    }
 
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                Section("On this Mac") {
-                    Button("From Hugging Face…", systemImage: "arrow.down.circle") { sheet = .huggingFace }
-                    Button("GGUF File…", systemImage: "doc", action: importGGUFFile)
-                }
-
-                Section("Connect to") {
-                    Button("Local Server…", systemImage: "desktopcomputer") { sheet = .localServers }
-                    Button("API…", systemImage: "network") { sheet = .api }
-                }
-            } label: {
-                Label("Add", systemImage: "plus")
+    private var filterPicker: some View {
+        Picker("Show", selection: $filter) {
+            ForEach(ModelFilter.allCases) { filter in
+                Text(filter.title).tag(filter)
             }
-            .menuIndicator(.hidden)
-            .help("Add a model or connection")
         }
+        .pickerStyle(.segmented)
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Section("On this Mac") {
+                Button("From Hugging Face…", systemImage: "arrow.down.circle") { sheet = .huggingFace }
+                Button("GGUF File…", systemImage: "doc", action: importGGUFFile)
+            }
+
+            Section("Connect to") {
+                Button("Local Server…", systemImage: "desktopcomputer") { sheet = .localServers }
+                Button("API…", systemImage: "network") { sheet = .api }
+            }
+        } label: {
+            Label("Add", systemImage: "plus")
+        }
+        .menuIndicator(.hidden)
+        .help("Add a model or connection")
     }
 
     // MARK: - Sections
@@ -185,8 +197,16 @@ struct AIModelsView: View {
                 sheet = .api
             }
 
-            Label("Or download a model below to run it on this Mac.", systemImage: "arrow.down")
-                .foregroundStyle(Color.mayuSecondary)
+            HStack(spacing: 12) {
+                // In the same column as the icons above.
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 13))
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+
+                Text("Or download a model below to run it on this Mac.")
+            }
+            .foregroundStyle(Color.mayuSecondary)
         }
     }
 
@@ -236,7 +256,9 @@ struct AIModelsView: View {
                         load: { viewModel.load(model) },
                         unload: { viewModel.unload(model) },
                         deleteFiles: { confirm(.deleteFiles(model)) },
+                        partialDownload: viewModel.partialDownloads[model.id],
                         deletePartialDownload: { size in confirm(.deletePartialDownload(model, size: size)) },
+                        locateFile: { locateGGUFFile(of: model) },
                         remove: { viewModel.removeCustomModel(model) }
                     )
                 }
@@ -373,15 +395,26 @@ struct AIModelsView: View {
     }
 
     private func importGGUFFile() {
+        if let url = chooseGGUFFile(prompt: "Add", message: "Choose a GGUF model file to run with llama.cpp."),
+           !viewModel.addLocalGGUFModel(from: url) {
+            isShowingAddError = viewModel.addModelError != nil
+        }
+    }
+
+    private func locateGGUFFile(of model: LLMModel) {
+        if let url = chooseGGUFFile(prompt: "Choose", message: "Choose where \(model.repository) is now."),
+           !viewModel.locateGGUFFile(of: model, at: url) {
+            isShowingAddError = viewModel.addModelError != nil
+        }
+    }
+
+    private func chooseGGUFFile(prompt: String, message: String) -> URL? {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
-        panel.prompt = "Add"
-        panel.message = "Choose a GGUF model file to run with llama.cpp."
-
-        if panel.runModal() == .OK, let url = panel.url, !viewModel.addLocalGGUFModel(from: url) {
-            isShowingAddError = viewModel.addModelError != nil
-        }
+        panel.prompt = prompt
+        panel.message = message
+        return panel.runModal() == .OK ? panel.url : nil
     }
 }
 
@@ -417,10 +450,15 @@ private struct UseModelButton: View {
 
     var body: some View {
         if isInUse {
-            Label("In use", systemImage: "checkmark")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color.mayuSecondary)
-                .fixedSize()
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text("In use")
+            }
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(Color.mayuSecondary)
+            .fixedSize()
         } else {
             Button("Use", action: use)
                 .buttonStyle(.mayuSecondary)
@@ -459,8 +497,12 @@ private struct LocalModelRow: View {
     let load: () -> Void
     let unload: () -> Void
     let deleteFiles: () -> Void
+    /// What a download that failed left on disk.
+    let partialDownload: DownloadProgress?
     /// Asks to delete what a stopped download left, which is this much.
     let deletePartialDownload: (String) -> Void
+    /// Finds an added file that was moved.
+    let locateFile: () -> Void
     let remove: () -> Void
 
     /// Models on this Mac can be loaded and unloaded by hand. With "Load automatically" off,
@@ -523,6 +565,18 @@ private struct LocalModelRow: View {
     @ViewBuilder
     private var controls: some View {
         switch state {
+        case .notDownloaded where isImportedFile:
+            Text("File not found")
+                .font(.mayuCaption)
+                .foregroundStyle(Color.mayuTertiary)
+                .lineLimit(1)
+                .fixedSize()
+
+            Button("Locate…", action: locateFile)
+                .buttonStyle(.mayuSecondary)
+                .help("Choose where the file is now")
+            removeMenu
+
         case .notDownloaded:
             Button("Download", action: download)
                 .buttonStyle(.mayuSecondary)
@@ -540,30 +594,35 @@ private struct LocalModelRow: View {
                 .buttonStyle(.mayuSecondary)
                 .help("Carry on from where it stopped")
 
-            RowMenu(title: model.shortDisplayName) {
-                Button("Delete Downloaded Part…", role: .destructive) {
-                    deletePartialDownload(progress.completedBytes.formatted(ByteCountFormatStyle(style: .file)))
-                }
-
-                if isRemovable {
-                    Button("Remove from List", role: .destructive, action: remove)
-                }
-            }
+            partialDownloadMenu(progress)
 
         case .failed:
+            // What arrived before it failed is still there, and trying again carries on from it.
+            if !model.isDownloaded, let partialDownload {
+                Text(partialDownload.stoppedText)
+                    .font(.mayuCaption)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.mayuTertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
             // A model that's on disk failed to load, so try loading it, not downloading it.
-            Button("Try Again", action: model.isDownloaded ? load : download)
+            Button("Try Again", action: model.isDownloaded ? load : (partialDownload == nil ? download : resume))
                 .buttonStyle(.mayuSecondary)
 
             // What's on disk can still be deleted, to download it again.
             if model.isDownloaded {
                 RowMenu(title: model.shortDisplayName) {
                     if isImportedFile {
+                        Button("Locate File…", action: locateFile)
                         Button("Remove from List", role: .destructive, action: remove)
                     } else {
                         Button("Delete…", role: .destructive, action: deleteFiles)
                     }
                 }
+            } else if let partialDownload {
+                partialDownloadMenu(partialDownload)
             } else {
                 removeMenu
             }
@@ -621,6 +680,18 @@ private struct LocalModelRow: View {
                 } else {
                     Button("Delete…", role: .destructive, action: deleteFiles)
                 }
+            }
+        }
+    }
+
+    private func partialDownloadMenu(_ progress: DownloadProgress) -> some View {
+        RowMenu(title: model.shortDisplayName) {
+            Button("Delete Downloaded Part…", role: .destructive) {
+                deletePartialDownload(progress.completedBytes.formatted(ByteCountFormatStyle(style: .file)))
+            }
+
+            if isRemovable {
+                Button("Remove from List", role: .destructive, action: remove)
             }
         }
     }

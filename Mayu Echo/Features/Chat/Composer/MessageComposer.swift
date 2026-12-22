@@ -134,6 +134,9 @@ struct MessageComposer: View {
             }
         }
         .animation(.mayuQuick, value: suggestions.isEmpty)
+        // Moves as one piece. Otherwise text that appears while the box glides down, like
+        // "Add a follow-up", starts out where the box will end up.
+        .geometryGroup()
     }
 
     private var attachmentArea: some View {
@@ -280,8 +283,17 @@ struct MessageComposer: View {
         .buttonStyle(MayuPressStyle(scale: 0.9))
         .disabled(!isSendEnabled)
         .animation(.mayuQuick, value: isSendEnabled)
-        .help(showsStop ? "Stop (⎋ or ⌘.)" : (isGenerating ? "Send when the agent finishes (↩)" : "Send (↩)"))
+        .help(showsStop ? "Stop (⎋ or ⌘.)" : (isGenerating ? followUpHelp : "Send (↩)"))
         .accessibilityLabel(showsStop ? "Stop" : (isGenerating ? "Queue message" : "Send"))
+    }
+
+    /// A message joins the agent's work. A command does something of its own, so it waits.
+    private var followUpHelp: String {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isCommand = text.hasPrefix("$ ")
+            || SlashCommandCatalog.invocation(for: text, commands: slashCommands) != nil
+
+        return isCommand ? "Send when the agent finishes (↩)" : "Send for the agent’s next step (↩)"
     }
 
     private var isSendEnabled: Bool {

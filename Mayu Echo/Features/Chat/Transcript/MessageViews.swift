@@ -33,7 +33,8 @@ struct UserMessageView: View, Equatable {
     let isLatest: Bool
     let canEdit: Bool
     let canRestore: Bool
-    let saveEdit: (String) -> Void
+    /// Sends the edited message. False if it can't be, and it stays open to be changed.
+    let saveEdit: (String) -> Bool
     let restore: () -> Void
     @State private var isHovered = false
     @State private var isEditing = false
@@ -118,8 +119,9 @@ struct UserMessageView: View, Equatable {
                     .help("Cancel (⎋)")
 
                 Button("Send") {
-                    isEditing = false
-                    saveEdit(draft)
+                    if saveEdit(draft) {
+                        isEditing = false
+                    }
                 }
                 .buttonStyle(.mayuPrimary)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -201,13 +203,15 @@ struct ThinkingIndicator: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 8) {
+        // Sized like `LiveStatusRow`, which takes its place, so the text doesn't shift.
+        HStack(spacing: 7) {
             EchoMark(size: 18)
                 .phaseAnimator([false, true]) { mark, isDimmed in
                     mark.opacity(isDimmed && !reduceMotion ? 0.35 : 1)
                 } animation: { _ in
                     .easeInOut(duration: 0.8)
                 }
+                .frame(width: MayuMetrics.iconWidth)
 
             Text("Thinking")
                 .font(.mayuLabel)
@@ -215,7 +219,7 @@ struct ThinkingIndicator: View {
             TurnProgressLabel()
         }
         .foregroundStyle(Color.mayuSecondary)
-        .frame(height: 24)
+        .frame(height: 26)
         .accessibilityElement(children: .combine)
     }
 }
@@ -240,15 +244,13 @@ struct ConversationSummaryRow: View {
                             .font(.mayuCaption)
                         DisclosureChevron(isExpanded: isExpanded)
                     }
-                    .foregroundStyle(Color.mayuSecondary)
                     .fixedSize()
 
                     Hairline()
                 }
                 .frame(height: 24)
-                .contentShape(.rect)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.mayuText)
             .help("The model now sees this summary instead of the messages above")
 
             if isExpanded {

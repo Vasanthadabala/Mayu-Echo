@@ -4,6 +4,7 @@ import SwiftUI
 struct ApprovalList: View {
     @ObservedObject var viewModel: ChatSessionViewModel
     @EnvironmentObject private var appSettings: AppSettings
+    @Environment(\.isWindowCovered) private var isWindowCovered
     let projectPath: String?
     let maxHeight: CGFloat
 
@@ -38,8 +39,9 @@ struct ApprovalList: View {
             FittingScrollView(maxHeight: maxHeight) {
                 VStack(spacing: 8) {
                     ForEach(viewModel.pendingProposals) { proposal in
-                        // ⌘↩ answers the first card only, so two cards never share it.
-                        let isFirst = proposal.id == viewModel.pendingProposals.first?.id
+                        // ⌘↩ answers the first card only, so two cards never share it. And only
+                        // one that can be seen, not one behind Settings or search.
+                        let isFirst = proposal.id == viewModel.pendingProposals.first?.id && !isWindowCovered
 
                         switch proposal {
                         case .edit(let edit):
@@ -121,6 +123,7 @@ private struct ApprovalCard<Details: View, Content: View, Actions: View>: View {
                 Image(systemName: systemImage)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.mayuSecondary)
+                    .frame(width: MayuMetrics.iconWidth)
 
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
@@ -295,19 +298,21 @@ private struct HunkSection: View {
                         isKept.toggle()
                     }
                 } label: {
-                    Label(isKept ? "Keep" : "Skip", systemImage: isKept ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(isKept ? Color.primary : Color.mayuTertiary)
-                        .contentShape(.rect)
+                    HStack(spacing: 5) {
+                        Image(systemName: isKept ? "checkmark.circle.fill" : "circle")
+                        Text(isKept ? "Keep" : "Skip")
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(maxHeight: .infinity)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.mayuText)
                 .help(isKept ? "Leave this part out" : "Keep this part")
                 .accessibilityLabel("Keep \(hunk.title)")
                 .accessibilityValue(isKept ? "Kept" : "Left out")
             }
             .padding(.horizontal, 12)
             .frame(height: 28)
-            .background(Color.mayuFill)
+            .background { Color.mayuFill }
 
             VStack(spacing: 0) {
                 DiffRows(lines: hunk.diffLines)
@@ -460,10 +465,12 @@ struct QuestionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: "questionmark.bubble")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color.mayuSecondary)
+                    // The column of the numbers below, so the question lines up with its answers.
+                    .frame(width: 20)
 
                 Text(question.text)
                     .font(.system(size: 14, weight: .semibold))

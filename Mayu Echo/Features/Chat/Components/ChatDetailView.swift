@@ -9,6 +9,7 @@ struct ChatDetailView: View {
     @EnvironmentObject private var appSettings: AppSettings
     @EnvironmentObject private var windowCommands: WindowCommandCenter
     @Environment(\.showSettings) private var showSettings
+    @Environment(\.isWindowCovered) private var isWindowCovered
     @ObservedObject var viewModel: ChatSessionViewModel
     @ObservedObject var draft: ComposerDraft
     let item: Item?
@@ -281,47 +282,60 @@ struct ChatDetailView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                Button("Copy as Markdown", systemImage: "doc.on.doc", action: copyConversation)
-                Button("Export…", systemImage: "square.and.arrow.up", action: exportConversation)
-
-                Divider()
-
-                Button(
-                    "Summarize to Free Up Context",
-                    systemImage: "arrow.down.right.and.arrow.up.left",
-                    action: viewModel.compactConversation
-                )
-                .disabled(viewModel.isGenerating)
-
-                Button("Clear Chat…", systemImage: "trash", role: .destructive) {
-                    viewModel.isConfirmingClear = true
-                }
-            } label: {
-                Label("More", systemImage: "ellipsis")
-            }
-            .menuIndicator(.hidden)
-            .disabled(viewModel.messages.isEmpty)
-            .help("Export, summarize, or clear this chat")
+        // A toolbar item only reads its background when it's made, so a covered window gets
+        // items of its own.
+        if isWindowCovered {
+            ToolbarItem(placement: .primaryAction) { moreMenu.coveredToolbarItem() }
+                .sharedBackgroundVisibility(.hidden)
+            ToolbarItemGroup(placement: .primaryAction) { panelToggles.coveredToolbarItem() }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) { moreMenu }
+            ToolbarItemGroup(placement: .primaryAction) { panelToggles }
         }
+    }
 
-        ToolbarItemGroup(placement: .primaryAction) {
-            Toggle(isOn: isDetailsToggled) {
-                Label("Details", systemImage: "list.bullet")
+    private var moreMenu: some View {
+        Menu {
+            Button("Copy as Markdown", systemImage: "doc.on.doc", action: copyConversation)
+            Button("Export…", systemImage: "square.and.arrow.up", action: exportConversation)
+
+            Divider()
+
+            Button(
+                "Summarize to Free Up Context",
+                systemImage: "arrow.down.right.and.arrow.up.left",
+                action: viewModel.compactConversation
+            )
+            .disabled(viewModel.isGenerating)
+
+            Button("Clear Chat…", systemImage: "trash", role: .destructive) {
+                viewModel.isConfirmingClear = true
             }
-            // Otherwise macOS uses its own accent colour, which is usually blue.
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .menuIndicator(.hidden)
+        .disabled(viewModel.messages.isEmpty)
+        .help("Export, summarize, or clear this chat")
+    }
+
+    @ViewBuilder
+    private var panelToggles: some View {
+        Toggle(isOn: isDetailsToggled) {
+            Label("Details", systemImage: "list.bullet")
+        }
+        // Otherwise macOS uses its own accent colour, which is usually blue.
+        .tint(Color.mayuInk)
+        .help("Show this chat’s details (⌥⌘I)")
+
+        // A chat without a project only has Tasks, opened from its details.
+        if activeProjectPath != nil || isPanelShown {
+            Toggle(isOn: isPanelToggled) {
+                Label("Panel", systemImage: "sidebar.right")
+            }
             .tint(Color.mayuInk)
-            .help("Show this chat’s details (⌥⌘I)")
-
-            // A chat without a project only has Tasks, opened from its details.
-            if activeProjectPath != nil || isPanelShown {
-                Toggle(isOn: isPanelToggled) {
-                    Label("Panel", systemImage: "sidebar.right")
-                }
-                .tint(Color.mayuInk)
-                .help("Show changes and files")
-            }
+            .help("Show changes and files")
         }
     }
 
@@ -713,6 +727,13 @@ struct ChatDetailView: View {
         let text = draft.text
         let attachments = draft.attachments
         let wasEmpty = viewModel.messages.isEmpty
+
+        // Stays in the message box, to be changed or sent once it can run.
+        if let refusal = viewModel.refusal(of: text) {
+            viewModel.notice = refusal
+            return
+        }
+
         draft.text = ""
         draft.attachments = []
 

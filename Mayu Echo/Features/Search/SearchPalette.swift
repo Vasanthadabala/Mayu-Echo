@@ -209,11 +209,14 @@ struct SearchPaletteOverlay: View {
         in container: ModelContainer
     ) -> [PersistentIdentifier: String] {
         let context = ModelContext(container)
-        // Tool results are full of file contents, which would hide what people said.
+        // Tool results are full of file contents, which would hide what people said. Summaries
+        // repeat it.
         let toolRole = LLMMessage.Role.tool.rawValue
+        let systemRole = LLMMessage.Role.system.rawValue
         var descriptor = FetchDescriptor<ChatMessageRecord>(
             predicate: #Predicate { record in
-                record.roleRawValue != toolRole && record.content.localizedStandardContains(text)
+                record.roleRawValue != toolRole && record.roleRawValue != systemRole
+                    && record.content.localizedStandardContains(text)
             },
             sortBy: [SortDescriptor(\.createdAt)]
         )
@@ -225,10 +228,14 @@ struct SearchPaletteOverlay: View {
 
         var snippets: [PersistentIdentifier: String] = [:]
         for record in records {
-            guard let chatID = record.chat?.persistentModelID, snippets[chatID] == nil else {
+            // Only what the chat shows, as Find looks for. A model's thinking isn't.
+            guard let chatID = record.chat?.persistentModelID, snippets[chatID] == nil,
+                  let role = LLMMessage.Role(rawValue: record.roleRawValue),
+                  let shown = ConversationFind.text(record.content, by: role),
+                  shown.localizedStandardContains(text) else {
                 continue
             }
-            snippets[chatID] = Self.snippet(of: record.content, around: text)
+            snippets[chatID] = Self.snippet(of: shown, around: text)
         }
         return snippets
     }
@@ -286,7 +293,7 @@ private struct SearchResultRow: View {
     var body: some View {
         Button(action: open) {
             HStack(spacing: 11) {
-                Image(systemName: result.item.isProject ? "folder" : "bubble.left")
+                Image(systemName: result.item.isProject ? "folder" : "bubble")
                     .font(.system(size: 13))
                     .foregroundStyle(Color.mayuSecondary)
                     .frame(width: 18)
