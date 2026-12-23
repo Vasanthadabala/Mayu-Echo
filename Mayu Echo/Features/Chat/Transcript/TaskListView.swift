@@ -79,10 +79,38 @@ nonisolated enum WorkingRow {
     }
 }
 
+/// The steps the conversation has shown as not done yet. A step's check mark draws itself only
+/// if the user saw it unfinished, not when a chat opens with steps already done. Kept outside the
+/// list because the list is made again each time it moves down the conversation, which is often
+/// just as a step is finished.
+@MainActor
+final class UnfinishedSteps {
+    private var shown: Set<String> = []
+
+    /// Whether this step is done now, and was last shown as not done.
+    func hasJustFinished(_ todo: AgentTodo) -> Bool {
+        todo.status == .completed && shown.contains(todo.content)
+    }
+
+    /// Call once the step is on screen.
+    func note(_ todo: AgentTodo) {
+        if todo.status == .completed {
+            shown.remove(todo.content)
+        } else {
+            shown.insert(todo.content)
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var unfinishedSteps: UnfinishedSteps?
+}
+
 /// The agent's task list, one step to a line, straight in the conversation. Each step's mark
 /// says how far it's got.
 struct TaskListView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.unfinishedSteps) private var unfinishedSteps
     let content: TaskListContent
 
     private var todos: [AgentTodo] {
@@ -112,10 +140,9 @@ struct TaskListView: View {
 
     private func row(_ todo: AgentTodo) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol(for: todo.status))
+            mark(todo)
                 .font(.system(size: 14, weight: todo.status == .inProgress ? .semibold : .regular))
                 .foregroundStyle(todo.status == .inProgress ? Color.primary : Color.mayuTertiary)
-                .symbolEffect(.pulse, isActive: todo.status == .inProgress && content.isWorking && !reduceMotion)
                 // The same column as the steps' icons, so the text lines up with theirs.
                 .frame(width: 16)
                 .accessibilityHidden(true)
@@ -140,13 +167,25 @@ struct TaskListView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityValue(accessibilityStatus(todo.status))
+        .onChange(of: todo, initial: true) { unfinishedSteps?.note(todo) }
     }
 
-    private func symbol(for status: AgentTodo.Status) -> String {
-        switch status {
-        case .completed: return "checkmark.circle.fill"
-        case .inProgress: return "ellipsis.circle"
-        case .pending: return "circle.dashed"
+    @ViewBuilder
+    private func mark(_ todo: AgentTodo) -> some View {
+        switch todo.status {
+        case .completed:
+            DrawnMark(
+                "checkmark.circle.fill",
+                circle: "circle.fill",
+                draws: unfinishedSteps?.hasJustFinished(todo) == true,
+                pops: true,
+                delay: 0.1
+            )
+        case .inProgress:
+            Image(systemName: "ellipsis.circle")
+                .symbolEffect(.pulse, isActive: content.isWorking && !reduceMotion)
+        case .pending:
+            Image(systemName: "circle.dashed")
         }
     }
 

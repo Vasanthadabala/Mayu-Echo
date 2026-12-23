@@ -3,6 +3,7 @@ import SwiftUI
 /// Switches between Chat and Code. A dot means the agent in the other one is busy, or needs
 /// the user.
 struct SidebarModeSwitch: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let mode: SidebarMode
     @ObservedObject var chatStatus: AgentStatus
     @ObservedObject var codeStatus: AgentStatus
@@ -23,7 +24,7 @@ struct SidebarModeSwitch: View {
             }
         }
         .background(Color.mayuFill, in: .rect(cornerRadius: 8, style: .continuous))
-        .animation(.mayuSmooth, value: mode)
+        .animation(reduceMotion ? nil : .mayuBounce, value: mode)
         .fixedSize()
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Mode")

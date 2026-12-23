@@ -1,4 +1,5 @@
 import AppKit
+import SwiftData
 import SwiftUI
 
 /// What the ring under the message box shows.
@@ -6,6 +7,9 @@ struct ContextStatus {
     let breakdown: ContextBreakdown
     /// Whether earlier messages are summarized when the chat fills up.
     var autoCompacts = false
+    /// The chat it's for. Showing another chat shows its own amount at once, and doesn't glide
+    /// there from the last one's.
+    var chat: PersistentIdentifier?
 
     var isNearlyFull: Bool {
         breakdown.fraction >= 0.85
@@ -46,6 +50,7 @@ struct ContextWindowButton: View {
             isOpen.toggle()
         } label: {
             ProgressRing(progress: status.breakdown.fraction, color: status.tint)
+                .id(status.chat)
                 .frame(width: 15, height: 15)
                 .frame(width: 28, height: 28)
                 .background {
@@ -69,10 +74,12 @@ struct ContextWindowButton: View {
 
 /// How full the context window is, in one line and one bar.
 private struct ContextCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let status: ContextStatus
 
     var body: some View {
         let breakdown = status.breakdown
+        let percent = ContextStatus.percent(breakdown.fraction)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
@@ -81,9 +88,10 @@ private struct ContextCard: View {
 
                 Spacer(minLength: 12)
 
-                Text(ContextStatus.percent(breakdown.fraction))
+                Text(percent)
                     .font(.system(size: 13, weight: .semibold))
                     .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: breakdown.fraction))
                     .foregroundStyle(status.isNearlyFull ? Color.mayuCaution : Color.primary)
             }
 
@@ -109,7 +117,8 @@ private struct ContextCard: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(width: 248)
+        .animation(reduceMotion ? nil : .mayuSettle, value: percent)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Context window, \(ContextStatus.percent(breakdown.fraction)) used. \(status.caption)")
+        .accessibilityLabel("Context window, \(percent) used. \(status.caption)")
     }
 }

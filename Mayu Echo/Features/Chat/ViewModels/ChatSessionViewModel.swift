@@ -177,8 +177,17 @@ final class ChatSessionViewModel: ObservableObject {
         didSet {
             updateKeepAwake()
             approvalChoices.keepOnly(Set(pendingProposals.map(\.id)))
+
+            // What's waiting now matters more than what was decided before it.
+            if !pendingProposals.isEmpty {
+                clearApprovalOutcome()
+            }
         }
     }
+    /// What was just decided, shown for a moment where the last card was. Not while others are
+    /// still waiting: it would only push them around.
+    @Published private(set) var approvalOutcome: ApprovalOutcome?
+    static let approvalOutcomeTime: Duration = .seconds(1.2)
     /// What's been decided so far on their cards.
     let approvalChoices = ApprovalChoices()
     /// What changes as fast as the model writes: the reply, an edit's content, a command's
@@ -2995,7 +3004,11 @@ final class ChatSessionViewModel: ObservableObject {
             content: LineDiff.applying(kept, of: hunks, to: edit.originalContent),
             note: "The user kept \(kept.count) of \(hunks.count) parts of this change. These weren't made: \(skipped.joined(separator: ", ")) (line numbers in your proposed version). The file now has only the parts that were kept. Don't make the others again unless the user asks."
         )
-        decide([proposal], approved: true)
+        decide(
+            [proposal],
+            approved: true,
+            outcome: ApprovalOutcome(text: "Accepted \(kept.count) of \(hunks.count)", isApproved: true)
+        )
     }
 
     /// Answers the agent's question with the choices picked and anything the user wrote.
@@ -3019,7 +3032,8 @@ final class ChatSessionViewModel: ObservableObject {
         decide(pendingProposals.filter(\.isEdit), approved: approved)
     }
 
-    private func decide(_ proposals: [PendingToolProposal], approved: Bool) {
+    /// - Parameter outcome: What to say was decided, if not the usual words for it.
+    private func decide(_ proposals: [PendingToolProposal], approved: Bool, outcome: ApprovalOutcome? = nil) {
         let ids = Set(proposals.map(\.id))
         let batch = pendingProposals.filter { ids.contains($0.id) }
 
@@ -3029,6 +3043,10 @@ final class ChatSessionViewModel: ObservableObject {
 
         // Remove these right away so a double-click can't approve something twice.
         pendingProposals.removeAll { ids.contains($0.id) }
+
+        if pendingProposals.isEmpty {
+            show(outcome ?? ApprovalOutcome(of: batch, approved: approved))
+        }
 
         // Apply decisions one at a time, in the order they were made. A build approved after
         // an edit has to see that edit.
@@ -3047,6 +3065,24 @@ final class ChatSessionViewModel: ObservableObject {
 
             self?.resumeIfDecided(turnID)
         })
+    }
+
+    private func show(_ outcome: ApprovalOutcome) {
+        approvalOutcome = outcome
+
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.approvalOutcomeTime)
+
+            if self?.approvalOutcome?.id == outcome.id {
+                self?.clearApprovalOutcome()
+            }
+        }
+    }
+
+    private func clearApprovalOutcome() {
+        if approvalOutcome != nil {
+            approvalOutcome = nil
+        }
     }
 
     private func apply(_ proposal: PendingToolProposal, approved: Bool, turnID: UUID) async {
@@ -3570,6 +3606,7 @@ final class ChatSessionViewModel: ObservableObject {
         approvalTasks = []
         pausedTurn = nil
         pendingProposals = []
+        clearApprovalOutcome()
         live.commandOutput = ""
         // What was approved or answered for those goes with them. A part-accepted edit holds
         // a whole file.

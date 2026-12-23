@@ -62,3 +62,31 @@ struct TaskListPlacementTests {
         #expect(TaskListPlacement.placement(in: [], isGenerating: true) == nil)
     }
 }
+
+/// Which check marks draw themselves.
+@MainActor
+struct UnfinishedStepsTests {
+    private func step(_ status: AgentTodo.Status) -> AgentTodo {
+        AgentTodo(id: 0, content: "Run the tests", status: status)
+    }
+
+    @Test func aStepThatFinishesWhileShownDrawsItsCheck() {
+        let steps = UnfinishedSteps()
+        steps.note(step(.inProgress))
+        #expect(steps.hasJustFinished(step(.completed)))
+
+        // Once is enough: it's done from then on, even if the list moves.
+        steps.note(step(.completed))
+        #expect(!steps.hasJustFinished(step(.completed)))
+    }
+
+    @Test func aStepThatWasDoneWhenTheChatOpenedDoesNot() {
+        #expect(!UnfinishedSteps().hasJustFinished(step(.completed)))
+    }
+
+    @Test func anUnfinishedStepHasNoCheckToDraw() {
+        let steps = UnfinishedSteps()
+        steps.note(step(.pending))
+        #expect(!steps.hasJustFinished(step(.inProgress)))
+    }
+}

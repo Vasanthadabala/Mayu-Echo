@@ -20,8 +20,8 @@ private struct MayuFloatingPanel: ViewModifier {
     }
 }
 
-/// Grows and rises a little as it appears. Fades only, when the system's "Reduce motion"
-/// setting is on.
+/// Grows and rises a little as it appears, with a slight spring. Fades only, when the system's
+/// "Reduce motion" setting is on.
 private struct MayuPopIn: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isShown = false
@@ -33,7 +33,7 @@ private struct MayuPopIn: ViewModifier {
             .scaleEffect(isSettled ? 1 : 0.97)
             .offset(y: isSettled ? 0 : 8)
             .onAppear {
-                withAnimation(.mayuPanel) {
+                withAnimation(.mayuBounce) {
                     isShown = true
                 }
             }

@@ -472,6 +472,48 @@ struct AgentTests {
         #expect(result?.hasPrefix(ToolOutcome.rejectedPrefix) == true)
     }
 
+    /// The card that was decided turns into a label for a moment. With another still waiting,
+    /// it would only push that one around.
+    @Test func whatWasDecidedShowsOnlyAfterTheLastCard() async throws {
+        let session = try Session(["a.txt": "one two"], script: [
+            .tools([Self.replace("one", "1"), Self.replace("two", "2")]), .text("Done.")
+        ])
+        session.viewModel.send("Use digits")
+        try await session.wait("the edits") { session.viewModel.pendingProposals.count == 2 }
+        #expect(session.viewModel.approvalOutcome == nil)
+
+        session.viewModel.approve(session.viewModel.pendingProposals[0])
+        #expect(session.viewModel.approvalOutcome == nil, "Another card is still waiting")
+
+        session.viewModel.reject(session.viewModel.pendingProposals[0])
+        #expect(session.viewModel.approvalOutcome?.text == "Rejected")
+        #expect(session.viewModel.approvalOutcome?.isApproved == false)
+
+        try await session.finish()
+        try await session.wait("the label to go") { session.viewModel.approvalOutcome == nil }
+    }
+
+    @Test func acceptingEverythingSaysHowManyChanges() async throws {
+        let session = try Session(["a.txt": "one two"], script: [
+            .tools([Self.replace("one", "1"), Self.replace("two", "2")]), .text("Done.")
+        ])
+        session.viewModel.send("Use digits")
+        try await session.wait("the edits") { session.viewModel.pendingProposals.count == 2 }
+        session.viewModel.decideAllEdits(approved: true)
+
+        #expect(session.viewModel.approvalOutcome?.text == "2 changes accepted")
+        try await session.finish()
+    }
+
+    @Test func stoppingDecidesNothing() async throws {
+        let session = try Session(["a.txt": "one"], script: [.tools([Self.replace("one", "two")])])
+        session.viewModel.send("Change it")
+        try await session.wait("the edit") { session.viewModel.pendingProposals.count == 1 }
+        session.viewModel.cancel()
+
+        #expect(session.viewModel.approvalOutcome == nil)
+    }
+
     /// Before, this left the chat permanently broken.
     @Test func theChatStillWorksAfterStoppingDuringApproval() async throws {
         let session = try Session(["a.txt": "one"], script: [

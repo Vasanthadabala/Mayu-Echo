@@ -365,6 +365,7 @@ private struct LiveCommandRow: View {
 }
 
 struct ProgressRing: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let progress: Double
     var color = Color.primary
 
@@ -378,6 +379,8 @@ struct ProgressRing: View {
                 .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
+        // By whole percents, so it isn't set off by every letter typed.
+        .animation(reduceMotion ? nil : .mayuSettle, value: Int((progress * 100).rounded()))
         .padding(1)
         .accessibilityHidden(true)
     }
