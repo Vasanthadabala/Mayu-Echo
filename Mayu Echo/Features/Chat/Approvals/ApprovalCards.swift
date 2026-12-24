@@ -208,6 +208,7 @@ private struct ApprovalCard<Details: View, Content: View, Actions: View>: View {
 
 /// A proposed file edit. Nothing is written until it's accepted.
 struct EditApprovalCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let proposal: ProjectFileEditProposal
     let projectPath: String?
     let choices: ApprovalChoices
@@ -286,11 +287,18 @@ struct EditApprovalCard: View {
 
             Button("Reject", action: reject)
                 .buttonStyle(.mayuSecondary)
-            Button(acceptTitle) { approve(kept, parts.map(\.hunk)) }
-                .buttonStyle(.mayuPrimary)
-                .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
-                .help(isFirst ? "\(acceptTitle) (⌘↩)" : acceptTitle)
-                .disabled(lines == nil || (isByPart && kept.isEmpty))
+            Button {
+                approve(kept, parts.map(\.hunk))
+            } label: {
+                Text(acceptTitle)
+                    .monospacedDigit()
+                    // The number rolls as parts are kept and left out.
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: Double(kept.count)))
+            }
+            .buttonStyle(.mayuPrimary)
+            .keyboardShortcut(isFirst ? KeyboardShortcut(.return, modifiers: .command) : nil)
+            .help(isFirst ? "\(acceptTitle) (⌘↩)" : acceptTitle)
+            .disabled(lines == nil || (isByPart && kept.isEmpty))
         }
         .task(id: proposal.id) {
             let proposal = proposal
@@ -341,8 +349,11 @@ struct EditApprovalCard: View {
 /// One part of an edit: where it is, a switch to keep it, and its lines. Not in a stack of its
 /// own, so that a lazy one around it only makes the rows on screen.
 private struct HunkSection: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let part: DiffPart
     @Binding var isKept: Bool
+    /// The check draws itself only when the user puts it back, not when the card appears.
+    @State private var hasChanged = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -353,12 +364,19 @@ private struct HunkSection: View {
             Spacer()
 
             Button {
-                withAnimation(.mayuQuick) {
+                hasChanged = true
+
+                withAnimation(reduceMotion ? .mayuQuick : .mayuSmooth) {
                     isKept.toggle()
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: isKept ? "checkmark.circle.fill" : "circle")
+                    if isKept {
+                        DrawnMark("checkmark.circle.fill", circle: "circle.fill", draws: hasChanged)
+                    } else {
+                        Image(systemName: "circle")
+                    }
+
                     Text(isKept ? "Keep" : "Skip")
                 }
                 .font(.system(size: 11.5, weight: .medium))

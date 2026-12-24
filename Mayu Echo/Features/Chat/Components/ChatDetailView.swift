@@ -192,17 +192,14 @@ struct ChatDetailView: View {
     }
 
     private var dock: some View {
-        VStack(spacing: 10) {
-            LiveEditSlot(live: viewModel.live)
-
-            if !viewModel.pendingProposals.isEmpty {
-                ApprovalList(
-                    viewModel: viewModel,
-                    projectPath: activeProjectPath,
-                    // Leaves room for some of the conversation.
-                    maxHeight: max(height * 0.5, 180)
-                )
-            }
+        VStack(spacing: 0) {
+            ApprovalDock(
+                viewModel: viewModel,
+                projectPath: activeProjectPath,
+                // Leaves room for some of the conversation.
+                maxHeight: max(height * 0.5, 180)
+            )
+            .id(viewModel.activeChatID)
 
             VStack(spacing: 0) {
                 StatusTray(
@@ -228,7 +225,8 @@ struct ChatDetailView: View {
                         agentMode: Binding(get: { viewModel.agentMode }, set: chooseMode),
                         context: ContextStatus(
                             breakdown: breakdown.including(draft: draft.text),
-                            autoCompacts: appSettings.autoCompact
+                            autoCompacts: appSettings.autoCompact,
+                            chat: viewModel.activeChatID
                         ),
                         isGenerating: viewModel.isGenerating,
                         sendMessage: sendMessage,
@@ -919,18 +917,6 @@ struct ChatDetailView: View {
             try viewModel.exportConversationMarkdown().write(to: url, atomically: true, encoding: .utf8)
         } catch {
             viewModel.notice = "Couldn’t export this chat: \(error.localizedDescription)"
-        }
-    }
-}
-
-/// The edit the model is writing, if any. Its own view, so the content arriving redraws only
-/// this card, not the chat screen.
-private struct LiveEditSlot: View {
-    let live: LiveTurn
-
-    var body: some View {
-        if let preview = live.editPreview {
-            LiveEditCard(preview: preview)
         }
     }
 }

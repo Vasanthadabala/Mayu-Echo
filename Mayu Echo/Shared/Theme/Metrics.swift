@@ -26,6 +26,15 @@ extension Animation {
     static let mayuSmooth = Animation.smooth(duration: 0.22)
     /// Panels, overlays, and anything that moves across the window.
     static let mayuPanel = Animation.smooth(duration: 0.3)
+
+    // These two spring. Only for things that move or change size, never for text or scrolling,
+    // and not when "Reduce motion" is on.
+
+    /// Something changing into something else, or a bar moving to a new value. Comes to rest
+    /// softly, with next to no bounce.
+    static let mayuSettle = Animation.spring(duration: 0.32, bounce: 0.15)
+    /// Small things that arrive: a check mark, the mode switch, a panel popping up.
+    static let mayuBounce = Animation.spring(duration: 0.33, bounce: 0.28)
 }
 
 /// Shared text styles.

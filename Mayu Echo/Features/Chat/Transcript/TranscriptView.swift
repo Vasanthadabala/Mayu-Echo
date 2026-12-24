@@ -27,6 +27,7 @@ struct TranscriptView: View {
     /// reply was cut off.
     @State private var settlesUntil = Date.distantPast
     private static let settlingTime: TimeInterval = 1.5
+    @State private var unfinishedSteps = UnfinishedSteps()
     /// How many of the latest items are shown. Older ones load with "Show earlier messages".
     @State private var shownCount = Self.pageSize
 
@@ -180,6 +181,7 @@ struct TranscriptView: View {
             .padding(.bottom, 28)
         }
         .environment(\.turnProgress, isGenerating ? viewModel.turnProgress : nil)
+        .environment(\.unfinishedSteps, unfinishedSteps)
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
